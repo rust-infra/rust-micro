@@ -1,0 +1,5 @@
+/target
+/.vendor
+
+# Machine-local offline cargo source config; template is committed.
+/.cargo/config.toml

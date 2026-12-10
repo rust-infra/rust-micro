@@ -1,0 +1,38 @@
+[package]
+name = "micro-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core traits and built-in drivers for rust-micro (go-micro v5 wire compatible)"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+flate2 = { workspace = true, optional = true }
+futures-util.workspace = true
+hex = { workspace = true, optional = true }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_bytes = "0.11"
+serde_json.workspace = true
+socket2 = "0.6"
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["http-transport", "mdns"]
+http-transport = []
+mdns = ["dep:flate2", "dep:hex"]

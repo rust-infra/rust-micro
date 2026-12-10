@@ -1,0 +1,278 @@
+//! `micro` — inspect services, call endpoints, scaffold projects.
+//!
+//! Mirrors the subset of `go-micro`'s `micro` CLI that this port can support
+//! today: `services`, `call`, `health`, `plugins`, `new`.
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::{process::ExitCode, sync::Arc};
+
+use micro_core::{
+    client::Client,
+    cmd::Config,
+    codec::CONTENT_TYPE_JSON,
+    context::Context,
+    errors::{Error, Result},
+    registry::Registry,
+    selector::RandomSelector,
+};
+
+const USAGE: &str = "\
+micro — rust-micro service tool
+
+USAGE:
+    micro <COMMAND> [OPTIONS]
+
+COMMANDS:
+    services                 List registered services (JSON)
+    call <service> <endpoint> [json]
+                             Call an endpoint and print the response
+    health <service>         Call Debug.Health on a service
+    plugins                  Show external driver availability
+    new <name> [--dir <dir>] Scaffold a new service
+    help                     Show this message
+
+OPTIONS (global, also via MICRO_* env vars):
+    --registry <name>        mdns | memory
+    --transport <name>       http | memory
+    --registry_address <a,b> Registry addresses
+";
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("micro: cannot start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run(&arguments)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("micro: {} ({})", err.detail, err.code);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(arguments: &[String]) -> Result<()> {
+    let Some(command) = arguments.first() else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+
+    match command.as_str() {
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "plugins" => {
+            for status in micro_plugins::driver_status() {
+                println!(
+                    "{:<10} {:<10} feature={:<10} {}",
+                    status.name,
+                    status.component,
+                    status.feature,
+                    if status.enabled {
+                        "enabled"
+                    } else {
+                        "unavailable"
+                    }
+                );
+            }
+            Ok(())
+        }
+        "services" => services(arguments).await,
+        "call" => call(arguments).await,
+        "health" => health(arguments).await,
+        "new" => new_service(arguments),
+        other => Err(Error::bad_request(
+            "go.micro.cli",
+            format!("unknown command {other}; run `micro help`"),
+        )),
+    }
+}
+
+fn config_from(arguments: &[String]) -> Config {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let flags: Vec<String> = arguments
+        .iter()
+        .filter(|argument| argument.starts_with("--"))
+        .cloned()
+        .collect();
+    Config::from_parts(&flags, &env)
+}
+
+fn client_for(config: &Config) -> Result<Client> {
+    let registry: Arc<dyn Registry> = config.build_registry()?;
+    let transport = config.build_transport()?;
+    Ok(Client::new(registry, Arc::new(RandomSelector), transport))
+}
+
+async fn services(arguments: &[String]) -> Result<()> {
+    let config = config_from(arguments);
+    let registry = config.build_registry()?;
+    let found = registry.list_services().await?;
+    let json = serde_json::to_string_pretty(&found)
+        .map_err(|err| Error::internal_server_error("go.micro.cli", err.to_string()))?;
+    println!("{json}");
+    Ok(())
+}
+
+async fn call(arguments: &[String]) -> Result<()> {
+    let positional: Vec<&String> = arguments
+        .iter()
+        .skip(1)
+        .filter(|argument| !argument.starts_with("--"))
+        .collect();
+    let (Some(service), Some(endpoint)) = (positional.first(), positional.get(1)) else {
+        return Err(Error::bad_request(
+            "go.micro.cli",
+            "usage: micro call <service> <endpoint> [json]",
+        ));
+    };
+    let body = positional
+        .get(2)
+        .map_or_else(|| "{}".to_owned(), |json| (*json).clone());
+
+    // Validate locally so a typo is a CLI error, not a remote 400.
+    serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|err| Error::bad_request("go.micro.cli", format!("invalid JSON: {err}")))?;
+
+    let config = config_from(arguments);
+    let client = client_for(&config)?;
+    let ctx = Context::new(micro_core::util::unique_id(""));
+    let response = client
+        .call_raw(
+            &ctx,
+            service,
+            endpoint,
+            bytes_from(body.as_bytes()),
+            CONTENT_TYPE_JSON,
+        )
+        .await?;
+
+    match serde_json::from_slice::<serde_json::Value>(&response) {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
+            );
+        }
+        Err(_) => println!("{}", String::from_utf8_lossy(&response)),
+    }
+    Ok(())
+}
+
+async fn health(arguments: &[String]) -> Result<()> {
+    let positional: Vec<&String> = arguments
+        .iter()
+        .skip(1)
+        .filter(|argument| !argument.starts_with("--"))
+        .collect();
+    let Some(service) = positional.first() else {
+        return Err(Error::bad_request(
+            "go.micro.cli",
+            "usage: micro health <service>",
+        ));
+    };
+
+    let config = config_from(arguments);
+    let client = client_for(&config)?;
+    let ctx = Context::new(micro_core::util::unique_id(""));
+    let response = client
+        .call_raw(
+            &ctx,
+            service,
+            "Debug.Health",
+            bytes_from(b"{}"),
+            CONTENT_TYPE_JSON,
+        )
+        .await?;
+    println!("{}", String::from_utf8_lossy(&response));
+    Ok(())
+}
+
+fn bytes_from(bytes: &[u8]) -> bytes::Bytes {
+    bytes::Bytes::copy_from_slice(bytes)
+}
+
+fn new_service(arguments: &[String]) -> Result<()> {
+    let positional: Vec<&String> = arguments
+        .iter()
+        .skip(1)
+        .filter(|argument| !argument.starts_with("--"))
+        .collect();
+    let Some(name) = positional.first() else {
+        return Err(Error::bad_request(
+            "go.micro.cli",
+            "usage: micro new <name> [--dir <dir>]",
+        ));
+    };
+
+    let dir = arguments
+        .iter()
+        .position(|argument| argument == "--dir")
+        .and_then(|index| arguments.get(index + 1))
+        .map_or_else(|| (*name).clone(), |dir| dir.clone());
+
+    let root = std::path::Path::new(&dir);
+    std::fs::create_dir_all(root.join("src"))
+        .map_err(|err| Error::internal_server_error("go.micro.cli", err.to_string()))?;
+
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nrust-micro = {{ path = \"../../\" }}\ntokio = {{ version = \"1\", features = [\"full\"] }}\n\
+         serde = {{ version = \"1\", features = [\"derive\"] }}\n"
+    );
+    std::fs::write(root.join("Cargo.toml"), manifest)
+        .map_err(|err| Error::internal_server_error("go.micro.cli", err.to_string()))?;
+
+    let main = r#"//! Generated by `micro new`.
+use std::sync::Arc;
+
+use rust_micro::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HelloRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HelloResponse {
+    pub greeting: String,
+}
+
+#[derive(Default)]
+pub struct Greeter;
+
+#[rust_micro::handler]
+impl Greeter {
+    pub async fn hello(&self, req: HelloRequest) -> Result<HelloResponse> {
+        Ok(HelloResponse {
+            greeting: format!("hello {}", req.name),
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut service = Service::builder().name("greeter").build()?;
+    for handler in Greeter::handlers() {
+        service.handle(handler)?;
+    }
+    let _: Arc<dyn Handler> = Arc::new(HandlerFunc::new("Noop.Call", |_ctx, body| async move {
+        Ok(body)
+    }));
+    service.run().await
+}
+"#;
+    std::fs::write(root.join("src/main.rs"), main)
+        .map_err(|err| Error::internal_server_error("go.micro.cli", err.to_string()))?;
+
+    println!("created {}", root.display());
+    Ok(())
+}

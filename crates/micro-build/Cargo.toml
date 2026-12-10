@@ -1,0 +1,13 @@
+[package]
+name = "micro-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "build.rs helper that generates rust-micro service bindings from .proto files"
+
+[dependencies]
+micro-core.workspace = true
+
+[lints]
+workspace = true

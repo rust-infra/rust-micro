@@ -1,0 +1,19 @@
+# Offline build support (example).
+#
+# Copy to `.cargo/config.toml` on a machine without network access, after
+# running `scripts/vendor.sh`. Do not commit `.cargo/config.toml` itself: a
+# checkout without `.vendor` must still resolve from crates.io.
+#
+# This machine has no network access, so dependencies are resolved from a
+# hard-linked local vendor directory (see .vendor, git-ignored) populated from
+# the local cargo cache. On a networked machine delete this file (or the
+# [source] section) and cargo will use crates.io normally.
+
+[source.crates-io]
+replace-with = "local-vendor"
+
+[source.local-vendor]
+directory = ".vendor"
+
+[net]
+offline = true

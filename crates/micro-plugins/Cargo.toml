@@ -1,0 +1,25 @@
+[package]
+name = "micro-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External infrastructure drivers for rust-micro (gRPC, etcd, consul, NATS, Redis, MQ, SQL)"
+
+[dependencies]
+micro-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+grpc = []
+etcd = []
+consul = []
+nats = []
+redis = []
+rabbitmq = []
+kafka = []
+sql = []
