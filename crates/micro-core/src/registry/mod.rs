@@ -22,12 +22,15 @@ where
 }
 
 pub mod memory;
+mod schema;
 
 #[cfg(feature = "mdns")]
 pub mod dns;
 
 #[cfg(feature = "mdns")]
 pub mod mdns;
+
+pub use schema::value_of as schema_value_of;
 
 /// A described value (endpoint argument/return schema).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +71,7 @@ pub struct Endpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<Value>,
     /// Endpoint metadata.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -82,7 +85,7 @@ pub struct Node {
     #[serde(default)]
     pub address: String,
     /// Node metadata (`transport`, `broker`, `server`, `protocol`, ...).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -96,13 +99,13 @@ pub struct Service {
     #[serde(default)]
     pub version: String,
     /// Service metadata.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: BTreeMap<String, String>,
     /// Endpoints.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub endpoints: Vec<Endpoint>,
     /// Nodes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nodes: Vec<Node>,
 }
 
@@ -254,6 +257,19 @@ mod tests {
 
         let decoded: Service = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, service);
+    }
+
+    #[test]
+    fn service_json_accepts_go_null_collections() {
+        let service: Service = serde_json::from_str(
+            r#"{"name":"go-etcd","version":"v1","metadata":null,"endpoints":null,
+                "nodes":[{"id":"go-1","address":"127.0.0.1:1","metadata":null}]}"#,
+        )
+        .expect("go null collections");
+        assert_eq!(service.name, "go-etcd");
+        assert_eq!(service.nodes[0].address, "127.0.0.1:1");
+        assert!(service.metadata.is_empty());
+        assert!(service.endpoints.is_empty());
     }
 
     #[test]

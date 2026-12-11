@@ -19,7 +19,9 @@
 //! The receiver type must implement `Default` (a unit struct does automatically).
 //! Methods may take `(ctx: Context, req: T)`, `(req: T)`, or `(ctx: Context, req: T)`
 //! with any `T: serde::de::DeserializeOwned`; the return type must be
-//! `Result<R>` where `R: serde::Serialize`.
+//! `Result<R>` where `R: serde::Serialize + serde::de::DeserializeOwned`.
+//! The extra `Deserialize` bound lets `endpoint_schemas()` infer the response
+//! fields, not just its type name.
 #![cfg_attr(
     test,
     allow(
@@ -263,20 +265,18 @@ fn expand(item: ItemImpl, service_name: Option<String>) -> syn::Result<proc_macr
             || quote! { ::core::option::Option::None },
             |response| {
                 quote! {
-                    ::core::option::Option::Some(::rust_micro::registry::Value::new(
-                        ::core::any::type_name::<#response>(),
-                        ::core::any::type_name::<#response>(),
-                    ))
+                    ::core::option::Option::Some(
+                        ::rust_micro::registry::schema_value_of::<#response>()
+                    )
                 }
             },
         );
         quote! {
             ::rust_micro::registry::Endpoint {
                 name: #endpoint.to_owned(),
-                request: ::core::option::Option::Some(::rust_micro::registry::Value::new(
-                    ::core::any::type_name::<#request>(),
-                    ::core::any::type_name::<#request>(),
-                )),
+                request: ::core::option::Option::Some(
+                    ::rust_micro::registry::schema_value_of::<#request>()
+                ),
                 response: #response,
                 metadata: ::std::collections::BTreeMap::new(),
             }

@@ -101,12 +101,7 @@ async fn run(arguments: &[String]) -> Result<()> {
 
 fn config_from(arguments: &[String]) -> Result<Config> {
     let env: Vec<(String, String)> = std::env::vars().collect();
-    let flags: Vec<String> = arguments
-        .iter()
-        .filter(|argument| argument.starts_with("--"))
-        .cloned()
-        .collect();
-    Config::from_parts(&flags, &env)
+    Config::from_parts(arguments, &env)
 }
 
 fn client_for(config: &Config) -> Result<Client> {
@@ -337,4 +332,24 @@ async fn main() -> Result<()> {
 
     println!("created {}", root.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_space_separated_flag_values() -> Result<()> {
+        let arguments = vec![
+            "services".to_owned(),
+            "--registry".to_owned(),
+            "mdns".to_owned(),
+            "--server-address".to_owned(),
+            ":9100".to_owned(),
+        ];
+        let config = config_from(&arguments)?;
+        assert_eq!(config.registry, "mdns");
+        assert_eq!(config.server_address, ":9100");
+        Ok(())
+    }
 }

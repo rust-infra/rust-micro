@@ -1,7 +1,7 @@
 //! Dynamic configuration.
 //!
-//! Sources are merged in order (later wins): file, environment, flags. Values
-//! are addressed with dotted paths (`server.address`), matching
+//! Sources are merged in order (later wins): file, environment, flags, memory.
+//! Values are addressed with dotted paths (`server.address`), matching
 //! `go-micro.dev/v5/config`.
 
 use std::{
@@ -24,6 +24,23 @@ pub struct Config {
     values: BTreeMap<String, String>,
 }
 
+/// One configuration source, applied in declaration order.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A JSON file loaded with [`Config::from_file`].
+    File(PathBuf),
+    /// Environment variables with a prefix, loaded with
+    /// [`Config::from_env_with_prefix`].
+    Env {
+        /// Environment variable prefix, e.g. `MICRO_`.
+        prefix: String,
+    },
+    /// `--flag=value` / `--flag value` arguments.
+    Args(Vec<String>),
+    /// An in-memory configuration layer.
+    Memory(Config),
+}
+
 impl Config {
     /// Empty configuration.
     #[must_use]
@@ -44,6 +61,84 @@ impl Config {
             }
         }
         config
+    }
+
+    /// Parses `--flag=value` and `--flag value` arguments into dotted paths.
+    ///
+    /// # Errors
+    /// Fails when a flag is missing its value.
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        let mut config = Self::new();
+        let mut index = 0;
+        while index < args.len() {
+            let argument = &args[index];
+            let Some(flag) = argument.strip_prefix("--") else {
+                index += 1;
+                continue;
+            };
+            let (key, value) = if let Some((key, value)) = flag.split_once('=') {
+                (key, value.to_owned())
+            } else {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(Error::bad_request(
+                        "go.micro.config",
+                        format!("flag {argument} has no value"),
+                    ));
+                };
+                if value.starts_with("--") {
+                    return Err(Error::bad_request(
+                        "go.micro.config",
+                        format!("flag {argument} has no value"),
+                    ));
+                }
+                index += 1;
+                (flag, value.clone())
+            };
+            if key.is_empty() {
+                return Err(Error::bad_request(
+                    "go.micro.config",
+                    format!("invalid flag {argument}"),
+                ));
+            }
+            config.set(key.to_ascii_lowercase().replace('-', "."), value);
+            index += 1;
+        }
+        Ok(config)
+    }
+
+    /// Builds an in-memory layer from key/value pairs.
+    pub fn from_memory<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut config = Self::new();
+        for (key, value) in pairs {
+            config.set(key, value);
+        }
+        config
+    }
+
+    /// Loads and merges sources in order; later sources win.
+    ///
+    /// # Errors
+    /// Propagates file, argument, and parsing failures.
+    pub fn from_sources<I>(sources: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = Source>,
+    {
+        let mut config = Self::new();
+        for source in sources {
+            let layer = match source {
+                Source::File(path) => Self::from_file(path)?,
+                Source::Env { prefix } => Self::from_env_with_prefix(&prefix),
+                Source::Args(args) => Self::from_args(&args)?,
+                Source::Memory(layer) => layer,
+            };
+            config.merge(&layer);
+        }
+        Ok(config)
     }
 
     /// Loads a JSON object, flattening nested objects into dotted paths.
@@ -277,6 +372,21 @@ mod tests {
         overlay.set("a", "2");
         base.merge(&overlay);
         assert_eq!(base.get("a"), Some("2"));
+    }
+
+    #[test]
+    fn merges_memory_and_flag_sources() -> Result<()> {
+        let memory = Config::from_memory([("server.address", ":9000"), ("name", "memory")]);
+        let args = vec![
+            "--server-address=:9100".to_owned(),
+            "--mode".to_owned(),
+            "prod".to_owned(),
+        ];
+        let config = Config::from_sources([Source::Memory(memory), Source::Args(args)])?;
+        assert_eq!(config.get("server.address"), Some(":9100"));
+        assert_eq!(config.get("name"), Some("memory"));
+        assert_eq!(config.get("mode"), Some("prod"));
+        Ok(())
     }
 
     #[tokio::test]

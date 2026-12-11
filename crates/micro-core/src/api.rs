@@ -5,7 +5,7 @@
 //! | path | mode |
 //! | :--- | :--- |
 //! | `POST /rpc/{service}/{endpoint}` | call an RPC endpoint |
-//! | `POST /api/{service}/{endpoint}` | API/RPC forwarding with an `X-Micro-Mode` marker |
+//! | `POST /api/{service}/{endpoint}` | JSON API envelope around an RPC call |
 //! | `POST /event/{topic}` | publish a broker event |
 //! | `ANY /proxy/{service}/{*path}` | HTTP proxy to a discovered node |
 //!
@@ -18,10 +18,11 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::Response,
     routing::{any, post},
 };
+use serde_json::{Value, json};
 
 use crate::{
     broker::{Broker, Message},
@@ -93,7 +94,7 @@ async fn rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    forward_rpc(&gateway, &service, &endpoint, &headers, body, false).await
+    forward_rpc(&gateway, &service, &endpoint, &headers, body).await
 }
 
 async fn api(
@@ -102,7 +103,37 @@ async fn api(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    forward_rpc(&gateway, &service, &endpoint, &headers, body, true).await
+    if !body.is_empty() && serde_json::from_slice::<Value>(&body).is_err() {
+        return api_error(
+            &service,
+            &endpoint,
+            &Error::bad_request("go.micro.api", "request body must be JSON"),
+        );
+    }
+    let ctx = context_from_headers(&headers);
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(CONTENT_TYPE_JSON);
+    match gateway
+        .client
+        .call_raw(&ctx, &service, &endpoint, body, content_type)
+        .await
+    {
+        Ok(body) => {
+            let payload = serde_json::from_slice::<Value>(&body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "service": service,
+                    "endpoint": endpoint,
+                    "body": payload,
+                }),
+            )
+        }
+        Err(err) => api_error(&service, &endpoint, &err),
+    }
 }
 
 async fn forward_rpc(
@@ -111,7 +142,6 @@ async fn forward_rpc(
     endpoint: &str,
     headers: &HeaderMap,
     body: Bytes,
-    api_mode: bool,
 ) -> Response {
     let ctx = context_from_headers(headers);
     let content_type = headers
@@ -123,17 +153,32 @@ async fn forward_rpc(
         .call_raw(&ctx, service, endpoint, body, content_type)
         .await
     {
-        Ok(body) => {
-            let mut response = response(StatusCode::OK, body);
-            if api_mode {
-                response
-                    .headers_mut()
-                    .insert("X-Micro-Mode", HeaderValue::from_static("api"));
-            }
-            response
-        }
+        Ok(body) => response(StatusCode::OK, body),
         Err(err) => error_response(&err),
     }
+}
+
+fn api_error(service: &str, endpoint: &str, error: &Error) -> Response {
+    let status = status_for(error);
+    let detail = serde_json::from_str::<Value>(&error.to_json())
+        .unwrap_or_else(|_| Value::String(error.detail.clone()));
+    json_response(
+        status,
+        &json!({
+            "service": service,
+            "endpoint": endpoint,
+            "error": detail,
+        }),
+    )
+}
+
+fn json_response(status: StatusCode, value: &Value) -> Response {
+    let body = serde_json::to_vec(value).unwrap_or_default();
+    let mut response = response(status, Bytes::from(body));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 async fn event(
@@ -242,15 +287,19 @@ fn response_with_status(status: StatusCode, body: Bytes) -> Response {
 }
 
 fn error_response(error: &Error) -> Response {
-    let status = u16::try_from(error.code)
-        .ok()
-        .and_then(|code| StatusCode::from_u16(code).ok())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = status_for(error);
     let mut response = response(status, Bytes::from(error.to_json()));
     response
         .headers_mut()
         .insert("Content-Type", HeaderValue::from_static("application/json"));
     response
+}
+
+fn status_for(error: &Error) -> StatusCode {
+    u16::try_from(error.code)
+        .ok()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[cfg(test)]
@@ -281,6 +330,38 @@ mod tests {
             client,
             Arc::new(MemoryBroker::new()),
         )
+    }
+
+    async fn echo_gateway() -> (Server, Gateway) {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("echo")
+        });
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+        );
+        let gateway = Gateway::new(
+            "api",
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            client,
+            Arc::new(MemoryBroker::new()),
+        );
+        (server, gateway)
     }
 
     #[tokio::test]
@@ -331,6 +412,63 @@ mod tests {
                 .expect("body"),
             Bytes::from("hello")
         );
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn api_mode_returns_a_json_envelope() {
+        let (server, gateway) = echo_gateway().await;
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/echo/Echo.Call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"hello":"world"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type"),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        let body: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["service"], "echo");
+        assert_eq!(body["endpoint"], "Echo.Call");
+        assert_eq!(body["body"]["hello"], "world");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn api_mode_rejects_non_json_requests() {
+        let (server, gateway) = echo_gateway().await;
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/echo/Echo.Call")
+                    .body(Body::from("not json"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["error"]["code"], 400);
         server.stop().await.expect("stop");
     }
 

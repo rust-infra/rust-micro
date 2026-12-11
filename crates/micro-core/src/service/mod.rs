@@ -21,7 +21,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
-    broker::Broker,
+    broker::{Broker, SubscriberWrapper, WrappedBroker},
     client::{CallWrapper, Client, Options as ClientOptions, StreamWrapper},
     cmd::Config,
     errors::{Error, Result},
@@ -350,6 +350,7 @@ pub struct Builder {
     client_options: ClientOptions,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
+    subscriber_wrappers: Vec<SubscriberWrapper>,
 }
 
 impl Default for Builder {
@@ -370,6 +371,7 @@ impl Default for Builder {
             client_options: ClientOptions::default(),
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
+            subscriber_wrappers: Vec::new(),
         }
     }
 }
@@ -491,6 +493,13 @@ impl Builder {
         self
     }
 
+    /// Adds a subscriber middleware.
+    #[must_use]
+    pub fn wrap_subscriber(mut self, wrapper: SubscriberWrapper) -> Self {
+        self.subscriber_wrappers.push(wrapper);
+        self
+    }
+
     /// Builds the service.
     ///
     /// # Errors
@@ -518,9 +527,14 @@ impl Builder {
         };
         let broker = match self.broker {
             Some(broker) => Some(broker),
-            None => config
-                .build_broker_with_registry(Arc::clone(&registry))
-                .ok(),
+            None => Some(config.build_broker_with_registry(Arc::clone(&registry))?),
+        };
+        let broker = if self.subscriber_wrappers.is_empty() {
+            broker
+        } else {
+            broker.map(|broker| {
+                Arc::new(WrappedBroker::new(broker, self.subscriber_wrappers)) as Arc<dyn Broker>
+            })
         };
 
         let id = if self.id.is_empty() {
@@ -621,6 +635,66 @@ mod tests {
     fn requires_a_name() {
         let err = Service::builder().build().expect_err("name required");
         assert_eq!(err.code, 400);
+    }
+
+    #[test]
+    fn rejects_unknown_broker() {
+        let config = crate::cmd::Config {
+            broker: "missing-broker".to_owned(),
+            ..crate::cmd::Config::default()
+        };
+        let error = Service::builder()
+            .name("broker-test")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .from_config(config)
+            .build()
+            .expect_err("unknown broker must not be ignored");
+        assert_eq!(error.code, 400);
+        assert!(error.detail.contains("unknown broker"));
+    }
+
+    #[tokio::test]
+    async fn subscriber_wrappers_are_applied_to_the_service_broker() {
+        let called = Arc::new(parking_lot::Mutex::new(false));
+        let called_by_wrapper = Arc::clone(&called);
+        let wrapper: crate::broker::SubscriberWrapper = Arc::new(move |handler| {
+            let called = Arc::clone(&called_by_wrapper);
+            Arc::new(move |event| {
+                *called.lock() = true;
+                handler(event)
+            })
+        });
+        let broker: Arc<dyn Broker> = Arc::new(crate::broker::memory::MemoryBroker::new());
+        let service = Service::builder()
+            .name("subscriber-wrapper")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::clone(&broker))
+            .wrap_subscriber(wrapper)
+            .build()
+            .expect("service");
+        let subscriber = service
+            .broker()
+            .expect("broker")
+            .subscribe("events", crate::broker::handler(|_event| async move {}))
+            .await
+            .expect("subscribe");
+        service
+            .broker()
+            .expect("broker")
+            .publish(
+                "events",
+                crate::broker::Message {
+                    body: bytes::Bytes::from_static(b"x"),
+                    ..crate::broker::Message::default()
+                },
+            )
+            .await
+            .expect("publish");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(*called.lock());
+        subscriber.unsubscribe().await.expect("unsubscribe");
     }
 
     fn grouped_service(

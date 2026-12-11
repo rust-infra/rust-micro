@@ -254,8 +254,27 @@ fn macro_exposes_endpoint_schemas() {
         .iter()
         .find(|endpoint| endpoint.name == "Greeter.Hello")
         .expect("hello schema");
-    assert!(hello.request.is_some());
-    assert!(hello.response.is_some());
+    let request = hello.request.as_ref().expect("request schema");
+    assert_eq!(request.name, "HelloRequest");
+    assert_eq!(request.kind, "HelloRequest");
+    assert!(
+        request
+            .values
+            .iter()
+            .any(|value| value.name == "name" && value.kind == "string")
+    );
+    let response = hello.response.as_ref().expect("response schema");
+    assert_eq!(response.name, "HelloResponse");
+    assert_eq!(response.kind, "HelloResponse");
+    for field in ["greeting", "trace_id"] {
+        assert!(
+            response
+                .values
+                .iter()
+                .any(|value| value.name == field && value.kind == "string"),
+            "missing response field {field}"
+        );
+    }
 }
 
 #[test]
