@@ -68,12 +68,24 @@ impl ConsulRegistry {
     }
 
     async fn get_health(&self, name: &str) -> Result<Vec<HealthEntry>> {
+        self.get_health_with_index(name, None)
+            .await
+            .map(|(entries, _)| entries)
+    }
+
+    async fn get_health_with_index(
+        &self,
+        name: &str,
+        index: Option<u64>,
+    ) -> Result<(Vec<HealthEntry>, u64)> {
+        let mut url = format!("{}/v1/health/service/{name}?passing=true", self.base);
+        if let Some(index) = index {
+            url.push_str(&format!("&index={index}&wait=30s"));
+        }
         let response = self
             .client
-            .get(format!(
-                "{}/v1/health/service/{name}?passing=true",
-                self.base
-            ))
+            .get(url)
+            .timeout(Duration::from_secs(35))
             .send()
             .await
             .map_err(|err| {
@@ -85,10 +97,16 @@ impl ConsulRegistry {
                 format!("consul returned {}", response.status()),
             ));
         }
-        response
-            .json()
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.registry.consul", err.to_string()))
+        let next_index = response
+            .headers()
+            .get("x-consul-index")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        let entries = response.json().await.map_err(|err| {
+            Error::service_unavailable("go.micro.registry.consul", err.to_string())
+        })?;
+        Ok((entries, next_index))
     }
 }
 
@@ -285,6 +303,7 @@ impl Registry for ConsulRegistry {
                 client: self.client.clone(),
             }),
             service: opts.service,
+            index: Mutex::new(None),
             last: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(VecDeque::new()),
         }))
@@ -298,6 +317,7 @@ impl Registry for ConsulRegistry {
 struct ConsulWatcher {
     registry: Arc<ConsulRegistry>,
     service: String,
+    index: Mutex<Option<u64>>,
     last: Mutex<BTreeMap<String, Service>>,
     pending: Mutex<VecDeque<Event>>,
 }
@@ -309,14 +329,32 @@ impl Watcher for ConsulWatcher {
             if let Some(event) = self.pending.lock().await.pop_front() {
                 return Ok(Some(event));
             }
-            let current = if self.service.is_empty() {
-                self.registry.list_services().await?
+            let (current, delay) = if self.service.is_empty() {
+                (
+                    self.registry.list_services().await?,
+                    Some(Duration::from_secs(2)),
+                )
             } else {
-                match self.registry.get_services(&self.service).await {
-                    Ok(services) => services,
-                    Err(err) if err.code == 404 => Vec::new(),
+                let index = *self.index.lock().await;
+                let (entries, next_index) = match self
+                    .registry
+                    .get_health_with_index(&self.service, index)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) if err.code == 404 => (Vec::new(), index.unwrap_or_default()),
                     Err(err) => return Err(err),
-                }
+                };
+                *self.index.lock().await = Some(next_index);
+                (
+                    group_versions(
+                        &self.service,
+                        entries.into_iter().map(|entry| entry.service),
+                    )
+                    .into_values()
+                    .collect(),
+                    None,
+                )
             };
             let events = {
                 let mut last = self.last.lock().await;
@@ -331,7 +369,9 @@ impl Watcher for ConsulWatcher {
                 return Ok(Some(event));
             }
             drop(pending);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 

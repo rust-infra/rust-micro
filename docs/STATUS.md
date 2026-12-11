@@ -39,6 +39,8 @@ not blanket go-micro parity:
 - Runtime discovery uses `Registry::get_services` and aggregates nodes from all
   registered versions. The compatibility `Registry::get_service` still returns
   one version; drivers must not mix nodes across versions.
+- etcd watchers use native etcd watch; Consul service watchers use blocking
+  queries with `X-Consul-Index`. Consul watch-all still polls the catalog.
 
 The Go interoperability gate uses `go-micro.dev/v5` v5.30.1, auto-selects an
 active multicast IPv4 interface, and writes

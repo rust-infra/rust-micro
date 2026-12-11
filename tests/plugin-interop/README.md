@@ -25,7 +25,8 @@ include a multi-version case: Go and Rust `get_services` must both see every
 version with its own nodes. The single-version compatibility `get_service`
 must select one version and must not mix nodes from another. A watcher case
 verifies Rust emits create events for both versions and a delete event when one
-version is removed.
+version is removed; it exercises etcd's native watch and Consul blocking
+queries.
 
 ## Service addresses and port overrides
 

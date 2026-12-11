@@ -43,7 +43,7 @@ pub mod nats;
 pub mod rabbitmq;
 #[cfg(feature = "redis")]
 pub mod redis;
-#[cfg(any(feature = "consul", feature = "etcd"))]
+#[cfg(feature = "consul")]
 mod registry_watch;
 #[cfg(feature = "sql")]
 pub mod sql;
