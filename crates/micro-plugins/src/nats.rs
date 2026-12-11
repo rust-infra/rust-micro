@@ -15,6 +15,14 @@ use micro_core::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, task::JoinHandle};
 
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// NATS broker.
 pub struct NatsBroker {
     url: String,
@@ -58,8 +66,9 @@ impl NatsBroker {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct WireMessage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     header: BTreeMap<String, String>,
     body: String,
 }
@@ -119,9 +128,13 @@ impl Broker for NatsBroker {
 
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let payload = encode_message(&message)?;
-        self.client()
-            .await?
+        let client = self.client().await?;
+        client
             .publish(topic.to_owned(), bytes::Bytes::from(payload))
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        client
+            .flush()
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
     }
@@ -183,6 +196,9 @@ mod tests {
         };
         message.header_set("Micro-Topic", "orders");
         let encoded = encode_message(&message).expect("encode");
+        let text = String::from_utf8_lossy(&encoded);
+        assert!(text.contains("\"Header\""));
+        assert!(text.contains("\"Body\""));
         assert_eq!(decode_message(&encoded), message);
     }
 }

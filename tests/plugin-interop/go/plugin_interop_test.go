@@ -1,0 +1,325 @@
+package plugininterop
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	kafkabroker "github.com/micro/plugins/v5/broker/kafka"
+	natsbroker "github.com/micro/plugins/v5/broker/nats"
+	rabbitbroker "github.com/micro/plugins/v5/broker/rabbitmq"
+	redisbroker "github.com/micro/plugins/v5/broker/redis"
+	consulregistry "github.com/micro/plugins/v5/registry/consul"
+	etcdregistry "github.com/micro/plugins/v5/registry/etcd"
+	"go-micro.dev/v5/broker"
+	"go-micro.dev/v5/registry"
+)
+
+func env(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func helperPath() string {
+	return env("RUST_PLUGIN_HELPER", "../../../target/debug/plugin-interop")
+}
+
+type helperProcess struct {
+	command *exec.Cmd
+	scanner *bufio.Scanner
+	stderr  *bytes.Buffer
+}
+
+func startHelper(t *testing.T, args ...string) *helperProcess {
+	t.Helper()
+	cmd := exec.Command(helperPath(), args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("helper stdout: %v", err)
+	}
+	stderr := &bytes.Buffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	return &helperProcess{
+		command: cmd,
+		scanner: bufio.NewScanner(stdout),
+		stderr:  stderr,
+	}
+}
+
+func (process *helperProcess) line(t *testing.T, prefix string) string {
+	t.Helper()
+	for process.scanner.Scan() {
+		line := process.scanner.Text()
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	t.Fatalf("helper ended before %q: %s", prefix, process.stderr.String())
+	return ""
+}
+
+func runHelper(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(helperPath(), args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper %v: %v\n%s", args, err, output)
+	}
+	return string(output)
+}
+
+func brokerFor(t *testing.T, name, address string) broker.Broker {
+	t.Helper()
+	var instance broker.Broker
+	switch name {
+	case "nats":
+		instance = natsbroker.NewBroker(broker.Addrs(address))
+	case "redis":
+		instance = redisbroker.NewBroker(broker.Addrs(strings.TrimPrefix(address, "redis://")))
+	case "rabbitmq":
+		instance = rabbitbroker.NewBroker(broker.Addrs(address))
+	case "kafka":
+		instance = kafkabroker.NewBroker(broker.Addrs(address))
+	default:
+		t.Fatalf("unknown broker %s", name)
+	}
+	if err := instance.Connect(); err != nil {
+		t.Fatalf("%s connect: %v", name, err)
+	}
+	t.Cleanup(func() { _ = instance.Disconnect() })
+	return instance
+}
+
+func testBrokerCrossLanguage(t *testing.T, name, address string) {
+	t.Helper()
+	topic := fmt.Sprintf("plugin-%s-%d", name, time.Now().UnixNano())
+	goBody := "from-go-" + topic
+	rustBody := "from-rust-" + topic
+
+	t.Run("GoToRust", func(t *testing.T) {
+		process := startHelper(t,
+			"broker-subscribe",
+			"--broker", name,
+			"--address", address,
+			"--topic", topic,
+		)
+		process.line(t, "READY")
+		instance := brokerFor(t, name, address)
+		if err := instance.Publish(topic, &broker.Message{Body: []byte(goBody)}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+		line := process.line(t, "BODY:")
+		if line != "BODY:"+goBody {
+			t.Fatalf("rust received %q, want %q", line, "BODY:"+goBody)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		instance := brokerFor(t, name, address)
+		received := make(chan string, 4)
+		subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
+			received <- string(event.Message().Body)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		t.Cleanup(func() { _ = subscriber.Unsubscribe() })
+		time.Sleep(750 * time.Millisecond)
+		runHelper(t,
+			"broker-publish",
+			"--broker", name,
+			"--address", address,
+			"--topic", topic,
+			"--body", rustBody,
+		)
+		select {
+		case body := <-received:
+			if body != rustBody {
+				t.Fatalf("go received %q, want %q", body, rustBody)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Rust broker event")
+		}
+	})
+}
+
+func TestNATSBrokerCrossLanguage(t *testing.T) {
+	testBrokerCrossLanguage(t, "nats", env("MICRO_NATS_URL", "nats://127.0.0.1:4222"))
+}
+
+func TestRedisBrokerCrossLanguage(t *testing.T) {
+	testBrokerCrossLanguage(t, "redis", env("MICRO_REDIS_URL", "redis://127.0.0.1:6379"))
+}
+
+func TestRabbitMQBrokerCrossLanguage(t *testing.T) {
+	testBrokerCrossLanguage(t, "rabbitmq", env("MICRO_RABBIT_URL", "amqp://guest:guest@127.0.0.1:5672/%2f"))
+}
+
+func TestKafkaBrokerCrossLanguage(t *testing.T) {
+	address := env("MICRO_KAFKA_URL", "127.0.0.1:9092")
+	topic := fmt.Sprintf("plugin-kafka-%d", time.Now().UnixNano())
+	goBody := "from-go-" + topic
+	rustBody := "from-rust-" + topic
+
+	t.Run("GoToRust", func(t *testing.T) {
+		process := startHelper(t,
+			"broker-subscribe",
+			"--broker", "kafka",
+			"--address", address,
+			"--topic", topic,
+		)
+		process.line(t, "READY")
+		time.Sleep(1500 * time.Millisecond)
+		instance := brokerFor(t, "kafka", address)
+		for attempt := 0; attempt < 3; attempt++ {
+			if err := instance.Publish(topic, &broker.Message{Body: []byte(goBody)}); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			// The helper prints BODY only after receiving the event; a failed
+			// early publish is retried while the consumer establishes its offset.
+			time.Sleep(500 * time.Millisecond)
+		}
+		line := process.line(t, "BODY:")
+		if line != "BODY:"+goBody {
+			t.Fatalf("rust received %q, want %q", line, "BODY:"+goBody)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		instance := brokerFor(t, "kafka", address)
+		received := make(chan string, 4)
+		subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
+			received <- string(event.Message().Body)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		t.Cleanup(func() { _ = subscriber.Unsubscribe() })
+		time.Sleep(1500 * time.Millisecond)
+		for attempt := 0; attempt < 3; attempt++ {
+			runHelper(t,
+				"broker-publish",
+				"--broker", "kafka",
+				"--address", address,
+				"--topic", topic,
+				"--body", rustBody,
+			)
+			select {
+			case body := <-received:
+				if body != rustBody {
+					t.Fatalf("go received %q, want %q", body, rustBody)
+				}
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		t.Fatal("timed out waiting for Rust Kafka event")
+	})
+}
+
+func registryFor(t *testing.T, name, address string) registry.Registry {
+	t.Helper()
+	hostPort := strings.TrimPrefix(strings.TrimPrefix(address, "http://"), "https://")
+	var instance registry.Registry
+	switch name {
+	case "consul":
+		instance = consulregistry.NewRegistry(registry.Addrs(hostPort))
+	case "etcd":
+		instance = etcdregistry.NewRegistry(registry.Addrs(hostPort))
+	default:
+		t.Fatalf("unknown registry %s", name)
+	}
+	return instance
+}
+
+func testRegistryCrossLanguage(t *testing.T, name, address string) {
+	t.Helper()
+	instance := registryFor(t, name, address)
+	goService := &registry.Service{
+		Name:    "go-" + name,
+		Version: "v1",
+		Nodes: []*registry.Node{{
+			Id:      fmt.Sprintf("go-%s-%d", name, time.Now().UnixNano()),
+			Address: "127.0.0.1:19101",
+		}},
+	}
+	// The etcd plugin dereferences a nil lease unless a TTL is supplied.
+	if err := instance.Register(goService, registry.RegisterTTL(30*time.Second)); err != nil {
+		t.Fatalf("go register: %v", err)
+	}
+	t.Cleanup(func() { _ = instance.Deregister(goService) })
+	raw := runHelper(t,
+		"registry-get",
+		"--registry", name,
+		"--address", address,
+		"--service", goService.Name,
+	)
+	var found registry.Service
+	if err := json.Unmarshal([]byte(raw), &found); err != nil {
+		t.Fatalf("decode Rust registry result: %v\n%s", err, raw)
+	}
+	if len(found.Nodes) == 0 || found.Nodes[0].Address != "127.0.0.1:19101" {
+		t.Fatalf("Rust did not see Go node: %s", raw)
+	}
+
+	rustService := &registry.Service{
+		Name:    "rust-" + name,
+		Version: "v1",
+		Nodes: []*registry.Node{{
+			Id:      fmt.Sprintf("rust-%s-%d", name, time.Now().UnixNano()),
+			Address: "127.0.0.1:19102",
+		}},
+	}
+	runHelper(t,
+		"registry-register",
+		"--registry", name,
+		"--address", address,
+		"--service", rustService.Name,
+		"--node-id", rustService.Nodes[0].Id,
+		"--node-address", rustService.Nodes[0].Address,
+	)
+	t.Cleanup(func() {
+		runHelper(t,
+			"registry-deregister",
+			"--registry", name,
+			"--address", address,
+			"--service", rustService.Name,
+			"--node-id", rustService.Nodes[0].Id,
+			"--node-address", rustService.Nodes[0].Address,
+		)
+	})
+	services, err := instance.GetService(rustService.Name)
+	if err != nil {
+		t.Fatalf("go get Rust service: %v", err)
+	}
+	if len(services) == 0 || len(services[0].Nodes) == 0 || services[0].Nodes[0].Address != "127.0.0.1:19102" {
+		t.Fatalf("Go did not see Rust node: %#v", services)
+	}
+}
+
+func TestConsulRegistryCrossLanguage(t *testing.T) {
+	testRegistryCrossLanguage(t, "consul", env("MICRO_CONSUL_URL", "http://127.0.0.1:8500"))
+}
+
+func TestEtcdRegistryCrossLanguage(t *testing.T) {
+	testRegistryCrossLanguage(t, "etcd", env("MICRO_ETCD_URL", "http://127.0.0.1:2379"))
+}

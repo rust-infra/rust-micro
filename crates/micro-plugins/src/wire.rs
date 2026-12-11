@@ -9,9 +9,18 @@ use micro_core::{
 };
 use serde::{Deserialize, Serialize};
 
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct WireMessage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     header: BTreeMap<String, String>,
     body: String,
 }
@@ -52,6 +61,9 @@ mod tests {
         };
         message.header_set("Micro-Topic", "orders");
         let encoded = encode(&message).expect("encode");
+        let text = String::from_utf8_lossy(&encoded);
+        assert!(text.contains("\"Header\""));
+        assert!(text.contains("\"Body\""));
         assert_eq!(decode(&encoded), message);
     }
 }

@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "External infrastructure drivers for rust-micro (gRPC, etcd, consul, NATS, Redis, MQ, SQL)"
 
+[[bin]]
+name = "plugin-interop"
+path = "src/bin/plugin_interop.rs"
+required-features = ["consul", "etcd", "kafka", "nats", "rabbitmq", "redis"]
+
 [dependencies]
 async-nats = { version = "0.53", optional = true }
 async-trait.workspace = true

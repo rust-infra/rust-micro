@@ -61,6 +61,10 @@ impl SqlStore {
     fn mysql(&self) -> bool {
         self.url.starts_with("mysql:")
     }
+
+    fn postgres(&self) -> bool {
+        self.url.starts_with("postgres:") || self.url.starts_with("postgresql:")
+    }
 }
 
 #[async_trait]
@@ -81,7 +85,12 @@ impl Store for SqlStore {
 
     async fn read(&self, key: &str) -> Result<Option<Record>> {
         let pool = self.pool().await?;
-        let row = sqlx::query("SELECT value, expiry FROM micro_store WHERE store_key = ?")
+        let query = if self.postgres() {
+            "SELECT value, expiry FROM micro_store WHERE store_key = $1"
+        } else {
+            "SELECT value, expiry FROM micro_store WHERE store_key = ?"
+        };
+        let row = sqlx::query(query)
             .bind(key)
             .fetch_optional(&pool)
             .await
@@ -89,9 +98,21 @@ impl Store for SqlStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let value: String = row
-            .try_get("value")
-            .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
+        let value = if self.mysql() {
+            let bytes: Vec<u8> = row.try_get("value").map_err(|err| {
+                Error::internal_server_error("go.micro.store.sql", err.to_string())
+            })?;
+            String::from_utf8(bytes).map_err(|err| {
+                Error::internal_server_error(
+                    "go.micro.store.sql",
+                    format!("invalid UTF-8 store value: {err}"),
+                )
+            })?
+        } else {
+            row.try_get("value").map_err(|err| {
+                Error::internal_server_error("go.micro.store.sql", err.to_string())
+            })?
+        };
         let expiry: i64 = row
             .try_get("expiry")
             .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
@@ -129,6 +150,9 @@ impl Store for SqlStore {
         let query = if self.mysql() {
             "INSERT INTO micro_store (store_key, value, expiry) VALUES (?, ?, ?) \
              ON DUPLICATE KEY UPDATE value = VALUES(value), expiry = VALUES(expiry)"
+        } else if self.postgres() {
+            "INSERT INTO micro_store (store_key, value, expiry) VALUES ($1, $2, $3) \
+             ON CONFLICT (store_key) DO UPDATE SET value = excluded.value, expiry = excluded.expiry"
         } else {
             "INSERT INTO micro_store (store_key, value, expiry) VALUES (?, ?, ?) \
              ON CONFLICT(store_key) DO UPDATE SET value = excluded.value, expiry = excluded.expiry"
@@ -145,7 +169,12 @@ impl Store for SqlStore {
 
     async fn delete(&self, key: &str) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query("DELETE FROM micro_store WHERE store_key = ?")
+        let query = if self.postgres() {
+            "DELETE FROM micro_store WHERE store_key = $1"
+        } else {
+            "DELETE FROM micro_store WHERE store_key = ?"
+        };
+        sqlx::query(query)
             .bind(key)
             .execute(&pool)
             .await
@@ -161,17 +190,21 @@ impl Store for SqlStore {
             i64::try_from(opts.limit).unwrap_or(i64::MAX)
         };
         let offset = i64::try_from(opts.offset).unwrap_or(0);
-        let rows = sqlx::query(
+        let query = if self.postgres() {
+            "SELECT store_key FROM micro_store WHERE store_key LIKE $1 AND store_key LIKE $2 \
+             ORDER BY store_key LIMIT $3 OFFSET $4"
+        } else {
             "SELECT store_key FROM micro_store WHERE store_key LIKE ? AND store_key LIKE ? \
-             ORDER BY store_key LIMIT ? OFFSET ?",
-        )
-        .bind(format!("{}%", opts.prefix))
-        .bind(format!("%{}", opts.suffix))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await
-        .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
+             ORDER BY store_key LIMIT ? OFFSET ?"
+        };
+        let rows = sqlx::query(query)
+            .bind(format!("{}%", opts.prefix))
+            .bind(format!("%{}", opts.suffix))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&pool)
+            .await
+            .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
         let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             keys.push(row.try_get::<String, _>("store_key").map_err(|err| {
@@ -194,17 +227,17 @@ pub fn store(url: impl Into<String>) -> Arc<dyn Store> {
 
 /// Registers the SQL store driver with `micro_core::cmd`.
 pub fn register() {
-    micro_core::cmd::register_store(
-        "sql",
-        Arc::new(|config: &micro_core::cmd::Config| {
-            let url = config
-                .store_address
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "sqlite::memory:".to_owned());
-            Ok(Arc::new(SqlStore::new(url)) as Arc<dyn Store>)
-        }),
-    );
+    let factory: micro_core::cmd::StoreFactory = Arc::new(|config: &micro_core::cmd::Config| {
+        let url = config
+            .store_address
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "sqlite::memory:".to_owned());
+        Ok(Arc::new(SqlStore::new(url)) as Arc<dyn Store>)
+    });
+    for name in ["sql", "postgres", "mysql", "sqlite"] {
+        micro_core::cmd::register_store(name, Arc::clone(&factory));
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +278,18 @@ mod tests {
                 .expect("list"),
             vec!["a/1".to_owned()]
         );
+    }
+
+    #[test]
+    fn registers_driver_aliases() {
+        register();
+        for name in ["sql", "postgres", "mysql", "sqlite"] {
+            let config = micro_core::cmd::Config {
+                store: name.to_owned(),
+                store_address: vec!["sqlite::memory:".to_owned()],
+                ..micro_core::cmd::Config::default()
+            };
+            assert!(config.build_store().is_ok(), "missing store alias {name}");
+        }
     }
 }

@@ -16,6 +16,14 @@ use micro_core::{
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Consul registry.
 pub struct ConsulRegistry {
     base: String,
@@ -93,13 +101,13 @@ struct ConsulService {
     id: String,
     #[serde(rename = "Service", default)]
     name: String,
-    #[serde(rename = "Tags", default)]
+    #[serde(rename = "Tags", default, deserialize_with = "null_default")]
     tags: Vec<String>,
     #[serde(rename = "Address", default)]
     address: String,
     #[serde(rename = "Port", default)]
     port: u16,
-    #[serde(rename = "Meta", default)]
+    #[serde(rename = "Meta", default, deserialize_with = "null_default")]
     meta: BTreeMap<String, String>,
 }
 

@@ -43,3 +43,11 @@ export MICRO_POSTGRES_URL="${MICRO_POSTGRES_URL:-postgres://micro:micro@127.0.0.
 export MICRO_MYSQL_URL="${MICRO_MYSQL_URL:-mysql://micro:micro@127.0.0.1:3306/micro}"
 
 cargo test -p micro-plugins --all-features --test plugin_interop -- --nocapture
+
+cargo build -p micro-plugins --all-features --bin plugin-interop
+export RUST_PLUGIN_HELPER="$root/target/debug/plugin-interop"
+
+(
+  cd "$root/tests/plugin-interop/go"
+  go test -v -count=1 ./...
+)

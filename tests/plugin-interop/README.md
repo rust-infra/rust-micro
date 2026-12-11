@@ -24,3 +24,8 @@ ports):
 `MICRO_PLUGIN_INTEROP=1` enables the external-service tests. Without it, only
 the in-process gRPC transport and SQLite store tests run. The runner sets the
 variable and is fail-closed once the infrastructure is up.
+
+The runner also builds the `plugin-interop` Rust helper and runs the Go module
+in `go/`. Those tests use the official Go go-micro plugins for Consul, etcd,
+NATS, Redis, RabbitMQ, and Kafka, and verify Go -> Rust and Rust -> Go traffic for
+each broker and registry.
