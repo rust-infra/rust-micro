@@ -1,9 +1,9 @@
 services:
   consul:
-    image: hashicorp/consul:1.20
+    image: ${MICRO_CONSUL_IMAGE:-hashicorp/consul:1.20}
     command: ["agent", "-dev", "-client=0.0.0.0"]
     ports:
-      - "8500:8500"
+      - "${MICRO_CONSUL_PORT:-8500}:8500"
     healthcheck:
       test: ["CMD", "consul", "members"]
       interval: 2s
@@ -11,14 +11,14 @@ services:
       retries: 30
 
   etcd:
-    image: gcr.io/etcd-development/etcd:v3.5.17
+    image: ${MICRO_ETCD_IMAGE:-gcr.io/etcd-development/etcd:v3.5.17}
     command:
       - etcd
       - --name=etcd
       - --advertise-client-urls=http://0.0.0.0:2379
       - --listen-client-urls=http://0.0.0.0:2379
     ports:
-      - "2379:2379"
+      - "${MICRO_ETCD_PORT:-2379}:2379"
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
       interval: 2s
@@ -26,16 +26,16 @@ services:
       retries: 30
 
   nats:
-    image: nats:2.10
+    image: ${MICRO_NATS_IMAGE:-nats:2.10}
     command: ["-js", "-m", "8222"]
     ports:
-      - "4222:4222"
-      - "8222:8222"
+      - "${MICRO_NATS_PORT:-4222}:4222"
+      - "${MICRO_NATS_MONITOR_PORT:-8222}:8222"
 
   redis:
-    image: redis:7.4
+    image: ${MICRO_REDIS_IMAGE:-redis:7.4}
     ports:
-      - "6379:6379"
+      - "${MICRO_REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -43,10 +43,10 @@ services:
       retries: 30
 
   rabbitmq:
-    image: rabbitmq:3.13-management
+    image: ${MICRO_RABBIT_IMAGE:-rabbitmq:3.13-management}
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "${MICRO_RABBIT_PORT:-5672}:5672"
+      - "${MICRO_RABBIT_MANAGEMENT_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 2s
@@ -54,34 +54,35 @@ services:
       retries: 30
 
   kafka:
-    image: apache/kafka:3.9.0
+    image: ${MICRO_KAFKA_IMAGE:-apache/kafka:3.9.1}
     ports:
-      - "9092:9092"
+      - "${MICRO_KAFKA_PORT:-9092}:9093"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9093,CONTROLLER://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:${MICRO_KAFKA_PORT:-9092}
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9094
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list"]
       interval: 3s
       timeout: 3s
       retries: 30
 
   postgres:
-    image: postgres:16
+    image: ${MICRO_POSTGRES_IMAGE:-postgres:17-alpine}
     environment:
       POSTGRES_USER: micro
       POSTGRES_PASSWORD: micro
       POSTGRES_DB: micro
     ports:
-      - "5432:5432"
+      - "${MICRO_POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U micro"]
       interval: 2s
@@ -89,14 +90,14 @@ services:
       retries: 30
 
   mysql:
-    image: mysql:8.4
+    image: ${MICRO_MYSQL_IMAGE:-mysql:8.4}
     environment:
       MYSQL_ROOT_PASSWORD: micro
       MYSQL_DATABASE: micro
       MYSQL_USER: micro
       MYSQL_PASSWORD: micro
     ports:
-      - "3306:3306"
+      - "${MICRO_MYSQL_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-umicro", "-pmicro"]
       interval: 2s

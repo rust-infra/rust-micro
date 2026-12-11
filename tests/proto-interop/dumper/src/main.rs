@@ -6,12 +6,26 @@ use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("--print-protoc") {
+        match protoc_bin_vendored::protoc_bin_path() {
+            Ok(path) => {
+                println!("{}", path.display());
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("vendored protoc unavailable: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut proto = None;
     let mut out = None;
-    while let Some(argument) = args.next() {
+    let mut pending = first.into_iter().chain(args);
+    while let Some(argument) = pending.next() {
         match argument.as_str() {
-            "--proto" => proto = args.next().map(PathBuf::from),
-            "--out" => out = args.next().map(PathBuf::from),
+            "--proto" => proto = pending.next().map(PathBuf::from),
+            "--out" => out = pending.next().map(PathBuf::from),
             other => {
                 eprintln!("unknown argument {other}");
                 return ExitCode::FAILURE;

@@ -36,15 +36,23 @@ impl MemoryBroker {
 
 #[async_trait]
 impl Broker for MemoryBroker {
+    #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "memory"), err)]
     async fn connect(&self) -> Result<()> {
         Ok(())
     }
 
+    #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "memory"), err)]
     async fn disconnect(&self) -> Result<()> {
         self.inner.lock().topics.clear();
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.publish",
+        skip(self, message),
+        fields(micro.broker = "memory", micro.topic = %topic, payload.bytes = message.body.len()),
+        err
+    )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let handlers: Vec<Handler> = self
             .inner
@@ -69,13 +77,22 @@ impl Broker for MemoryBroker {
 
         for handler in handlers {
             let event = event.clone();
-            tokio::spawn(async move {
-                handler(event).await;
-            });
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    handler(event).await;
+                },
+                tracing::Span::current(),
+            ));
         }
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler),
+        fields(micro.broker = "memory", micro.topic = %topic),
+        err
+    )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         let id = crate::util::unique_id("");
         self.inner

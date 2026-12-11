@@ -257,52 +257,55 @@ impl MdnsRegistry {
         let registry_ttl = self.ttl;
         let worker = Arc::clone(&udp);
 
-        tokio::spawn(async move {
-            let mut buffer = vec![0_u8; 9000];
-            loop {
-                let (read, from) = match worker.recv_from(&mut buffer).await {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "mdns receive failed");
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut buffer = vec![0_u8; 9000];
+                loop {
+                    let (read, from) = match worker.recv_from(&mut buffer).await {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "mdns receive failed");
+                            continue;
+                        }
+                    };
+                    let packet = match dns::Message::decode(&buffer[..read]) {
+                        Ok(packet) => packet,
+                        Err(err) => {
+                            tracing::trace!(error = %err, "ignoring malformed mdns packet");
+                            continue;
+                        }
+                    };
+                    if !packet.is_response() {
+                        tracing::debug!(
+                            questions = ?packet
+                                .questions
+                                .iter()
+                                .map(|question| (&question.name, question.qtype))
+                                .collect::<Vec<_>>(),
+                            "mdns query received"
+                        );
+                        if let Err(err) = answer_queries(QueryResponse {
+                            packet: &packet,
+                            socket: &worker,
+                            entries: &entries,
+                            local_services: &local_services,
+                            domain: &domain,
+                            host: &host,
+                            interface,
+                            ttl: registry_ttl,
+                            requester: from,
+                        })
+                        .await
+                        {
+                            tracing::trace!(error = %err, "mdns query response failed");
+                        }
                         continue;
                     }
-                };
-                let packet = match dns::Message::decode(&buffer[..read]) {
-                    Ok(packet) => packet,
-                    Err(err) => {
-                        tracing::trace!(error = %err, "ignoring malformed mdns packet");
-                        continue;
-                    }
-                };
-                if !packet.is_response() {
-                    tracing::debug!(
-                        questions = ?packet
-                            .questions
-                            .iter()
-                            .map(|question| (&question.name, question.qtype))
-                            .collect::<Vec<_>>(),
-                        "mdns query received"
-                    );
-                    if let Err(err) = answer_queries(QueryResponse {
-                        packet: &packet,
-                        socket: &worker,
-                        entries: &entries,
-                        local_services: &local_services,
-                        domain: &domain,
-                        host: &host,
-                        interface,
-                        ttl: registry_ttl,
-                        requester: from,
-                    })
-                    .await
-                    {
-                        tracing::trace!(error = %err, "mdns query response failed");
-                    }
-                    continue;
+                    ingest(&packet, from, &entries, &watchers, &domain);
                 }
-                ingest(&packet, from, &entries, &watchers, &domain);
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
 
         Ok(udp)
     }

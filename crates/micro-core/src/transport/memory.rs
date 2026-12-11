@@ -190,14 +190,17 @@ mod tests {
         let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
         let addr = listener.addr().to_string();
 
-        let client = tokio::spawn(async move {
-            let mut socket = transport.dial(&addr).await.expect("dial");
-            let mut frame = Message::default();
-            frame.header_set("Micro-Id", "1");
-            frame.body = Bytes::from_static(b"ping");
-            socket.send(frame).await.expect("send");
-            socket.recv().await.expect("recv")
-        });
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = transport.dial(&addr).await.expect("dial");
+                let mut frame = Message::default();
+                frame.header_set("Micro-Id", "1");
+                frame.body = Bytes::from_static(b"ping");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
 
         let mut server_socket = listener.accept().await.expect("accept");
         let frame = server_socket.recv().await.expect("server recv");

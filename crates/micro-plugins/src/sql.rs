@@ -69,6 +69,7 @@ impl SqlStore {
 
 #[async_trait]
 impl Store for SqlStore {
+    #[tracing::instrument(name = "store.init", skip(self), fields(micro.store = "sql"), err)]
     async fn init(&self) -> Result<()> {
         let pool = self.pool().await?;
         sqlx::query(
@@ -83,6 +84,7 @@ impl Store for SqlStore {
         Ok(())
     }
 
+    #[tracing::instrument(name = "store.read", skip(self, key), fields(micro.store = "sql"), err)]
     async fn read(&self, key: &str) -> Result<Option<Record>> {
         let pool = self.pool().await?;
         let query = if self.postgres() {
@@ -129,6 +131,7 @@ impl Store for SqlStore {
         }))
     }
 
+    #[tracing::instrument(name = "store.read_many", skip(self, keys), fields(micro.store = "sql"), err)]
     async fn read_many(&self, keys: &[String]) -> Result<Vec<Record>> {
         let mut records = Vec::with_capacity(keys.len());
         for key in keys {
@@ -139,6 +142,7 @@ impl Store for SqlStore {
         Ok(records)
     }
 
+    #[tracing::instrument(name = "store.write", skip(self, record, opts), fields(micro.store = "sql"), err)]
     async fn write(&self, record: Record, opts: WriteOptions) -> Result<()> {
         let pool = self.pool().await?;
         let expiry = if opts.ttl > 0 {
@@ -167,6 +171,7 @@ impl Store for SqlStore {
         Ok(())
     }
 
+    #[tracing::instrument(name = "store.delete", skip(self, key), fields(micro.store = "sql"), err)]
     async fn delete(&self, key: &str) -> Result<()> {
         let pool = self.pool().await?;
         let query = if self.postgres() {
@@ -182,36 +187,45 @@ impl Store for SqlStore {
         Ok(())
     }
 
+    #[tracing::instrument(name = "store.list", skip(self, opts), fields(micro.store = "sql"), err)]
     async fn list(&self, opts: ListOptions) -> Result<Vec<String>> {
         let pool = self.pool().await?;
-        let limit = if opts.limit == 0 {
-            i64::MAX
-        } else {
-            i64::try_from(opts.limit).unwrap_or(i64::MAX)
-        };
-        let offset = i64::try_from(opts.offset).unwrap_or(0);
+        let now = micro_core::util::unix_seconds();
         let query = if self.postgres() {
-            "SELECT store_key FROM micro_store WHERE store_key LIKE $1 AND store_key LIKE $2 \
-             ORDER BY store_key LIMIT $3 OFFSET $4"
+            "SELECT store_key, expiry FROM micro_store \
+             WHERE expiry = 0 OR expiry > $1 ORDER BY store_key"
         } else {
-            "SELECT store_key FROM micro_store WHERE store_key LIKE ? AND store_key LIKE ? \
-             ORDER BY store_key LIMIT ? OFFSET ?"
+            "SELECT store_key, expiry FROM micro_store \
+             WHERE expiry = 0 OR expiry > ? ORDER BY store_key"
         };
         let rows = sqlx::query(query)
-            .bind(format!("{}%", opts.prefix))
-            .bind(format!("%{}", opts.suffix))
-            .bind(limit)
-            .bind(offset)
+            .bind(now)
             .fetch_all(&pool)
             .await
             .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
         let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
-            keys.push(row.try_get::<String, _>("store_key").map_err(|err| {
+            let key = row.try_get::<String, _>("store_key").map_err(|err| {
                 Error::internal_server_error("go.micro.store.sql", err.to_string())
-            })?);
+            })?;
+            let expiry: i64 = row.try_get("expiry").map_err(|err| {
+                Error::internal_server_error("go.micro.store.sql", err.to_string())
+            })?;
+            if expiry != 0 && expiry <= now
+                || !key.starts_with(&opts.prefix)
+                || !key.ends_with(&opts.suffix)
+            {
+                continue;
+            }
+            keys.push(key);
         }
-        Ok(keys)
+        let offset = opts.offset.min(keys.len());
+        let limit = if opts.limit == 0 {
+            keys.len()
+        } else {
+            offset.saturating_add(opts.limit).min(keys.len())
+        };
+        Ok(keys[offset..limit].to_vec())
     }
 
     fn string(&self) -> String {
@@ -278,6 +292,46 @@ mod tests {
                 .expect("list"),
             vec!["a/1".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_uses_literal_prefix_suffix_and_omits_expired_records() {
+        let store = SqlStore::new("sqlite::memory:");
+        store.init().await.expect("init");
+        for key in ["a%b-tail", "aXb-tail", "a%b-other"] {
+            store
+                .write(
+                    Record {
+                        key: key.to_owned(),
+                        value: vec![1],
+                        expiry: 0,
+                    },
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("write");
+        }
+        store
+            .write(
+                Record {
+                    key: "a%b-expired".to_owned(),
+                    value: vec![1],
+                    expiry: micro_core::util::unix_seconds() - 1,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write expired");
+
+        let keys = store
+            .list(ListOptions {
+                prefix: "a%".to_owned(),
+                suffix: "-tail".to_owned(),
+                ..ListOptions::default()
+            })
+            .await
+            .expect("list");
+        assert_eq!(keys, ["a%b-tail"]);
     }
 
     #[test]

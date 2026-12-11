@@ -92,6 +92,7 @@ pub struct Stream {
     id: String,
     content_type: String,
     closed: bool,
+    input_closed: bool,
     peer_closed: bool,
 }
 
@@ -162,7 +163,7 @@ impl Stream {
     /// # Errors
     /// Fails after close or when the transport write fails.
     pub async fn send_raw(&mut self, body: Bytes) -> Result<()> {
-        if self.closed || self.peer_closed {
+        if self.closed || self.input_closed || self.peer_closed {
             return Err(Error::conflict("go.micro.client", "stream is closed"));
         }
         let frame = self.request_frame(body, None);
@@ -185,17 +186,29 @@ impl Stream {
         self.send_raw(codec::proto::encode(message)?).await
     }
 
-    /// Sends EOS and closes the transport.
+    /// Sends EOS to the peer while keeping the receive side open.
     ///
     /// # Errors
     /// Fails when the EOS frame cannot be written.
-    pub async fn close(&mut self) -> Result<()> {
-        if self.closed || self.peer_closed {
+    pub async fn finish_input(&mut self) -> Result<()> {
+        if self.input_closed || self.peer_closed {
             return Ok(());
         }
-        self.closed = true;
+        self.input_closed = true;
         let frame = self.request_frame(Bytes::new(), Some(crate::server::EOS));
-        self.socket.send(frame).await?;
+        self.socket.send(frame).await
+    }
+
+    /// Sends EOS and closes the transport.
+    ///
+    /// # Errors
+    /// Fails when EOS cannot be written or the transport cannot be closed.
+    pub async fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.finish_input().await?;
+        self.closed = true;
         self.socket.close().await
     }
 
@@ -294,6 +307,15 @@ impl Client {
         &self.codecs
     }
 
+    pub(crate) async fn select_node(&self, service: &str) -> Result<crate::registry::Node> {
+        let record = self.registry.get_service(service).await?;
+        self.selector.select(&record).await
+    }
+
+    pub(crate) async fn mark_node(&self, node: &crate::registry::Node, ok: bool) {
+        self.selector.mark(node, ok).await;
+    }
+
     /// Typed call using the JSON codec.
     ///
     /// # Errors
@@ -330,7 +352,7 @@ impl Client {
     {
         let body = codec::json::encode(request)?;
         let response = self
-            .call_raw(ctx, service, endpoint, body, CONTENT_TYPE_JSON)
+            .call_raw(ctx, service, endpoint, body, &self.options.content_type)
             .await?;
         codec::json::decode(&response)
     }
@@ -348,8 +370,9 @@ impl Client {
             micro.endpoint = %endpoint,
             micro.id = %ctx.id(),
             micro.codec = %content_type,
-            err
-        )
+            micro.traceparent = %ctx.value("traceparent").unwrap_or("")
+        ),
+        err
     )]
     pub async fn call_raw(
         &self,
@@ -387,9 +410,13 @@ impl Client {
     ) -> Result<Bytes> {
         let mut attempt = 0;
         loop {
-            let result = self
-                .attempt(ctx, service, endpoint, body.clone(), content_type)
-                .await;
+            let timeout = self.timeout_for(ctx)?;
+            let result = tokio::time::timeout(
+                timeout,
+                self.attempt(ctx, service, endpoint, body.clone(), content_type),
+            )
+            .await
+            .map_err(|_| self.timeout_error(ctx, service, endpoint))?;
             match result {
                 Ok(response) => return Ok(response),
                 Err(err) if err.code >= 500 && attempt < self.options.retries => {
@@ -420,7 +447,7 @@ impl Client {
             service,
             endpoint,
             codec::json::encode(request)?,
-            CONTENT_TYPE_JSON,
+            &self.options.content_type,
         )
         .await
     }
@@ -429,6 +456,18 @@ impl Client {
     ///
     /// # Errors
     /// Fails when discovery, dialing, or the initial send fails.
+    #[tracing::instrument(
+        name = "rpc.stream.open",
+        skip(self, body),
+        fields(
+            micro.service = %service,
+            micro.endpoint = %endpoint,
+            micro.id = %ctx.id(),
+            micro.codec = %content_type,
+            micro.traceparent = %ctx.value("traceparent").unwrap_or("")
+        ),
+        err
+    )]
     pub async fn stream_raw(
         &self,
         ctx: &Context,
@@ -463,22 +502,28 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Stream> {
-        let record = self.registry.get_service(service).await?;
-        let node = self.selector.select(&record).await?;
-        let mut socket = self.transport.dial(&node.address).await?;
-
-        let initial = request_frame_for(ctx, service, endpoint, ctx.id(), content_type, body, None);
-        socket.send(initial).await?;
-        Ok(Stream {
-            socket,
-            context: ctx.clone(),
-            service: service.to_owned(),
-            endpoint: endpoint.to_owned(),
-            id: ctx.id().to_owned(),
-            content_type: content_type.to_owned(),
-            closed: false,
-            peer_closed: false,
+        let timeout = self.timeout_for(ctx)?;
+        tokio::time::timeout(timeout, async {
+            let record = self.registry.get_service(service).await?;
+            let node = self.selector.select(&record).await?;
+            let mut socket = self.transport.dial(&node.address).await?;
+            let initial =
+                request_frame_for(ctx, service, endpoint, ctx.id(), content_type, body, None);
+            socket.send(initial).await?;
+            Ok(Stream {
+                socket,
+                context: ctx.clone(),
+                service: service.to_owned(),
+                endpoint: endpoint.to_owned(),
+                id: ctx.id().to_owned(),
+                content_type: content_type.to_owned(),
+                closed: false,
+                input_closed: false,
+                peer_closed: false,
+            })
         })
+        .await
+        .map_err(|_| self.timeout_error(ctx, service, endpoint))?
     }
 
     async fn attempt(
@@ -509,17 +554,7 @@ impl Client {
             socket.recv().await
         };
 
-        let response = tokio::time::timeout(self.options.timeout, exchange)
-            .await
-            .map_err(|_| {
-                Error::timeout(
-                    "go.micro.client",
-                    format!(
-                        "call {service}.{endpoint} timed out after {:?}",
-                        self.options.timeout
-                    ),
-                )
-            })??;
+        let response = exchange.await?;
 
         if let Some(raw) = response.header_get("Micro-Error")
             && !raw.is_empty()
@@ -530,6 +565,25 @@ impl Client {
 
         self.selector.mark(&node, true).await;
         Ok(response.body)
+    }
+
+    fn timeout_for(&self, ctx: &Context) -> Result<Duration> {
+        match ctx.remaining() {
+            Some(remaining) if remaining.is_zero() => Err(self.timeout_error(ctx, "", "")),
+            Some(remaining) => Ok(remaining.min(self.options.timeout)),
+            None => Ok(self.options.timeout),
+        }
+    }
+
+    fn timeout_error(&self, ctx: &Context, service: &str, endpoint: &str) -> Error {
+        Error::timeout(
+            "go.micro.client",
+            format!(
+                "call {service}.{endpoint} timed out (client timeout {:?}, remaining {:?})",
+                self.options.timeout,
+                ctx.remaining()
+            ),
+        )
     }
 
     /// Metadata merged into a frame envelope; exposed for the API gateway and
@@ -713,6 +767,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_calls_use_configured_content_type() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("content-type")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.ContentType",
+                |ctx, _body| async move {
+                    codec::json::encode(&(
+                        ctx.value("Content-Type").unwrap_or_default().to_owned(),
+                        ctx.value("traceparent").unwrap_or_default().to_owned(),
+                    ))
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let content_type = "application/json; charset=utf-8";
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            content_type: content_type.to_owned(),
+            ..Options::default()
+        });
+        let mut context = Context::new("content-type-test");
+        context.set_value(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        );
+        let response: (String, String) = client
+            .call_with_context(
+                &context,
+                "content-type",
+                "Test.ContentType",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("call");
+        assert_eq!(response.0, content_type);
+        assert_eq!(response.1, context.value("traceparent").unwrap_or_default());
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn context_deadline_bounds_the_whole_call() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("deadline")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Slow",
+                |_ctx, body| async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(body)
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        );
+        let mut context = Context::new("deadline-test");
+        context.set_deadline(Duration::from_millis(10));
+        let error = client
+            .call_raw(
+                &context,
+                "deadline",
+                "Test.Slow",
+                Bytes::new(),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect_err("deadline should stop the call");
+        assert_eq!(error.code, 408);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn call_wrappers_wrap_the_client() {
         let registry = MemoryRegistry::new();
         let transport = MemoryTransport::new();
@@ -881,8 +1031,9 @@ mod tests {
             stream.recv_raw().await.expect("second").expect("message"),
             Bytes::from_static(br#"{"seq":1}"#)
         );
-        stream.close().await.expect("close");
+        stream.finish_input().await.expect("finish input");
         assert!(stream.recv_raw().await.expect("clean eos").is_none());
+        stream.close().await.expect("close transport");
         server.stop().await.expect("stop");
     }
 

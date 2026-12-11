@@ -25,11 +25,14 @@ import (
 	micro "go-micro.dev/v5"
 	"go-micro.dev/v5/broker"
 	"go-micro.dev/v5/client"
+	debughandler "go-micro.dev/v5/debug/handler"
+	debugproto "go-micro.dev/v5/debug/proto"
 	merrors "go-micro.dev/v5/errors"
 	"go-micro.dev/v5/metadata"
 	"go-micro.dev/v5/registry"
 	"go-micro.dev/v5/server"
 	"go-micro.dev/v5/transport"
+	grpctransport "go-micro.dev/v5/transport/grpc"
 	"golang.org/x/net/ipv4"
 
 	"gointerop/h2transport"
@@ -54,17 +57,26 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "resolve workspace: %v\n", err)
 		os.Exit(1)
 	}
-	build := exec.Command("cargo", "build", "--bin", "interop", "--manifest-path", filepath.Join(root, "Cargo.toml"))
+	peerManifest := filepath.Join(root, "tests", "go-interop", "peer", "Cargo.toml")
+	build := exec.Command("cargo", "build", "--manifest-path", peerManifest)
 	build.Stdout = os.Stderr
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "build Rust interop peer: %v\n", err)
 		os.Exit(1)
 	}
-	rustBinary = filepath.Join(root, "target", "debug", "interop")
+	targetDir := os.Getenv("CARGO_TARGET_DIR")
+	if targetDir == "" {
+		targetDir = filepath.Join(root, "tests", "go-interop", "peer", "target")
+	}
+	rustBinary = filepath.Join(targetDir, "debug", "interop")
 	interfaceName := os.Getenv("INTEROP_MDNS_INTERFACE")
 	if interfaceName == "" {
-		interfaceName = "en0"
+		interfaceName, err = defaultMulticastInterface()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "interop requires an active multicast IPv4 interface: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	mdnsIP, err = interfaceIPv4(interfaceName)
 	if err != nil {
@@ -81,6 +93,22 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
+}
+
+func defaultMulticastInterface() (string, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		if _, err := interfaceIPv4(iface.Name); err == nil {
+			return iface.Name, nil
+		}
+	}
+	return "", fmt.Errorf("no active multicast interface has a non-loopback IPv4 address")
 }
 
 func interfaceIPv4(name string) (string, error) {
@@ -687,13 +715,27 @@ type goPeer struct {
 
 func startGoServer(t *testing.T, reg registry.Registry, name string, handler any) *goPeer {
 	t.Helper()
-	service := micro.NewService(
+	return startGoServerWithTransport(t, reg, name, handler, nil)
+}
+
+func startGoServerWithTransport(t *testing.T, reg registry.Registry, name string, handler any, wire transport.Transport) *goPeer {
+	t.Helper()
+	options := []micro.Option{
 		micro.Server(server.NewRPCServer()),
 		micro.Name(name),
 		micro.Version("1.0.0"),
-		micro.Address(mdnsIP+":0"),
+		micro.Address(mdnsIP + ":0"),
 		micro.Registry(reg),
+	}
+	if wire != nil {
+		options = append(options, micro.Transport(wire))
+	}
+	service := micro.NewService(
+		options...,
 	)
+	if err := debugproto.RegisterDebugHandler(service.Server(), debughandler.NewHandler(service.Client())); err != nil {
+		t.Fatalf("register Go Debug handler: %v", err)
+	}
 	if err := micro.RegisterHandler(service.Server(), handler); err != nil {
 		t.Fatalf("register Go handler: %v", err)
 	}
@@ -715,6 +757,14 @@ func goClient(reg registry.Registry, h2 bool) client.Client {
 	return client.NewClient(
 		client.Registry(reg),
 		client.Transport(wire),
+		client.Retries(0),
+	)
+}
+
+func goGrpcClient(reg registry.Registry) client.Client {
+	return client.NewClient(
+		client.Registry(reg),
+		client.Transport(grpctransport.NewTransport()),
 		client.Retries(0),
 	)
 }
@@ -871,12 +921,83 @@ func (greeter *Greeter) StreamError(_ context.Context, stream server.Stream) err
 
 func TestM1Interop(t *testing.T) {
 	t.Run("Discovery", testDiscovery)
+	t.Run("DebugHealth", testDebugHealth)
 	t.Run("JSON_HTTP1", testJSONHTTP1)
 	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
 	t.Run("Streaming_HTTP1", testStreamingHTTP1)
 	t.Run("H2C", testH2C)
+	t.Run("GRPC", testGrpcTransport)
 	t.Run("Errors", testErrors)
 	t.Run("HTTPBroker", testHTTPBroker)
+}
+
+func testDebugHealth(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("health-rust")
+		process := startRust(t, []string{"server"}, rustEnvironment(name, "http1", map[string]string{
+			"MICRO_LOG_LEVEL": "debug",
+		}), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		request := wire.NewRequest(name, "Debug.Health", &debugproto.HealthRequest{}, client.WithContentType(protoContentType))
+		response := new(debugproto.HealthResponse)
+		if err := wire.Call(ctx, request, response); err != nil {
+			t.Fatalf("Debug.Health Go→Rust call failed: %v\nRust stdout:\n%s\nRust stderr:\n%s", err, process.output.String(), process.stderr.String())
+		}
+		if response.Status != "ok" {
+			t.Fatalf("Debug.Health status = %q, want ok", response.Status)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("health-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"health"}, rustEnvironment(name, "http1", nil))
+		var response map[string]string
+		decodeRustJSON(t, output, &response)
+		if response["status"] != "ok" {
+			t.Fatalf("Debug.Health response = %#v", response)
+		}
+	})
+}
+
+func testGrpcTransport(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("grpc-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", map[string]string{
+			"MICRO_TRANSPORT": "grpc",
+		}), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goGrpcClient(reg)
+		request := wire.NewRequest(name, "Greeter.Hello", &HelloRequest{Name: "go"}, client.WithContentType(jsonContentType))
+		response := new(HelloResponse)
+		if err := wire.Call(ctx, request, response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Greeting != "hello go from rust" {
+			t.Fatalf("unexpected gRPC response: %#v", response)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("grpc-go")
+		_ = startGoServerWithTransport(t, reg, name, &Greeter{}, grpctransport.NewTransport())
+		output := runRust(t, []string{"call-json"}, rustEnvironment(name, "http1", map[string]string{
+			"MICRO_TRANSPORT": "grpc",
+			"MICRO_LOG_LEVEL": "debug",
+		}))
+		var response HelloResponse
+		decodeRustJSON(t, output, &response)
+		if response.Greeting != "hello go from go" {
+			t.Fatalf("unexpected gRPC response: %#v", response)
+		}
+	})
 }
 
 func testDiscovery(t *testing.T) {
@@ -1141,7 +1262,7 @@ func testHTTPBroker(t *testing.T) {
 			"MICRO_BROKER_ADDRESS": mdnsIP + ":0",
 			"INTEROP_TOPIC":        topic,
 		}), true)
-		goBroker := broker.NewBroker(
+		goBroker := broker.NewHttpBroker(
 			broker.Addrs(mdnsIP+":0"),
 			broker.Registry(reg),
 		)
@@ -1172,7 +1293,7 @@ func testHTTPBroker(t *testing.T) {
 
 	t.Run("RustToGo", func(t *testing.T) {
 		reg := newRegistry()
-		goBroker := broker.NewBroker(
+		goBroker := broker.NewHttpBroker(
 			broker.Addrs(mdnsIP+":0"),
 			broker.Registry(reg),
 		)

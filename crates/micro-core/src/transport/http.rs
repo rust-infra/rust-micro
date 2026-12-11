@@ -130,46 +130,49 @@ impl Transport for HttpTransport {
         let (tx, rx) = mpsc::channel::<Box<dyn Socket>>(64);
         let token = cancel.clone();
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = token.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let (stream, peer) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                tracing::warn!(error = %err, "http transport accept failed");
-                                continue;
-                            }
-                        };
-                        let tx = tx.clone();
-                        let local = bound.to_string();
-                        tokio::spawn(async move {
-                            let protocol = detect_protocol(&stream).await;
-                            match protocol {
-                                Ok(HttpVersion::Http1) => {
-                                    if let Err(err) =
-                                        send_http1_socket(stream, local, peer.to_string(), tx).await
-                                    {
-                                        tracing::debug!(error = %err, "http/1.1 handshake failed");
-                                    }
-                                }
-                                Ok(HttpVersion::H2c | HttpVersion::H2cFramed) => {
-                                    if let Err(err) =
-                                        accept_h2c(stream, local, peer.to_string(), tx).await
-                                    {
-                                        tracing::debug!(error = %err, "h2c handshake failed");
-                                    }
-                                }
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let (stream, peer) = match accepted {
+                                Ok(pair) => pair,
                                 Err(err) => {
-                                    tracing::debug!(error = %err, "HTTP protocol detection failed");
+                                    tracing::warn!(error = %err, "http transport accept failed");
+                                    continue;
                                 }
-                            }
-                        });
+                            };
+                            let tx = tx.clone();
+                            let local = bound.to_string();
+                            tokio::spawn(tracing::Instrument::instrument(async move {
+                                let protocol = detect_protocol(&stream).await;
+                                match protocol {
+                                    Ok(HttpVersion::Http1) => {
+                                        if let Err(err) =
+                                            send_http1_socket(stream, local, peer.to_string(), tx).await
+                                        {
+                                            tracing::debug!(error = %err, "http/1.1 handshake failed");
+                                        }
+                                    }
+                                    Ok(HttpVersion::H2c | HttpVersion::H2cFramed) => {
+                                        if let Err(err) =
+                                            accept_h2c(stream, local, peer.to_string(), tx).await
+                                        {
+                                            tracing::debug!(error = %err, "h2c handshake failed");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(error = %err, "HTTP protocol detection failed");
+                                    }
+                                }
+                            }, tracing::Span::current()));
+                        }
                     }
                 }
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
 
         Ok(Box::new(HttpListener {
             rx,
@@ -420,11 +423,14 @@ impl Http2ClientSocket {
                 format!("h2 client handshake: {err}"),
             )
         })?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                tracing::debug!(error = %err, "HTTP/2 client connection closed");
-            }
-        });
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                if let Err(err) = connection.await {
+                    tracing::debug!(error = %err, "HTTP/2 client connection closed");
+                }
+            },
+            tracing::Span::current(),
+        ));
         Ok(Self {
             sender: Some(sender),
             send_stream: None,
@@ -449,16 +455,19 @@ impl Http2ClientSocket {
             Error::service_unavailable("go.micro.transport.http", format!("h2 send headers: {err}"))
         })?;
         let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let result = response
-                .await
-                .map(|response| {
-                    let (parts, body) = response.into_parts();
-                    (parts.status, parts.headers, body)
-                })
-                .map_err(|err| err.to_string());
-            let _ = tx.send(result);
-        });
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let result = response
+                    .await
+                    .map(|response| {
+                        let (parts, body) = response.into_parts();
+                        (parts.status, parts.headers, body)
+                    })
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            },
+            tracing::Span::current(),
+        ));
         self.send_stream = Some(send_stream);
         self.response_rx = Some(rx);
         Ok(())
@@ -921,6 +930,7 @@ pub(crate) async fn read_http1_response<R: tokio::io::AsyncBufRead + Unpin>(
 async fn read_http_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Message> {
     let mut message = Message::default();
     let mut content_length = None;
+    let mut transfer_encoding = None;
 
     for _ in 0..MAX_HEADERS {
         let line = read_http_line(reader).await?;
@@ -942,17 +952,36 @@ async fn read_http_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -
                     format!("invalid Content-Length: {err}"),
                 )
             })?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            transfer_encoding = Some(value.to_ascii_lowercase());
         } else {
             message.header_set(key, value);
         }
     }
 
-    let content_length = content_length.ok_or_else(|| {
-        Error::bad_request(
+    if content_length.is_some() && transfer_encoding.is_some() {
+        return Err(Error::bad_request(
             "go.micro.transport.http",
-            "HTTP frame is missing Content-Length",
-        )
-    })?;
+            "HTTP frame has both Content-Length and Transfer-Encoding",
+        ));
+    }
+    if let Some(encoding) = transfer_encoding {
+        let last_encoding = encoding
+            .rsplit(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        if !last_encoding.eq_ignore_ascii_case("chunked") || encoding.contains(',') {
+            return Err(Error::bad_request(
+                "go.micro.transport.http",
+                format!("unsupported Transfer-Encoding: {encoding}"),
+            ));
+        }
+        message.body = read_chunked_body(reader).await?;
+        return Ok(message);
+    }
+
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY {
         return Err(Error::bad_request(
             "go.micro.transport.http",
@@ -963,6 +992,47 @@ async fn read_http_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -
     reader.read_exact(&mut body).await?;
     message.body = Bytes::from(body);
     Ok(message)
+}
+
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Bytes> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_http_line(reader).await?;
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|err| {
+            Error::bad_request(
+                "go.micro.transport.http",
+                format!("invalid chunk size: {err}"),
+            )
+        })?;
+        if size == 0 {
+            loop {
+                if read_http_line(reader).await?.is_empty() {
+                    return Ok(Bytes::from(body));
+                }
+            }
+        }
+        let total = body.len().checked_add(size).ok_or_else(|| {
+            Error::bad_request("go.micro.transport.http", "chunked HTTP body size overflow")
+        })?;
+        if total > MAX_BODY {
+            return Err(Error::bad_request(
+                "go.micro.transport.http",
+                format!("HTTP body exceeds {MAX_BODY} bytes"),
+            ));
+        }
+        let start = body.len();
+        body.resize(total, 0);
+        reader.read_exact(&mut body[start..]).await?;
+        let mut terminator = [0_u8; 2];
+        reader.read_exact(&mut terminator).await?;
+        if terminator != *b"\r\n" {
+            return Err(Error::bad_request(
+                "go.micro.transport.http",
+                "chunked HTTP body is missing a chunk terminator",
+            ));
+        }
+    }
 }
 
 async fn read_http_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
@@ -1020,6 +1090,23 @@ pub type SharedHttpTransport = Arc<HttpTransport>;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn accepts_empty_chunked_http_frames() {
+        let input = b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut reader = BufReader::new(std::io::Cursor::new(input));
+        let message = read_http_message(&mut reader).await.expect("chunked frame");
+        assert!(message.body.is_empty());
+        assert!(message.header_get("Transfer-Encoding").is_none());
+    }
+
+    #[tokio::test]
+    async fn decodes_chunked_http_bodies() {
+        let input = b"Transfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
+        let mut reader = BufReader::new(std::io::Cursor::new(input));
+        let message = read_http_message(&mut reader).await.expect("chunked frame");
+        assert_eq!(message.body, Bytes::from_static(b"test"));
+    }
+
     async fn roundtrip(version: HttpVersion) {
         let server_transport = HttpTransport::with_version(version);
         let client_transport = HttpTransport::with_version(version);
@@ -1029,14 +1116,17 @@ mod tests {
             .expect("listen");
         let address = listener.addr().to_string();
 
-        let client = tokio::spawn(async move {
-            let mut socket = client_transport.dial(&address).await.expect("dial");
-            let mut frame = Message::default();
-            frame.header_set("Micro-Endpoint", "Greeter.Hello");
-            frame.body = Bytes::from_static(b"ping");
-            socket.send(frame).await.expect("send");
-            socket.recv().await.expect("recv")
-        });
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.header_set("Micro-Endpoint", "Greeter.Hello");
+                frame.body = Bytes::from_static(b"ping");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
 
         let mut server_socket = listener.accept().await.expect("accept");
         let frame = server_socket.recv().await.expect("server recv");
@@ -1071,13 +1161,16 @@ mod tests {
             .expect("listen");
         let address = listener.addr().to_string();
         let expected = body.clone();
-        let client = tokio::spawn(async move {
-            let mut socket = client_transport.dial(&address).await.expect("dial");
-            let mut frame = Message::default();
-            frame.body = body;
-            socket.send(frame).await.expect("send");
-            socket.recv().await.expect("recv")
-        });
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.body = body;
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
         let mut server_socket = listener.accept().await.expect("accept");
         let frame = server_socket.recv().await.expect("server recv");
         assert_eq!(frame.body, expected);
@@ -1100,20 +1193,23 @@ mod tests {
         let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
         let address = listener.addr().to_string();
         let client_transport = transport.clone();
-        let client = tokio::spawn(async move {
-            let mut socket = client_transport.dial(&address).await.expect("dial");
-            let mut frame = Message::default();
-            frame.body = Bytes::from_static(b"open");
-            socket.send(frame).await.expect("send");
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.body = Bytes::from_static(b"open");
+                socket.send(frame).await.expect("send");
 
-            let error = socket.recv().await.expect("error frame");
-            assert_eq!(
-                error.header_get("Micro-Error"),
-                Some(r#"{"id":"interop","code":409,"detail":"conflict","status":"Conflict"}"#)
-            );
-            let eos = socket.recv().await.expect("eos frame");
-            assert_eq!(eos.header_get("Micro-Error"), Some(crate::server::EOS));
-        });
+                let error = socket.recv().await.expect("error frame");
+                assert_eq!(
+                    error.header_get("Micro-Error"),
+                    Some(r#"{"id":"interop","code":409,"detail":"conflict","status":"Conflict"}"#)
+                );
+                let eos = socket.recv().await.expect("eos frame");
+                assert_eq!(eos.header_get("Micro-Error"), Some(crate::server::EOS));
+            },
+            tracing::Span::current(),
+        ));
 
         let mut server_socket = listener.accept().await.expect("accept");
         let _ = server_socket.recv().await.expect("server recv");
@@ -1134,17 +1230,20 @@ mod tests {
         let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
         let address = listener.addr().to_string();
         let client_transport = transport.clone();
-        let client = tokio::spawn(async move {
-            let mut socket = client_transport.dial(&address).await.expect("dial");
-            for value in 0..3 {
-                let mut frame = Message::default();
-                frame.header_set("Micro-Stream", "stream-1");
-                frame.body = Bytes::from(value.to_string());
-                socket.send(frame).await.expect("send");
-                let response = socket.recv().await.expect("recv");
-                assert_eq!(response.body, Bytes::from((value + 10).to_string()));
-            }
-        });
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                for value in 0..3 {
+                    let mut frame = Message::default();
+                    frame.header_set("Micro-Stream", "stream-1");
+                    frame.body = Bytes::from(value.to_string());
+                    socket.send(frame).await.expect("send");
+                    let response = socket.recv().await.expect("recv");
+                    assert_eq!(response.body, Bytes::from((value + 10).to_string()));
+                }
+            },
+            tracing::Span::current(),
+        ));
 
         let mut server_socket = listener.accept().await.expect("accept");
         for value in 0..3 {

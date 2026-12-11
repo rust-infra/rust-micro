@@ -12,7 +12,6 @@ import (
 
 	micro "go-micro.dev/v5"
 	"go-micro.dev/v5/metadata"
-	"go-micro.dev/v5/registry"
 )
 
 type HelloRequest struct {
@@ -41,7 +40,6 @@ func main() {
 	service := micro.NewService(
 		micro.Name("greeter"),
 		micro.Version("1.0.0"),
-		micro.Registry(registry.NewRegistry()),
 	)
 	service.Init()
 

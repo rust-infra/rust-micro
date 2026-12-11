@@ -18,7 +18,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header::CONTENT_TYPE},
     response::Response,
     routing::{any, post},
 };
@@ -206,29 +206,29 @@ async fn proxy(
     State(gateway): State<Gateway>,
     Path((service, path)): Path<(String, String)>,
     method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let record = match gateway.registry.get_service(&service).await {
-        Ok(record) => record,
+    let node = match gateway.client.select_node(&service).await {
+        Ok(node) => node,
         Err(err) => return error_response(&err),
     };
-    let Some(address) = record.address() else {
-        return error_response(&Error::not_found(
-            "go.micro.api",
-            format!("service {service} has no address"),
-        ));
-    };
+    let address = node.address.as_str();
     let base = if address.starts_with("http://") || address.starts_with("https://") {
         address.to_owned()
     } else {
         format!("http://{address}")
     };
-    let url = format!(
+    let mut url = format!(
         "{}/{}",
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     );
+    if let Some(query) = uri.query() {
+        url.push('?');
+        url.push_str(query);
+    }
     let method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(err) => return error_response(&Error::bad_request("go.micro.api", err.to_string())),
@@ -244,6 +244,7 @@ async fn proxy(
     }
     match request.send().await {
         Ok(response) => {
+            gateway.client.mark_node(&node, true).await;
             let status = response.status();
             let headers = response.headers().clone();
             match response.bytes().await {
@@ -257,7 +258,10 @@ async fn proxy(
                 }
             }
         }
-        Err(err) => error_response(&Error::service_unavailable("go.micro.api", err.to_string())),
+        Err(err) => {
+            gateway.client.mark_node(&node, false).await;
+            error_response(&Error::service_unavailable("go.micro.api", err.to_string()))
+        }
     }
 }
 
@@ -315,6 +319,26 @@ mod tests {
         server::{HandlerFunc, Options as ServerOptions, Server},
         transport::memory::MemoryTransport,
     };
+
+    #[derive(Clone, Copy)]
+    struct LastNodeSelector;
+
+    #[async_trait::async_trait]
+    impl crate::selector::Selector for LastNodeSelector {
+        async fn select(&self, service: &ServiceRecord) -> crate::errors::Result<Node> {
+            service
+                .nodes
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::not_found("test.selector", "service has no nodes"))
+        }
+
+        async fn mark(&self, _node: &Node, _ok: bool) {}
+
+        fn string(&self) -> String {
+            "last-node-test".to_owned()
+        }
+    }
 
     fn gateway() -> Gateway {
         let registry = Arc::new(MemoryRegistry::new());
@@ -512,21 +536,34 @@ mod tests {
             .await
             .expect("listener");
         let address = listener.local_addr().expect("address");
-        let target = Router::new().route("/hello", axum::routing::get(|| async { "proxied" }));
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, target).await;
-        });
+        let target = Router::new().route(
+            "/hello",
+            axum::routing::get(|uri: Uri| async move { uri.to_string() }),
+        );
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let _ = axum::serve(listener, target).await;
+            },
+            tracing::Span::current(),
+        ));
 
         let registry = Arc::new(MemoryRegistry::new());
         registry
             .register(
                 ServiceRecord {
                     name: "web-target".to_owned(),
-                    nodes: vec![Node {
-                        id: "web-target-1".to_owned(),
-                        address: address.to_string(),
-                        ..Node::default()
-                    }],
+                    nodes: vec![
+                        Node {
+                            id: "web-target-unselected".to_owned(),
+                            address: "127.0.0.1:1".to_owned(),
+                            ..Node::default()
+                        },
+                        Node {
+                            id: "web-target-selected".to_owned(),
+                            address: address.to_string(),
+                            ..Node::default()
+                        },
+                    ],
                     ..ServiceRecord::default()
                 },
                 micro_core::registry::RegisterOptions::default(),
@@ -536,7 +573,7 @@ mod tests {
         let transport = Arc::new(MemoryTransport::new());
         let client = Client::new(
             Arc::clone(&registry) as Arc<dyn Registry>,
-            Arc::new(RandomSelector),
+            Arc::new(LastNodeSelector),
             transport,
         );
         let gateway = Gateway::new(
@@ -550,7 +587,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/proxy/web-target/hello")
+                    .uri("/proxy/web-target/hello?name=rust")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -561,7 +598,7 @@ mod tests {
             to_bytes(response.into_body(), usize::MAX)
                 .await
                 .expect("body"),
-            Bytes::from("proxied")
+            Bytes::from("/hello?name=rust")
         );
         task.abort();
     }

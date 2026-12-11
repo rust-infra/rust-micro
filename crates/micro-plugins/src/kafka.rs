@@ -93,16 +93,24 @@ impl Subscriber for KafkaSubscriber {
 
 #[async_trait]
 impl Broker for KafkaBroker {
+    #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "kafka"), err)]
     async fn connect(&self) -> Result<()> {
         let _ = self.client().await?;
         Ok(())
     }
 
+    #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "kafka"), err)]
     async fn disconnect(&self) -> Result<()> {
         *self.client.lock().await = None;
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.publish",
+        skip(self, message),
+        fields(micro.broker = "kafka", micro.topic = %topic, payload.bytes = message.body.len()),
+        err
+    )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         self.ensure_topic(topic).await?;
         let client = self.client().await?;
@@ -125,6 +133,12 @@ impl Broker for KafkaBroker {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler),
+        fields(micro.broker = "kafka", micro.topic = %topic),
+        err
+    )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         self.ensure_topic(topic).await?;
         let client = self.client().await?;
@@ -140,23 +154,26 @@ impl Broker for KafkaBroker {
             .with_max_wait_ms(500)
             .build();
         let topic_owned = topic.to_owned();
-        let task = tokio::spawn(async move {
-            while let Some(item) = consumer.next().await {
-                let Ok((record, _)) = item else {
-                    break;
-                };
-                let Some(value) = record.record.value else {
-                    continue;
-                };
-                let event = Event {
-                    id: micro_core::util::unique_id("kafka"),
-                    topic: topic_owned.clone(),
-                    message: crate::wire::decode(&value),
-                    timestamp: micro_core::util::unix_seconds(),
-                };
-                handler(event).await;
-            }
-        });
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(item) = consumer.next().await {
+                    let Ok((record, _)) = item else {
+                        break;
+                    };
+                    let Some(value) = record.record.value else {
+                        continue;
+                    };
+                    let event = Event {
+                        id: micro_core::util::unique_id("kafka"),
+                        topic: topic_owned.clone(),
+                        message: crate::wire::decode(&value),
+                        timestamp: micro_core::util::unix_seconds(),
+                    };
+                    handler(event).await;
+                }
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(KafkaSubscriber {
             topic: topic.to_owned(),
             task,

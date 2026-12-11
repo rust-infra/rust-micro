@@ -29,7 +29,7 @@ func env(name, fallback string) string {
 }
 
 func helperPath() string {
-	return env("RUST_PLUGIN_HELPER", "../../../target/debug/plugin-interop")
+	return env("RUST_PLUGIN_HELPER", "../helper/target/debug/plugin-interop")
 }
 
 type helperProcess struct {
@@ -85,6 +85,11 @@ func runHelper(t *testing.T, args ...string) string {
 	return string(output)
 }
 
+type brokerResult struct {
+	body   string
+	header string
+}
+
 func brokerFor(t *testing.T, name, address string) broker.Broker {
 	t.Helper()
 	var instance broker.Broker
@@ -122,8 +127,15 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 		)
 		process.line(t, "READY")
 		instance := brokerFor(t, name, address)
-		if err := instance.Publish(topic, &broker.Message{Body: []byte(goBody)}); err != nil {
+		if err := instance.Publish(topic, &broker.Message{
+			Header: map[string]string{"X-Interop": "from-go"},
+			Body:   []byte(goBody),
+		}); err != nil {
 			t.Fatalf("publish: %v", err)
+		}
+		header := process.line(t, "HEADER:")
+		if header != "HEADER:from-go" {
+			t.Fatalf("Rust received header %q", header)
 		}
 		line := process.line(t, "BODY:")
 		if line != "BODY:"+goBody {
@@ -133,9 +145,12 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 
 	t.Run("RustToGo", func(t *testing.T) {
 		instance := brokerFor(t, name, address)
-		received := make(chan string, 4)
+		received := make(chan brokerResult, 4)
 		subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
-			received <- string(event.Message().Body)
+			received <- brokerResult{
+				body:   string(event.Message().Body),
+				header: event.Message().Header["X-Interop"],
+			}
 			return nil
 		})
 		if err != nil {
@@ -149,11 +164,12 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 			"--address", address,
 			"--topic", topic,
 			"--body", rustBody,
+			"--header", "X-Interop=from-rust",
 		)
 		select {
-		case body := <-received:
-			if body != rustBody {
-				t.Fatalf("go received %q, want %q", body, rustBody)
+		case message := <-received:
+			if message.body != rustBody || message.header != "from-rust" {
+				t.Fatalf("go received %#v, want body %q and header from-rust", message, rustBody)
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for Rust broker event")
@@ -190,12 +206,19 @@ func TestKafkaBrokerCrossLanguage(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond)
 		instance := brokerFor(t, "kafka", address)
 		for attempt := 0; attempt < 3; attempt++ {
-			if err := instance.Publish(topic, &broker.Message{Body: []byte(goBody)}); err != nil {
+			if err := instance.Publish(topic, &broker.Message{
+				Header: map[string]string{"X-Interop": "from-go"},
+				Body:   []byte(goBody),
+			}); err != nil {
 				t.Fatalf("publish: %v", err)
 			}
 			// The helper prints BODY only after receiving the event; a failed
 			// early publish is retried while the consumer establishes its offset.
 			time.Sleep(500 * time.Millisecond)
+		}
+		header := process.line(t, "HEADER:")
+		if header != "HEADER:from-go" {
+			t.Fatalf("Rust received header %q", header)
 		}
 		line := process.line(t, "BODY:")
 		if line != "BODY:"+goBody {
@@ -205,9 +228,12 @@ func TestKafkaBrokerCrossLanguage(t *testing.T) {
 
 	t.Run("RustToGo", func(t *testing.T) {
 		instance := brokerFor(t, "kafka", address)
-		received := make(chan string, 4)
+		received := make(chan brokerResult, 4)
 		subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
-			received <- string(event.Message().Body)
+			received <- brokerResult{
+				body:   string(event.Message().Body),
+				header: event.Message().Header["X-Interop"],
+			}
 			return nil
 		})
 		if err != nil {
@@ -222,11 +248,12 @@ func TestKafkaBrokerCrossLanguage(t *testing.T) {
 				"--address", address,
 				"--topic", topic,
 				"--body", rustBody,
+				"--header", "X-Interop=from-rust",
 			)
 			select {
-			case body := <-received:
-				if body != rustBody {
-					t.Fatalf("go received %q, want %q", body, rustBody)
+			case message := <-received:
+				if message.body != rustBody || message.header != "from-rust" {
+					t.Fatalf("go received %#v, want body %q and header from-rust", message, rustBody)
 				}
 				return
 			case <-time.After(2 * time.Second):
@@ -255,11 +282,13 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 	t.Helper()
 	instance := registryFor(t, name, address)
 	goService := &registry.Service{
-		Name:    "go-" + name,
-		Version: "v1",
+		Name:      "go-" + name,
+		Version:   "v1",
+		Endpoints: []*registry.Endpoint{{Name: "GoService.Ping"}},
 		Nodes: []*registry.Node{{
-			Id:      fmt.Sprintf("go-%s-%d", name, time.Now().UnixNano()),
-			Address: "127.0.0.1:19101",
+			Id:       fmt.Sprintf("go-%s-%d", name, time.Now().UnixNano()),
+			Address:  "127.0.0.1:19101",
+			Metadata: map[string]string{"region": "from-go"},
 		}},
 	}
 	// The etcd plugin dereferences a nil lease unless a TTL is supplied.
@@ -280,13 +309,17 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 	if len(found.Nodes) == 0 || found.Nodes[0].Address != "127.0.0.1:19101" {
 		t.Fatalf("Rust did not see Go node: %s", raw)
 	}
+	if found.Nodes[0].Metadata["region"] != "from-go" || len(found.Endpoints) == 0 || found.Endpoints[0].Name != "GoService.Ping" {
+		t.Fatalf("Rust lost Go registry metadata or endpoints: %s", raw)
+	}
 
 	rustService := &registry.Service{
 		Name:    "rust-" + name,
 		Version: "v1",
 		Nodes: []*registry.Node{{
-			Id:      fmt.Sprintf("rust-%s-%d", name, time.Now().UnixNano()),
-			Address: "127.0.0.1:19102",
+			Id:       fmt.Sprintf("rust-%s-%d", name, time.Now().UnixNano()),
+			Address:  "127.0.0.1:19102",
+			Metadata: map[string]string{"region": "from-rust"},
 		}},
 	}
 	runHelper(t,
@@ -296,6 +329,7 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		"--service", rustService.Name,
 		"--node-id", rustService.Nodes[0].Id,
 		"--node-address", rustService.Nodes[0].Address,
+		"--metadata", "region=from-rust",
 	)
 	t.Cleanup(func() {
 		runHelper(t,
@@ -313,6 +347,9 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 	}
 	if len(services) == 0 || len(services[0].Nodes) == 0 || services[0].Nodes[0].Address != "127.0.0.1:19102" {
 		t.Fatalf("Go did not see Rust node: %#v", services)
+	}
+	if services[0].Nodes[0].Metadata["region"] != "from-rust" || len(services[0].Endpoints) == 0 || services[0].Endpoints[0].Name != rustService.Name+".Plugin" {
+		t.Fatalf("Go lost Rust registry metadata or endpoints: %#v", services)
 	}
 }
 

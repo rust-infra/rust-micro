@@ -211,10 +211,15 @@ fn generate(set: &FileDescriptorSet) -> Result<String> {
          pub mod services {\n\
          \tuse ::std::sync::Arc;\n",
     );
+    let packages: Vec<String> = set
+        .file
+        .iter()
+        .map(|file| file.package().to_owned())
+        .collect();
 
     for file in &set.file {
         for service in &file.service {
-            emit_service(&mut source, file, service)?;
+            emit_service(&mut source, file, service, &packages)?;
         }
     }
 
@@ -226,6 +231,7 @@ fn emit_service(
     out: &mut String,
     file: &FileDescriptorProto,
     service: &ServiceDescriptorProto,
+    packages: &[String],
 ) -> Result<()> {
     let service_name = service.name();
     if service_name.is_empty() {
@@ -255,12 +261,12 @@ fn emit_service(
         format!("\tpub trait {trait_name}: Send + Sync + 'static {{"),
     )?;
     for method in &service.method {
-        emit_trait_method(out, file, method)?;
+        emit_trait_method(out, file, method, packages)?;
     }
     write_line(out, "\t}\n")?;
 
     for method in &service.method {
-        emit_handler(out, file, service_name, &trait_name, method)?;
+        emit_handler(out, file, service_name, &trait_name, method, packages)?;
     }
 
     write_line(
@@ -304,7 +310,7 @@ fn emit_service(
         "\t\t/// Builds a stub for the configured service name.\n\t\t#[must_use]\n\t\tpub fn new(client: ::rust_micro::client::Client, service: impl Into<String>) -> Self { Self { client, service: service.into() } }",
     )?;
     for method in &service.method {
-        emit_client_method(out, file, service_name, method)?;
+        emit_client_method(out, file, service_name, method, packages)?;
     }
     write_line(out, "\t}\n")?;
     Ok(())
@@ -314,10 +320,11 @@ fn emit_trait_method(
     out: &mut String,
     file: &FileDescriptorProto,
     method: &MethodDescriptorProto,
+    packages: &[String],
 ) -> Result<()> {
     let name = snake_case(method.name());
-    let request = rust_type(file, method.input_type())?;
-    let response = rust_type(file, method.output_type())?;
+    let request = rust_type(file, method.input_type(), packages)?;
+    let response = rust_type(file, method.output_type(), packages)?;
     let signature = match (method.client_streaming(), method.server_streaming()) {
         (false, false) => format!(
             "async fn {name}(&self, ctx: ::rust_micro::Context, request: {request}) -> ::rust_micro::Result<{response}>;"
@@ -341,11 +348,12 @@ fn emit_handler(
     service_name: &str,
     trait_name: &str,
     method: &MethodDescriptorProto,
+    packages: &[String],
 ) -> Result<()> {
     let handler = handler_type(service_name, method.name());
     let endpoint = format!("{service_name}.{}", method.name());
-    let request = rust_type(file, method.input_type())?;
-    let response = rust_type(file, method.output_type())?;
+    let request = rust_type(file, method.input_type(), packages)?;
+    let response = rust_type(file, method.output_type(), packages)?;
     let call = snake_case(method.name());
 
     write_line(out, format!("\t/// Generated handler for `{endpoint}`."))?;
@@ -435,11 +443,12 @@ fn emit_client_method(
     file: &FileDescriptorProto,
     service_name: &str,
     method: &MethodDescriptorProto,
+    packages: &[String],
 ) -> Result<()> {
     let name = snake_case(method.name());
     let endpoint = format!("{service_name}.{}", method.name());
-    let request = rust_type(file, method.input_type())?;
-    let response = rust_type(file, method.output_type())?;
+    let request = rust_type(file, method.input_type(), packages)?;
+    let response = rust_type(file, method.output_type(), packages)?;
 
     if !is_streaming(method) {
         write_line(
@@ -527,10 +536,20 @@ fn package_module_path(package: &str) -> String {
         .join("::")
 }
 
-fn rust_type(file: &FileDescriptorProto, full_name: &str) -> Result<String> {
+fn rust_type(file: &FileDescriptorProto, full_name: &str, packages: &[String]) -> Result<String> {
     let full_name = full_name.trim_start_matches('.');
+    let package = packages
+        .iter()
+        .filter(|package| {
+            !package.is_empty()
+                && full_name
+                    .strip_prefix(package.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        })
+        .max_by_key(|package| package.len())
+        .map_or_else(|| file.package(), String::as_str);
     let relative = full_name
-        .strip_prefix(file.package())
+        .strip_prefix(package)
         .unwrap_or(full_name)
         .trim_start_matches('.');
     if relative.is_empty() {
@@ -551,10 +570,10 @@ fn rust_type(file: &FileDescriptorProto, full_name: &str) -> Result<String> {
         )
     })?;
     let mut path = String::from("super");
-    let package = package_module_path(file.package());
-    if !package.is_empty() {
+    let package_path = package_module_path(package);
+    if !package_path.is_empty() {
         path.push_str("::");
-        path.push_str(&package);
+        path.push_str(&package_path);
     }
     for module in components {
         path.push_str("::");

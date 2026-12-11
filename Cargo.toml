@@ -13,6 +13,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
+repository = "https://github.com/rust-infra/rust-micro"
+readme = "README.md"
+keywords = ["microservices", "rpc", "go-micro", "async"]
+categories = ["asynchronous", "network-programming"]
 
 [workspace.dependencies]
 micro-core = { path = "crates/micro-core", version = "0.1.0" }
@@ -76,11 +80,16 @@ print_stderr = "deny"
 
 [package]
 name = "rust-micro"
+autobins = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Idiomatic Rust port of go-micro v5 (wire-compatible, agent module excluded)"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -89,6 +98,7 @@ path = "src/lib.rs"
 async-trait.workspace = true
 micro-core.workspace = true
 micro-macros = { workspace = true, optional = true }
+micro-plugins = { workspace = true, optional = true }
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -103,6 +113,16 @@ default = ["macros"]
 macros = ["dep:micro-macros"]
 mdns = ["micro-core/mdns"]
 http-transport = ["micro-core/http-transport"]
+jwt = ["micro-core/jwt"]
+grpc = ["dep:micro-plugins", "micro-plugins/grpc"]
+etcd = ["dep:micro-plugins", "micro-plugins/etcd"]
+consul = ["dep:micro-plugins", "micro-plugins/consul"]
+nats = ["dep:micro-plugins", "micro-plugins/nats"]
+redis = ["dep:micro-plugins", "micro-plugins/redis"]
+rabbitmq = ["dep:micro-plugins", "micro-plugins/rabbitmq"]
+kafka = ["dep:micro-plugins", "micro-plugins/kafka"]
+sql = ["dep:micro-plugins", "micro-plugins/sql"]
+plugins = ["grpc", "etcd", "consul", "nats", "redis", "rabbitmq", "kafka", "sql"]
 
 [lints]
 workspace = true

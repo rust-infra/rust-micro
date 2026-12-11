@@ -1,15 +1,15 @@
 [package]
 name = "micro-plugins"
+autobins = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "External infrastructure drivers for rust-micro (gRPC, etcd, consul, NATS, Redis, MQ, SQL)"
-
-[[bin]]
-name = "plugin-interop"
-path = "src/bin/plugin_interop.rs"
-required-features = ["consul", "etcd", "kafka", "nats", "rabbitmq", "redis"]
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 async-nats = { version = "0.53", optional = true }
@@ -47,7 +47,7 @@ workspace = true
 
 [features]
 default = []
-grpc = ["dep:prost", "dep:tokio", "dep:tokio-stream", "dep:tokio-util", "dep:tonic", "dep:tonic-prost"]
+grpc = ["dep:bytes", "dep:futures-util", "dep:prost", "dep:tokio", "dep:tokio-stream", "dep:tokio-util", "dep:tonic", "dep:tonic-prost"]
 etcd = ["dep:etcd-client", "dep:tokio"]
 consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
 nats = ["dep:async-nats", "dep:base64", "dep:bytes", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio"]

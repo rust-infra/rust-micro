@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "The `micro` command line tool for rust-micro services"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "micro"
@@ -17,6 +21,18 @@ micro-plugins.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[features]
+default = []
+grpc = ["micro-plugins/grpc"]
+etcd = ["micro-plugins/etcd"]
+consul = ["micro-plugins/consul"]
+nats = ["micro-plugins/nats"]
+redis = ["micro-plugins/redis"]
+rabbitmq = ["micro-plugins/rabbitmq"]
+kafka = ["micro-plugins/kafka"]
+sql = ["micro-plugins/sql"]
+plugins = ["grpc", "etcd", "consul", "nats", "redis", "rabbitmq", "kafka", "sql"]
 
 [lints]
 workspace = true

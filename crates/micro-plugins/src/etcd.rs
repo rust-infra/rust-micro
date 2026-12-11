@@ -76,12 +76,37 @@ fn service_path(service: &str) -> String {
     format!("{PREFIX}{}/", service.replace('/', "-"))
 }
 
+fn merge_service(target: &mut Service, mut incoming: Service) {
+    target.metadata.append(&mut incoming.metadata);
+    for endpoint in incoming.endpoints {
+        if !target
+            .endpoints
+            .iter()
+            .any(|known| known.name == endpoint.name)
+        {
+            target.endpoints.push(endpoint);
+        }
+    }
+    for node in incoming.nodes {
+        if !target.nodes.iter().any(|known| known.id == node.id) {
+            target.nodes.push(node);
+        }
+    }
+}
+
 #[async_trait]
 impl Registry for EtcdRegistry {
+    #[tracing::instrument(name = "registry.init", skip(self), fields(micro.registry = "etcd"), err)]
     async fn init(&self) -> Result<()> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "registry.register",
+        skip(self, service, opts),
+        fields(micro.registry = "etcd", micro.service = %service.name),
+        err
+    )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
         let mut client = self.client().await?;
         let encoded = serde_json::to_vec(&service).map_err(|err| {
@@ -112,6 +137,12 @@ impl Registry for EtcdRegistry {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "registry.deregister",
+        skip(self, service),
+        fields(micro.registry = "etcd", micro.service = %service.name),
+        err
+    )]
     async fn deregister(&self, service: Service) -> Result<()> {
         let mut client = self.client().await?;
         for node in &service.nodes {
@@ -125,6 +156,12 @@ impl Registry for EtcdRegistry {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "registry.get_service",
+        skip(self),
+        fields(micro.registry = "etcd", micro.service = %name),
+        err
+    )]
     async fn get_service(&self, name: &str) -> Result<Service> {
         let mut client = self.client().await?;
         let response = client
@@ -139,11 +176,9 @@ impl Registry for EtcdRegistry {
                     .or_insert_with(|| Service {
                         name: service.name.clone(),
                         version: service.version.clone(),
-                        metadata: service.metadata.clone(),
-                        endpoints: service.endpoints.clone(),
-                        nodes: Vec::new(),
+                        ..Service::default()
                     });
-                entry.nodes.extend(service.nodes);
+                merge_service(entry, service);
             }
         }
         services.into_values().next().ok_or_else(|| {
@@ -154,6 +189,7 @@ impl Registry for EtcdRegistry {
         })
     }
 
+    #[tracing::instrument(name = "registry.list_services", skip(self), fields(micro.registry = "etcd"), err)]
     async fn list_services(&self) -> Result<Vec<Service>> {
         let mut client = self.client().await?;
         let response = client
@@ -163,14 +199,24 @@ impl Registry for EtcdRegistry {
         let mut services: BTreeMap<String, Service> = BTreeMap::new();
         for value in response.kvs() {
             if let Ok(service) = serde_json::from_slice::<Service>(value.value()) {
-                services
-                    .entry(format!("{}@{}", service.name, service.version))
-                    .or_insert(service);
+                let key = format!("{}@{}", service.name, service.version);
+                let entry = services.entry(key).or_insert_with(|| Service {
+                    name: service.name.clone(),
+                    version: service.version.clone(),
+                    ..Service::default()
+                });
+                merge_service(entry, service);
             }
         }
         Ok(services.into_values().collect())
     }
 
+    #[tracing::instrument(
+        name = "registry.watch",
+        skip(self, opts),
+        fields(micro.registry = "etcd", micro.service = %opts.service),
+        err
+    )]
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
         Ok(Box::new(EtcdWatcher {
             registry: Arc::new(Self::new(&self.endpoints)),
@@ -231,6 +277,39 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use micro_core::registry::Node;
+
+    #[test]
+    fn merging_repeated_records_deduplicates_nodes_and_keeps_all_nodes() {
+        let node = Node {
+            id: "node-1".to_owned(),
+            address: "127.0.0.1:1001".to_owned(),
+            ..Node::default()
+        };
+        let mut service = Service {
+            name: "greeter".to_owned(),
+            version: "v1".to_owned(),
+            nodes: vec![node.clone()],
+            ..Service::default()
+        };
+        merge_service(
+            &mut service,
+            Service {
+                name: "greeter".to_owned(),
+                version: "v1".to_owned(),
+                nodes: vec![
+                    node,
+                    Node {
+                        id: "node-2".to_owned(),
+                        address: "127.0.0.1:1002".to_owned(),
+                        ..Node::default()
+                    },
+                ],
+                ..Service::default()
+            },
+        );
+        assert_eq!(service.nodes.len(), 2);
+    }
 
     #[test]
     fn paths_are_stable() {

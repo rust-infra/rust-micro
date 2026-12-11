@@ -529,48 +529,51 @@ impl Server {
         let options = Arc::clone(&self.options);
         let mut listener = self.listener.lock().take();
 
-        tokio::spawn(async move {
-            let Some(listener) = listener.as_mut() else {
-                return;
-            };
-            let mut tasks = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok(socket) => {
-                                let handlers = Arc::clone(&handlers);
-                                let stream_handlers = Arc::clone(&stream_handlers);
-                                let name = name.clone();
-                                let options = Arc::clone(&options);
-                                let token = cancel.clone();
-                                tasks.spawn(async move {
-                                    serve_socket(
-                                        socket,
-                                        handlers,
-                                        stream_handlers,
-                                        name,
-                                        options,
-                                        token,
-                                    )
-                                    .await;
-                                });
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "accept failed");
-                                break;
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let Some(listener) = listener.as_mut() else {
+                    return;
+                };
+                let mut tasks = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok(socket) => {
+                                    let handlers = Arc::clone(&handlers);
+                                    let stream_handlers = Arc::clone(&stream_handlers);
+                                    let name = name.clone();
+                                    let options = Arc::clone(&options);
+                                    let token = cancel.clone();
+                                    tasks.spawn(async move {
+                                        serve_socket(
+                                            socket,
+                                            handlers,
+                                            stream_handlers,
+                                            name,
+                                            options,
+                                            token,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "accept failed");
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if listener.close().await.is_err() {
-                tracing::debug!("listener close failed");
-            }
-            tasks.shutdown().await;
-            tracing::info!("server stopped");
-        });
+                if listener.close().await.is_err() {
+                    tracing::debug!("listener close failed");
+                }
+                tasks.shutdown().await;
+                tracing::info!("server stopped");
+            },
+            tracing::Span::current(),
+        ));
 
         Ok(())
     }
@@ -659,6 +662,11 @@ impl Server {
     }
 }
 
+#[tracing::instrument(
+    name = "rpc.server.socket",
+    skip(socket, handlers, stream_handlers, options),
+    fields(micro.service = %options.name, micro.node = %options.id)
+)]
 async fn serve_socket(
     mut socket: Box<dyn Socket>,
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
@@ -768,7 +776,7 @@ fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
     let mut metadata = Metadata::new();
     for (key, value) in &frame.header {
         let lower = key.to_ascii_lowercase();
-        if lower.starts_with("micro-") || lower == "content-type" || lower == "host" {
+        if lower.starts_with("micro-") || lower == "host" {
             continue;
         }
         metadata.set(key, value);
@@ -776,6 +784,19 @@ fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
     Context::new(request_id.to_owned()).with_metadata(metadata)
 }
 
+#[tracing::instrument(
+    name = "rpc.server.dispatch",
+    skip(handlers, options, frame),
+    fields(
+        micro.service = %service,
+        micro.endpoint = %frame
+            .header_get("Micro-Endpoint")
+            .or_else(|| frame.header_get("Micro-Method"))
+            .unwrap_or_default(),
+        micro.id = %frame.header_get("Micro-Id").unwrap_or_default(),
+        micro.traceparent = %frame.header_get("traceparent").unwrap_or_default()
+    )
+)]
 async fn dispatch(
     handlers: &RwLock<BTreeMap<String, Arc<dyn Handler>>>,
     service: &str,

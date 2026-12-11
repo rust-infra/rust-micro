@@ -129,6 +129,7 @@ impl TransportService for GrpcService {
     type StreamStream =
         Pin<Box<dyn Stream<Item = std::result::Result<WireMessage, Status>> + Send + 'static>>;
 
+    #[tracing::instrument(name = "transport.grpc.stream", skip(self, request))]
     async fn stream(
         &self,
         request: Request<Streaming<WireMessage>>,
@@ -146,16 +147,19 @@ impl TransportService for GrpcService {
             }))
             .await
             .map_err(|_| Status::unavailable("transport listener closed"))?;
-        tokio::spawn(async move {
-            while let Some(message) = incoming.next().await {
-                let Ok(message) = message else {
-                    break;
-                };
-                if in_tx.send(message).await.is_err() {
-                    break;
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(message) = incoming.next().await {
+                    let Ok(message) = message else {
+                        break;
+                    };
+                    if in_tx.send(message).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx).map(Ok))))
     }
 }
@@ -166,6 +170,7 @@ impl Transport for GrpcTransport {
         Ok(())
     }
 
+    #[tracing::instrument(name = "transport.grpc.dial", skip(self), fields(remote.address = %address), err)]
     async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
         let address = micro_core::transport::normalize_address(address, 8080);
         let channel = Channel::from_shared(format!("http://{address}"))
@@ -175,26 +180,30 @@ impl Transport for GrpcTransport {
             .map_err(|err| {
                 Error::service_unavailable("go.micro.transport.grpc", err.to_string())
             })?;
-        let mut client = TransportClient::new(channel.clone());
         let (out_tx, out_rx) = mpsc::channel(64);
-        let response = client
-            .stream(ReceiverStream::new(out_rx))
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.transport.grpc", err.to_string())
-            })?;
         let (in_tx, in_rx) = mpsc::channel(64);
-        let mut incoming = response.into_inner();
-        tokio::spawn(async move {
-            while let Some(message) = incoming.next().await {
-                let Ok(message) = message else {
-                    break;
-                };
-                if in_tx.send(message).await.is_err() {
-                    break;
+        let mut client = TransportClient::new(channel.clone());
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                match client.stream(ReceiverStream::new(out_rx)).await {
+                    Ok(response) => {
+                        let mut incoming = response.into_inner();
+                        while let Some(message) = incoming.next().await {
+                            let Ok(message) = message else {
+                                break;
+                            };
+                            if in_tx.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "gRPC transport stream failed to open")
+                    }
                 }
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(GrpcSocket {
             incoming: in_rx,
             outgoing: out_tx,
@@ -204,6 +213,7 @@ impl Transport for GrpcTransport {
         }))
     }
 
+    #[tracing::instrument(name = "transport.grpc.listen", skip(self), fields(local.address = %address), err)]
     async fn listen(&self, address: &str) -> Result<Box<dyn Listener>> {
         let address = micro_core::transport::normalize_address(address, 8080);
         let listener = TcpListener::bind(&address).await.map_err(|err| {
@@ -216,14 +226,17 @@ impl Transport for GrpcTransport {
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
         let service = GrpcService { accept: accept_tx };
-        let task = tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .add_service(TransportServer::new(service))
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
-                    shutdown.cancelled().await;
-                })
-                .await;
-        });
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(TransportServer::new(service))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        shutdown.cancelled().await;
+                    })
+                    .await;
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(GrpcListener {
             addr,
             accept: accept_rx,

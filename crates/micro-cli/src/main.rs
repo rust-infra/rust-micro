@@ -61,6 +61,7 @@ fn main() -> ExitCode {
 }
 
 async fn run(arguments: &[String]) -> Result<()> {
+    micro_plugins::register_all();
     let Some(command) = arguments.first() else {
         println!("{USAGE}");
         return Ok(());
@@ -104,6 +105,27 @@ fn config_from(arguments: &[String]) -> Result<Config> {
     Config::from_parts(arguments, &env)
 }
 
+fn positional(arguments: &[String]) -> Vec<&String> {
+    let mut result = Vec::new();
+    let mut index = 1;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if argument.starts_with("--") {
+            if !argument.contains('=')
+                && arguments
+                    .get(index + 1)
+                    .is_some_and(|value| !value.starts_with("--"))
+            {
+                index += 1;
+            }
+        } else {
+            result.push(argument);
+        }
+        index += 1;
+    }
+    result
+}
+
 fn client_for(config: &Config) -> Result<Client> {
     let registry: Arc<dyn Registry> = config.build_registry()?;
     let transport = config.build_transport()?;
@@ -121,11 +143,7 @@ async fn services(arguments: &[String]) -> Result<()> {
 }
 
 async fn call(arguments: &[String]) -> Result<()> {
-    let positional: Vec<&String> = arguments
-        .iter()
-        .skip(1)
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
+    let positional = positional(arguments);
     let (Some(service), Some(endpoint)) = (positional.first(), positional.get(1)) else {
         return Err(Error::bad_request(
             "go.micro.cli",
@@ -166,11 +184,7 @@ async fn call(arguments: &[String]) -> Result<()> {
 }
 
 async fn health(arguments: &[String]) -> Result<()> {
-    let positional: Vec<&String> = arguments
-        .iter()
-        .skip(1)
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
+    let positional = positional(arguments);
     let Some(service) = positional.first() else {
         return Err(Error::bad_request(
             "go.micro.cli",
@@ -195,11 +209,7 @@ async fn health(arguments: &[String]) -> Result<()> {
 }
 
 async fn stream(arguments: &[String]) -> Result<()> {
-    let positional: Vec<&String> = arguments
-        .iter()
-        .skip(1)
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
+    let positional = positional(arguments);
     let (Some(service), Some(endpoint)) = (positional.first(), positional.get(1)) else {
         return Err(Error::bad_request(
             "go.micro.cli",
@@ -242,7 +252,7 @@ async fn stream(arguments: &[String]) -> Result<()> {
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        stream.close().await?;
+                        stream.finish_input().await?;
                         stdin_open = false;
                     }
                     Err(err) => return Err(Error::bad_request("go.micro.cli", err.to_string())),
@@ -264,11 +274,7 @@ fn bytes_from(bytes: &[u8]) -> bytes::Bytes {
 }
 
 fn new_service(arguments: &[String]) -> Result<()> {
-    let positional: Vec<&String> = arguments
-        .iter()
-        .skip(1)
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
+    let positional = positional(arguments);
     let Some(name) = positional.first() else {
         return Err(Error::bad_request(
             "go.micro.cli",
@@ -288,7 +294,7 @@ fn new_service(arguments: &[String]) -> Result<()> {
 
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-         [dependencies]\nrust-micro = {{ path = \"../../\" }}\ntokio = {{ version = \"1\", features = [\"full\"] }}\n\
+         [dependencies]\nrust-micro = \"0.1\"\ntokio = {{ version = \"1\", features = [\"full\"] }}\n\
          serde = {{ version = \"1\", features = [\"derive\"] }}\n"
     );
     std::fs::write(root.join("Cargo.toml"), manifest)
@@ -351,5 +357,27 @@ mod tests {
         assert_eq!(config.registry, "mdns");
         assert_eq!(config.server_address, ":9100");
         Ok(())
+    }
+
+    #[test]
+    fn option_values_do_not_leak_into_command_positionals() {
+        let arguments = vec![
+            "call".to_owned(),
+            "greeter".to_owned(),
+            "Greeter.Hello".to_owned(),
+            "{}".to_owned(),
+            "--registry".to_owned(),
+            "etcd".to_owned(),
+            "--registry-address".to_owned(),
+            "127.0.0.1:2379".to_owned(),
+        ];
+        let values = positional(&arguments);
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>(),
+            ["greeter", "Greeter.Hello", "{}"]
+        );
     }
 }

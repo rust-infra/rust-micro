@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package rust_micro.shared;
+
+option go_package = "example.com/rust_micro_shared;shared";
+
+message SharedRequest {
+  string value = 1;
+}
+
+message SharedResponse {
+  string value = 1;
+}

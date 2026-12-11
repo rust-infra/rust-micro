@@ -172,9 +172,12 @@ impl Broker for HttpBroker {
         }
 
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            accept_loop(listener, inner, cancel).await;
-        });
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                accept_loop(listener, inner, cancel).await;
+            },
+            tracing::Span::current(),
+        ));
         Ok(())
     }
 
@@ -223,31 +226,34 @@ impl Broker for HttpBroker {
         let topic = topic.to_owned();
         self.inner.inflight.fetch_add(1, Ordering::SeqCst);
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            for node in service.nodes {
-                if node.metadata.get("broker").map(String::as_str) != Some("http")
-                    || node.metadata.get("topic").map(String::as_str) != Some(&topic)
-                {
-                    continue;
-                }
-                let path = format!("/?id={}", node.id);
-                tracing::debug!(
-                    micro.topic = %topic,
-                    micro.node = %node.id,
-                    address = %node.address,
-                    "HTTP broker publishing"
-                );
-                if let Err(err) = post_json(&node.address, &path, &body).await {
-                    tracing::warn!(
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                for node in service.nodes {
+                    if node.metadata.get("broker").map(String::as_str) != Some("http")
+                        || node.metadata.get("topic").map(String::as_str) != Some(&topic)
+                    {
+                        continue;
+                    }
+                    let path = format!("/?id={}", node.id);
+                    tracing::debug!(
+                        micro.topic = %topic,
+                        micro.node = %node.id,
                         address = %node.address,
-                        error = %err.detail,
-                        "HTTP broker delivery failed"
+                        "HTTP broker publishing"
                     );
+                    if let Err(err) = post_json(&node.address, &path, &body).await {
+                        tracing::warn!(
+                            address = %node.address,
+                            error = %err.detail,
+                            "HTTP broker delivery failed"
+                        );
+                    }
                 }
-            }
-            inner.inflight.fetch_sub(1, Ordering::SeqCst);
-            inner.idle.notify_one();
-        });
+                inner.inflight.fetch_sub(1, Ordering::SeqCst);
+                inner.idle.notify_one();
+            },
+            tracing::Span::current(),
+        ));
         Ok(())
     }
 
@@ -318,11 +324,11 @@ async fn accept_loop(listener: TcpListener, inner: Arc<Inner>, cancel: Cancellat
                     }
                 };
                 let inner = Arc::clone(&inner);
-                tokio::spawn(async move {
+                tokio::spawn(tracing::Instrument::instrument(async move {
                     if let Err(err) = serve_connection(stream, inner).await {
                         tracing::debug!(error = %err, "HTTP broker request failed");
                     }
-                });
+                }, tracing::Span::current()));
             }
             _ = heartbeat.tick() => {
                 renew_subscriptions(&inner).await;

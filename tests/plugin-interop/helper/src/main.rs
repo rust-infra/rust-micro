@@ -1,7 +1,7 @@
 //! Helper process used by the Go <-> Rust plugin interoperability matrix.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use micro_core::{
     broker::{Broker, Message, handler},
@@ -62,6 +62,15 @@ fn service(args: &[String]) -> Result<Service> {
     let name = arg(args, "--service")?;
     let node_id = arg(args, "--node-id")?;
     let node_address = arg(args, "--node-address")?;
+    let mut metadata = BTreeMap::new();
+    if let Some(value) = args
+        .iter()
+        .position(|value| value == "--metadata")
+        .and_then(|index| args.get(index + 1))
+        && let Some((key, value)) = value.split_once('=')
+    {
+        metadata.insert(key.to_owned(), value.to_owned());
+    }
     Ok(Service {
         name: name.clone(),
         version: optional_arg(args, "--version", "latest"),
@@ -72,6 +81,7 @@ fn service(args: &[String]) -> Result<Service> {
         nodes: vec![Node {
             id: node_id,
             address: node_address,
+            metadata,
             ..Node::default()
         }],
         ..Service::default()
@@ -89,17 +99,18 @@ async fn broker_subscribe(args: &[String]) -> Result<()> {
             handler(move |event| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(event.message.body);
+                    let _ = tx.send(event.message);
                 }
             }),
         )
         .await?;
     println!("READY");
-    let body = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+    let message = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .map_err(|_| Error::timeout("plugin.interop", "timed out waiting for broker event"))?
         .ok_or_else(|| Error::service_unavailable("plugin.interop", "subscription closed"))?;
-    println!("BODY:{}", String::from_utf8_lossy(&body));
+    println!("HEADER:{}", message.header_get("X-Interop").unwrap_or(""));
+    println!("BODY:{}", String::from_utf8_lossy(&message.body));
     Ok(())
 }
 
@@ -108,11 +119,21 @@ async fn broker_publish(args: &[String]) -> Result<()> {
     broker.connect().await?;
     let topic = arg(args, "--topic")?;
     let body = arg(args, "--body")?;
+    let mut header = BTreeMap::new();
+    if let Some(value) = args
+        .iter()
+        .position(|value| value == "--header")
+        .and_then(|index| args.get(index + 1))
+        && let Some((key, value)) = value.split_once('=')
+    {
+        header.insert(key.to_owned(), value.to_owned());
+    }
     broker
         .publish(
             &topic,
             Message {
                 body: bytes::Bytes::from(body),
+                header,
                 ..Message::default()
             },
         )

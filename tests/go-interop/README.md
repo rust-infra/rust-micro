@@ -1,48 +1,31 @@
-# Go <-> Rust interop harness
+# Go ↔ Rust interoperability
 
-Proves the contract in [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) §2:
-a Rust `rust-micro` service and a Go `go-micro` v5 service must discover each
-other over mDNS and call each other over the HTTP (`mucp`) transport without a
-gateway or adapter.
-
-## Scenarios
-
-| # | Caller | Callee | Asserts |
-| :-- | :--- | :--- | :--- |
-| 1 | Go `micro.Client.Call` | Rust `Greeter.Hello` | JSON body, `Micro-Service`/`Micro-Endpoint` routing, `Micro-Id` propagation |
-| 2 | Rust `Client::call` | Go `Greeter.Hello` | same, reversed |
-| 3 | either | `Debug.Health` | `{"status":"ok"}` from both implementations |
-| 4 | either | unknown endpoint | `Micro-Error` carries `{id,code,detail,status}` with `code=404` |
-| 5 | both | mDNS registry | one `greeter` record with one node per implementation |
-
-## Running
+Run the strict Go/Rust wire suite from the repository root:
 
 ```bash
 ./tests/go-interop/run.sh
 ```
 
-The runner builds the Rust peer, executes the Go test suite, writes
-`tests/go-interop/interop-report.json`, and fails on any test failure, timeout,
-or skipped scenario. Override the multicast interface with
-`INTEROP_MDNS_INTERFACE` and the report path with `INTEROP_REPORT`.
+The Go test harness builds the isolated Rust peer in `peer/`, runs it as a
+separate process, records Go's JSON test events in the ignored
+`interop-report.json`, and fails on failed, skipped, or timed-out scenarios.
+It requires Go, Cargo, and an active multicast-capable IPv4 interface. The
+harness auto-selects an interface; set `INTEROP_MDNS_INTERFACE` to pin one.
 
-The first run fetches the pinned Go modules. The matrix requires a multicast
-IPv4 interface; on this Mac the default is `en0`.
+## Exercised paths
 
-## What "compatible" means here
+The suite covers both call directions for JSON and protobuf over HTTP/1.1,
+bidirectional streaming over HTTP/1.1 and H2C, structured errors, HTTP broker
+events, `Debug.Health`, and the `go-micro.dev/v5` gRPC transport. The test binary
+uses the Go transport package from `go-micro.dev/v5` v5.30.1 for gRPC.
 
-* `Micro-Service`, `Micro-Endpoint`, `Micro-Method`, `Micro-Id`, `Micro-Error`
-  headers survive the HTTP round trip verbatim.
-* `Content-Type` selects the codec for JSON and protobuf calls.
-* Errors are the JSON envelope `{"id","code","detail","status"}` in the
-  `Micro-Error` header, never a bare string.
-* mDNS: `mdnsTxt` JSON -> zlib -> lowercase hex -> <=255-byte TXT chunks, so
-  both registries decode each other's records.
-* Registry records keep Go's field names (`name`, `version`, `metadata`,
-  `endpoints`, `nodes`, `address`).
-* HTTP/1.1 and H2C both support bidirectional streams. The H2C path uses a
-  test-only `transport.Transport` adapter around the official go-micro client;
-  it negotiates length-prefixed H2C frames with `Micro-H2-Framing: length`.
-  Rust-to-Go H2C keeps go-micro's raw DATA-chunk convention.
-* HTTP broker events cross in both directions through `micro.http.broker`
-  service discovery.
+The suite also checks mDNS records and Go/Rust discovery using a test-local Go
+`interfaceRegistry` that emits and parses the Go TXT encoding. It does not
+instantiate the official Go mDNS registry plugin. Go→Rust H2C uses a test-only
+Go `transport.Transport` adapter with `Micro-H2-Framing: length`; Rust→Go H2C
+uses go-micro's raw DATA-chunk convention. Those adapter cases prove the stated
+frame exchange, not every official transport implementation combination.
+
+Each CI/review run should report the number of leaf tests from the JSON report;
+parent `TestM1Interop` subtest groups are not counted as leaf cases. No blanket
+"100% wire compatibility" claim follows from this finite matrix.

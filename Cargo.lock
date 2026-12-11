@@ -3049,6 +3049,7 @@ dependencies = [
  "micro-build",
  "micro-core",
  "micro-macros",
+ "micro-plugins",
  "prost",
  "serde",
  "serde_json",

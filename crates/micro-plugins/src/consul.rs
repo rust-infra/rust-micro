@@ -113,10 +113,17 @@ struct ConsulService {
 
 #[async_trait]
 impl Registry for ConsulRegistry {
+    #[tracing::instrument(name = "registry.init", skip(self), fields(micro.registry = "consul"), err)]
     async fn init(&self) -> Result<()> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "registry.register",
+        skip(self, service, opts),
+        fields(micro.registry = "consul", micro.service = %service.name),
+        err
+    )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
         let node = service.nodes.first().ok_or_else(|| {
             Error::bad_request("go.micro.registry.consul", "service has no nodes")
@@ -169,6 +176,12 @@ impl Registry for ConsulRegistry {
         }
     }
 
+    #[tracing::instrument(
+        name = "registry.deregister",
+        skip(self, service),
+        fields(micro.registry = "consul", micro.service = %service.name),
+        err
+    )]
     async fn deregister(&self, service: Service) -> Result<()> {
         let Some(node) = service.nodes.first() else {
             return Ok(());
@@ -194,6 +207,12 @@ impl Registry for ConsulRegistry {
         }
     }
 
+    #[tracing::instrument(
+        name = "registry.get_service",
+        skip(self),
+        fields(micro.registry = "consul", micro.service = %name),
+        err
+    )]
     async fn get_service(&self, name: &str) -> Result<Service> {
         let entries = self.get_health(name).await?;
         let mut service = Service {
@@ -214,11 +233,17 @@ impl Registry for ConsulRegistry {
             }
             service.endpoints = decode_endpoints(&entry.tags);
             let metadata = decode_metadata(&entry.tags);
-            service.metadata.extend(metadata);
             service.nodes.push(Node {
                 id: entry.id,
                 address: format!("{}:{}", entry.address, entry.port),
-                metadata: entry.meta,
+                // go-micro decodes the `t-` tags into registry.Node.Metadata.
+                // Consul's Meta field is a duplicate written for direct Consul
+                // clients, not the source used by the Go registry adapter.
+                metadata: if metadata.is_empty() {
+                    entry.meta
+                } else {
+                    metadata
+                },
             });
         }
         if service.nodes.is_empty() {
@@ -230,6 +255,7 @@ impl Registry for ConsulRegistry {
         Ok(service)
     }
 
+    #[tracing::instrument(name = "registry.list_services", skip(self), fields(micro.registry = "consul"), err)]
     async fn list_services(&self) -> Result<Vec<Service>> {
         let response = self
             .client
@@ -257,6 +283,12 @@ impl Registry for ConsulRegistry {
         Ok(services)
     }
 
+    #[tracing::instrument(
+        name = "registry.watch",
+        skip(self, opts),
+        fields(micro.registry = "consul", micro.service = %opts.service),
+        err
+    )]
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
         Ok(Box::new(ConsulWatcher {
             registry: Arc::new(Self {

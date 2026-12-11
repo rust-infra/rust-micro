@@ -42,7 +42,7 @@ use syn::{
 #[proc_macro_attribute]
 pub fn handler(_attributes: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemImpl);
-    match expand(item, None) {
+    match expand(item, None, false) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -65,7 +65,7 @@ pub fn service(attributes: TokenStream, item: TokenStream) -> TokenStream {
         Ok(name) => name,
         Err(err) => return err.to_compile_error().into(),
     };
-    match expand(item, name) {
+    match expand(item, name, true) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -215,7 +215,11 @@ fn result_type(ty: &Type) -> Option<Type> {
     })
 }
 
-fn expand(item: ItemImpl, service_name: Option<String>) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(
+    item: ItemImpl,
+    service_name: Option<String>,
+    is_service: bool,
+) -> syn::Result<proc_macro2::TokenStream> {
     if item.trait_.is_some() {
         return Err(syn::Error::new_spanned(
             &item,
@@ -327,7 +331,8 @@ fn expand(item: ItemImpl, service_name: Option<String>) -> syn::Result<proc_macr
         }
     });
 
-    let service_builder = service_name.map(|name| {
+    let service_builder = is_service.then(|| {
+        let name = service_name.unwrap_or_else(|| config_type.to_string());
         let handlers = methods.iter().map(|method| {
             let handler_type = &method.handler_type;
             quote! {

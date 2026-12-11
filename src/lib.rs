@@ -36,6 +36,35 @@ pub use micro_core::{
     context, debug, errors, events, logger, metadata, registry, selector, server, service, store,
     transport, util, web,
 };
+/// Feature-gated infrastructure drivers when any plugin feature is enabled.
+#[cfg(any(
+    feature = "grpc",
+    feature = "etcd",
+    feature = "consul",
+    feature = "nats",
+    feature = "redis",
+    feature = "rabbitmq",
+    feature = "kafka",
+    feature = "sql"
+))]
+pub use micro_plugins as plugins;
+
+/// Registers the external plugin factories enabled by this crate's features.
+///
+/// Call this before building a `cmd::Config` that selects an external driver.
+pub fn register_plugins() {
+    #[cfg(any(
+        feature = "grpc",
+        feature = "etcd",
+        feature = "consul",
+        feature = "nats",
+        feature = "redis",
+        feature = "rabbitmq",
+        feature = "kafka",
+        feature = "sql"
+    ))]
+    micro_plugins::register_all();
+}
 /// `#[micro::handler]`; use as `#[rust_micro::handler]`.
 #[cfg(feature = "macros")]
 pub use micro_macros::handler;
@@ -90,6 +119,25 @@ mod generated_proto_tests {
             Ok(super::generated_proto::rust_micro::fixture::HelloResponse {
                 greeting: format!("hello {}", request.name),
             })
+        }
+
+        async fn ping(
+            &self,
+            _ctx: Context,
+            request: super::generated_proto::rust_micro::shared::SharedRequest,
+        ) -> Result<super::generated_proto::rust_micro::shared::SharedResponse> {
+            Ok(super::generated_proto::rust_micro::shared::SharedResponse {
+                value: request.value,
+            })
+        }
+
+        async fn watch(
+            &self,
+            _ctx: Context,
+            _request: super::generated_proto::rust_micro::fixture::HelloRequest,
+            stream: &mut crate::server::Stream,
+        ) -> Result<()> {
+            stream.close().await
         }
     }
 

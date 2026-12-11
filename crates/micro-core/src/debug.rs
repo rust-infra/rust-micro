@@ -54,7 +54,12 @@ pub fn register(server: &Server) {
 
     let _ = server.handle(Arc::new(HandlerFunc::new(
         "Debug.Health",
-        |_ctx: Context, _body: Bytes| async move {
+        |ctx: Context, _body: Bytes| async move {
+            if ctx.value("Content-Type") == Some(crate::codec::CONTENT_TYPE_PROTO) {
+                return crate::codec::proto::encode(&ProtoHealthResponse {
+                    status: "ok".to_owned(),
+                });
+            }
             crate::codec::json::encode(&Health {
                 status: "ok".to_owned(),
             })
@@ -95,6 +100,12 @@ pub fn register(server: &Server) {
             async move { crate::codec::json::encode(&trace) }
         },
     )));
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoHealthResponse {
+    #[prost(string, tag = "1")]
+    status: String,
 }
 
 /// Reads the current log filter, for `micro` CLI display.

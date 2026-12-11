@@ -116,16 +116,24 @@ impl Subscriber for NatsSubscriber {
 
 #[async_trait]
 impl Broker for NatsBroker {
+    #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "nats"), err)]
     async fn connect(&self) -> Result<()> {
         let _ = self.client().await?;
         Ok(())
     }
 
+    #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "nats"), err)]
     async fn disconnect(&self) -> Result<()> {
         *self.client.lock().await = None;
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.publish",
+        skip(self, message),
+        fields(micro.broker = "nats", micro.topic = %topic, payload.bytes = message.body.len()),
+        err
+    )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let payload = encode_message(&message)?;
         let client = self.client().await?;
@@ -139,6 +147,12 @@ impl Broker for NatsBroker {
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
     }
 
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler),
+        fields(micro.broker = "nats", micro.topic = %topic),
+        err
+    )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         let mut subscriber = self
             .client()
@@ -147,17 +161,20 @@ impl Broker for NatsBroker {
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
         let topic_owned = topic.to_owned();
-        let task = tokio::spawn(async move {
-            while let Some(message) = subscriber.next().await {
-                let event = Event {
-                    id: micro_core::util::unique_id("nats"),
-                    topic: topic_owned.clone(),
-                    message: decode_message(&message.payload),
-                    timestamp: micro_core::util::unix_seconds(),
-                };
-                handler(event).await;
-            }
-        });
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(message) = subscriber.next().await {
+                    let event = Event {
+                        id: micro_core::util::unique_id("nats"),
+                        topic: topic_owned.clone(),
+                        message: decode_message(&message.payload),
+                        timestamp: micro_core::util::unix_seconds(),
+                    };
+                    handler(event).await;
+                }
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(NatsSubscriber {
             topic: topic.to_owned(),
             task,

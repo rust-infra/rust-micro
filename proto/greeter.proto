@@ -4,6 +4,8 @@ package rust_micro.fixture;
 
 option go_package = "example.com/rust_micro_fixture;fixture";
 
+import "shared.proto";
+
 message HelloRequest {
   string name = 1;
 }
@@ -14,4 +16,6 @@ message HelloResponse {
 
 service Greeter {
   rpc Hello(HelloRequest) returns (HelloResponse);
+  rpc Ping(rust_micro.shared.SharedRequest) returns (rust_micro.shared.SharedResponse);
+  rpc Watch(HelloRequest) returns (stream HelloResponse);
 }

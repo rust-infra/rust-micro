@@ -102,6 +102,7 @@ impl StreamHandler for ErrorStream {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rust_micro::register_plugins();
     rust_micro::logger::init_from_env()?;
     let command = std::env::args()
         .nth(1)
@@ -110,6 +111,7 @@ async fn main() -> Result<()> {
         "server" => run_server().await,
         "call-json" => call_json().await,
         "call-proto" => call_proto().await,
+        "health" => call_health().await,
         "stream" => run_stream_client().await,
         "stream-error" => check_stream_error().await,
         "error" => check_errors().await,
@@ -120,6 +122,28 @@ async fn main() -> Result<()> {
             format!("unknown command {other}"),
         )),
     }
+}
+
+async fn call_health() -> Result<()> {
+    let config = config()?;
+    let client = client_for(&config)?;
+    let response = client
+        .call_raw(
+            &Context::new("rust-health"),
+            &service_name(),
+            "Debug.Health",
+            Bytes::new(),
+            CONTENT_TYPE_PROTO,
+        )
+        .await?;
+    if response.as_ref() != b"\x0a\x02ok" {
+        return Err(rust_micro::Error::internal_server_error(
+            "interop.rust",
+            format!("unexpected Debug.Health protobuf payload: {response:?}"),
+        ));
+    }
+    println!("{{\"status\":\"ok\"}}");
+    Ok(())
 }
 
 fn config() -> Result<Config> {

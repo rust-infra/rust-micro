@@ -1,0 +1,20 @@
+[package]
+name = "go-interop-peer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "interop"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+prost = "0.14"
+rust-micro = { path = "../../../", features = ["grpc", "http-transport", "mdns"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

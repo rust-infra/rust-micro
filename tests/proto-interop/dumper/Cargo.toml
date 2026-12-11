@@ -1,0 +1,15 @@
+[package]
+name = "proto-interop-dumper"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "proto-dump"
+path = "src/main.rs"
+
+[dependencies]
+micro-build = { path = "../../../crates/micro-build" }
+protoc-bin-vendored = "3.3"

@@ -75,16 +75,24 @@ impl Subscriber for RedisSubscriber {
 
 #[async_trait]
 impl Broker for RedisBroker {
+    #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "redis"), err)]
     async fn connect(&self) -> Result<()> {
         let _ = self.connection().await?;
         Ok(())
     }
 
+    #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "redis"), err)]
     async fn disconnect(&self) -> Result<()> {
         *self.connection.lock().await = None;
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.publish",
+        skip(self, message),
+        fields(micro.broker = "redis", micro.topic = %topic, payload.bytes = message.body.len()),
+        err
+    )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let payload = crate::wire::encode(&message)?;
         let mut connection = self.connection().await?;
@@ -95,6 +103,12 @@ impl Broker for RedisBroker {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler),
+        fields(micro.broker = "redis", micro.topic = %topic),
+        err
+    )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         let client = redis::Client::open(self.url.as_str())
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
@@ -108,17 +122,20 @@ impl Broker for RedisBroker {
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
         let topic_owned = topic.to_owned();
         let mut stream = pubsub.into_on_message();
-        let task = tokio::spawn(async move {
-            while let Some(message) = stream.next().await {
-                let event = Event {
-                    id: micro_core::util::unique_id("redis"),
-                    topic: topic_owned.clone(),
-                    message: crate::wire::decode(message.get_payload_bytes()),
-                    timestamp: micro_core::util::unix_seconds(),
-                };
-                handler(event).await;
-            }
-        });
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(message) = stream.next().await {
+                    let event = Event {
+                        id: micro_core::util::unique_id("redis"),
+                        topic: topic_owned.clone(),
+                        message: crate::wire::decode(message.get_payload_bytes()),
+                        timestamp: micro_core::util::unix_seconds(),
+                    };
+                    handler(event).await;
+                }
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(RedisSubscriber {
             topic: topic.to_owned(),
             task,

@@ -3,6 +3,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=proto/greeter.proto");
+    println!("cargo:rerun-if-changed=proto/shared.proto");
     micro_build::Builder::new()
         .include("proto")
         .compile_proto("proto/greeter.proto")

@@ -129,17 +129,25 @@ fn headers_from_delivery(delivery: &Delivery) -> BTreeMap<String, String> {
 
 #[async_trait]
 impl Broker for RabbitBroker {
+    #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "rabbitmq"), err)]
     async fn connect(&self) -> Result<()> {
         let _ = self.channel().await?;
         Ok(())
     }
 
+    #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "rabbitmq"), err)]
     async fn disconnect(&self) -> Result<()> {
         *self.channel.lock().await = None;
         *self.connection.lock().await = None;
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.publish",
+        skip(self, message),
+        fields(micro.broker = "rabbitmq", micro.topic = %topic, payload.bytes = message.body.len()),
+        err
+    )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let channel = self.channel().await?;
         channel
@@ -157,6 +165,12 @@ impl Broker for RabbitBroker {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler),
+        fields(micro.broker = "rabbitmq", micro.topic = %topic),
+        err
+    )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         let channel = self.channel().await?;
         let queue = channel
@@ -197,28 +211,31 @@ impl Broker for RabbitBroker {
                 Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
             })?;
         let topic_owned = topic.to_owned();
-        let task = tokio::spawn(async move {
-            while let Some(delivery) = consumer.next().await {
-                let Ok(delivery) = delivery else {
-                    break;
-                };
-                let mut message = Message {
-                    header: headers_from_delivery(&delivery),
-                    body: bytes::Bytes::from(delivery.data.clone()),
-                };
-                if message.header_get("Micro-Topic").is_none() {
-                    message.header_set("Micro-Topic", topic_owned.clone());
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(delivery) = consumer.next().await {
+                    let Ok(delivery) = delivery else {
+                        break;
+                    };
+                    let mut message = Message {
+                        header: headers_from_delivery(&delivery),
+                        body: bytes::Bytes::from(delivery.data.clone()),
+                    };
+                    if message.header_get("Micro-Topic").is_none() {
+                        message.header_set("Micro-Topic", topic_owned.clone());
+                    }
+                    let event = Event {
+                        id: micro_core::util::unique_id("rabbitmq"),
+                        topic: topic_owned.clone(),
+                        message,
+                        timestamp: micro_core::util::unix_seconds(),
+                    };
+                    handler(event).await;
+                    let _ = delivery.acker.ack(BasicAckOptions::default()).await;
                 }
-                let event = Event {
-                    id: micro_core::util::unique_id("rabbitmq"),
-                    topic: topic_owned.clone(),
-                    message,
-                    timestamp: micro_core::util::unix_seconds(),
-                };
-                handler(event).await;
-                let _ = delivery.acker.ack(BasicAckOptions::default()).await;
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
         Ok(Box::new(RabbitSubscriber {
             topic: topic.to_owned(),
             task,

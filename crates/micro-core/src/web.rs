@@ -155,35 +155,41 @@ impl Service {
 
         let serve_cancel = cancel.clone();
         let router = self.router.clone();
-        let serve = tokio::spawn(async move {
-            let result = axum::serve(listener, router)
-                .with_graceful_shutdown(serve_cancel.cancelled_owned())
-                .await;
-            if let Err(err) = result {
-                tracing::error!(error = %err, "web server stopped with an error");
-            }
-        });
+        let serve = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let result = axum::serve(listener, router)
+                    .with_graceful_shutdown(serve_cancel.cancelled_owned())
+                    .await;
+                if let Err(err) = result {
+                    tracing::error!(error = %err, "web server stopped with an error");
+                }
+            },
+            tracing::Span::current(),
+        ));
 
         let registry = Arc::clone(&self.registry);
         let record = self.service_record();
         let renew_cancel = cancel.clone();
-        let renew = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = renew_cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if let Err(err) = registry
-                            .register(record.clone(), registry::RegisterOptions { ttl: 30, ..Default::default() })
-                            .await
-                        {
-                            tracing::warn!(error = %err, "web registry renewal failed");
+        let renew = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(10));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = renew_cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            if let Err(err) = registry
+                                .register(record.clone(), registry::RegisterOptions { ttl: 30, ..Default::default() })
+                                .await
+                            {
+                                tracing::warn!(error = %err, "web registry renewal failed");
+                            }
                         }
                     }
                 }
-            }
-        });
+            },
+            tracing::Span::current(),
+        ));
 
         *self.tasks.lock() = vec![serve, renew];
         self.running.store(true, Ordering::SeqCst);

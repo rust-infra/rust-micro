@@ -72,6 +72,19 @@ impl ServiceGreeter {
     }
 }
 
+#[derive(Default)]
+struct DefaultNamedService;
+
+#[rust_micro::service]
+impl DefaultNamedService {
+    pub async fn ping(&self, _request: HelloRequest) -> Result<HelloResponse> {
+        Ok(HelloResponse {
+            greeting: "pong".to_owned(),
+            trace_id: String::new(),
+        })
+    }
+}
+
 fn wire() -> (Arc<MemoryRegistry>, Arc<MemoryTransport>) {
     (
         Arc::new(MemoryRegistry::new()),
@@ -291,4 +304,14 @@ fn service_macro_builds_a_service() {
             .endpoints()
             .contains(&"ServiceGreeter.Hello".to_owned())
     );
+}
+
+#[test]
+fn service_macro_without_arguments_generates_builder() {
+    let service = DefaultNamedService::service_builder()
+        .registry(Arc::new(MemoryRegistry::new()))
+        .transport(Arc::new(MemoryTransport::new()))
+        .build()
+        .expect("service");
+    assert_eq!(service.name(), "DefaultNamedService");
 }

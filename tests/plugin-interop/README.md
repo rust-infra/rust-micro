@@ -1,31 +1,44 @@
-# M5 plugin interoperability
+# External plugin interoperability
 
-`run.sh` starts the infrastructure in `docker-compose.yml`, waits for
-healthchecks, and runs the feature-gated integration tests:
+Run the Docker-backed suite from the repository root:
 
 ```bash
 ./tests/plugin-interop/run.sh
 ```
 
-The test binary uses these environment variables (defaults target the compose
-ports):
+The runner starts `docker-compose.yml`, executes Rust integration tests against
+real services, builds the isolated helper in `helper/`, and runs the Go plugin
+suite. It is fail-closed when a required service or assertion is missing.
+`MICRO_KEEP_PLUGIN_INFRA=1` keeps the containers after the run.
 
-| variable | backend |
-| :--- | :--- |
-| `MICRO_CONSUL_URL` | Consul registry |
-| `MICRO_ETCD_URL` | etcd registry |
-| `MICRO_NATS_URL` | NATS broker |
-| `MICRO_REDIS_URL` | Redis broker |
-| `MICRO_RABBIT_URL` | RabbitMQ broker |
-| `MICRO_KAFKA_URL` | Kafka broker |
-| `MICRO_POSTGRES_URL` | PostgreSQL SQL store |
-| `MICRO_MYSQL_URL` | MySQL SQL store |
+## Go ↔ Rust coverage
 
-`MICRO_PLUGIN_INTEROP=1` enables the external-service tests. Without it, only
-the in-process gRPC transport and SQLite store tests run. The runner sets the
-variable and is fail-closed once the infrastructure is up.
+The Go module uses the official go-micro plugins for NATS, Redis, RabbitMQ,
+Kafka, Consul, and etcd. Broker tests exercise both publish directions and
+assert body plus `X-Interop` header. Registry tests exercise both directions and
+assert node metadata and endpoint names. The Go suite does not cover SQL or
+gRPC; those drivers have Rust integration tests in `micro-plugins`.
 
-The runner also builds the `plugin-interop` Rust helper and runs the Go module
-in `go/`. Those tests use the official Go go-micro plugins for Consul, etcd,
-NATS, Redis, RabbitMQ, and Kafka, and verify Go -> Rust and Rust -> Go traffic for
-each broker and registry.
+## Service addresses and port overrides
+
+The URL variables override addresses passed to the Rust and Go clients:
+
+| Variable | Service | Default host port |
+| :--- | :--- | ---: |
+| `MICRO_CONSUL_URL` | Consul registry | 8500 |
+| `MICRO_ETCD_URL` | etcd registry | 2379 |
+| `MICRO_NATS_URL` | NATS broker | 4222 |
+| `MICRO_REDIS_URL` | Redis broker | 6379 |
+| `MICRO_RABBIT_URL` | RabbitMQ broker | 5672 |
+| `MICRO_KAFKA_URL` | Kafka broker | 9092 |
+| `MICRO_POSTGRES_URL` | PostgreSQL store | 5432 |
+| `MICRO_MYSQL_URL` | MySQL store | 3306 |
+
+Set corresponding Compose host ports before running the script when defaults
+are occupied: `MICRO_CONSUL_PORT`, `MICRO_ETCD_PORT`, `MICRO_NATS_PORT`,
+`MICRO_REDIS_PORT`, `MICRO_RABBIT_PORT`, `MICRO_KAFKA_PORT`,
+`MICRO_POSTGRES_PORT`, or `MICRO_MYSQL_PORT`. The monitor and management ports
+are `MICRO_NATS_MONITOR_PORT` and `MICRO_RABBIT_MANAGEMENT_PORT`.
+
+Compose image tags can also be pinned with `MICRO_*_IMAGE` variables; this is
+useful for offline machines with a matching local image cache.
