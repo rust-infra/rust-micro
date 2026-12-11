@@ -33,6 +33,9 @@ that a message produced to partition 1 is delivered by the multi-partition
 subscriber. Consumer-group assignment and offset commits remain outside the
 v0.1 scope.
 
+Registry list coverage checks Go's driver-specific shape: Consul returns names
+only, while etcd returns full service records.
+
 ## Service addresses and port overrides
 
 The URL variables override addresses passed to the Rust and Go clients:

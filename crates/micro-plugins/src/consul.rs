@@ -319,30 +319,14 @@ impl Registry for ConsulRegistry {
 
     #[tracing::instrument(name = "registry.list_services", skip(self), fields(micro.registry = "consul"), err)]
     async fn list_services(&self) -> Result<Vec<Service>> {
-        let response = self
-            .client
-            .get(format!("{}/v1/catalog/services", self.base))
-            .send()
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.registry.consul", err.to_string())
-            })?;
-        if !response.status().is_success() {
-            return Err(Error::service_unavailable(
-                "go.micro.registry.consul",
-                format!("list returned {}", response.status()),
-            ));
-        }
-        let names: BTreeMap<String, Vec<String>> = response.json().await.map_err(|err| {
-            Error::service_unavailable("go.micro.registry.consul", err.to_string())
-        })?;
-        let mut services = Vec::new();
-        for name in names.keys() {
-            if let Ok(versions) = self.get_services(name).await {
-                services.extend(versions);
-            }
-        }
-        Ok(services)
+        let names = self.catalog_services().await?;
+        Ok(names
+            .into_keys()
+            .map(|name| Service {
+                name,
+                ..Service::default()
+            })
+            .collect())
     }
 
     #[tracing::instrument(
@@ -370,6 +354,40 @@ impl Registry for ConsulRegistry {
     }
 }
 
+impl ConsulRegistry {
+    async fn catalog_services(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let response = self
+            .client
+            .get(format!("{}/v1/catalog/services", self.base))
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if !response.status().is_success() {
+            return Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("list returned {}", response.status()),
+            ));
+        }
+        response
+            .json()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.consul", err.to_string()))
+    }
+
+    async fn full_services(&self) -> Result<Vec<Service>> {
+        let names = self.catalog_services().await?;
+        let mut services = Vec::new();
+        for name in names.keys() {
+            if let Ok(versions) = self.get_services(name).await {
+                services.extend(versions);
+            }
+        }
+        Ok(services)
+    }
+}
+
 struct ConsulWatcher {
     registry: Arc<ConsulRegistry>,
     service: String,
@@ -387,7 +405,7 @@ impl Watcher for ConsulWatcher {
             }
             let (current, delay) = if self.service.is_empty() {
                 (
-                    self.registry.list_services().await?,
+                    self.registry.full_services().await?,
                     Some(Duration::from_secs(2)),
                 )
             } else {

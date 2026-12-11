@@ -131,7 +131,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | :--- | :--- |
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch |
-| `consul` | agent registration with hash/PassTTL reuse, blocking health queries, zlib/hex `v-`/`e-`/`t-` tags |
+| `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, blocking health queries, zlib/hex `v-`/`e-`/`t-` tags |
 | `nats` | JSON broker envelope publish/subscribe |
 | `redis` | Redis pub/sub broker |
 | `rabbitmq` | `micro` topic exchange, raw body/headers, ack, reconnect/resubscribe |

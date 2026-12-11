@@ -193,6 +193,17 @@ async fn registry_get_all(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+async fn registry_list(args: &[String]) -> Result<()> {
+    let registry = registry(args)?;
+    let services = registry.list_services().await?;
+    println!(
+        "{}",
+        serde_json::to_string(&services)
+            .map_err(|err| Error::internal_server_error("plugin.interop", err.to_string()))?
+    );
+    Ok(())
+}
+
 async fn registry_watch(args: &[String]) -> Result<()> {
     let registry = registry(args)?;
     let service = optional_arg(args, "--service", "");
@@ -233,7 +244,7 @@ async fn main() -> Result<()> {
     let command = args.first().cloned().ok_or_else(|| {
         Error::bad_request(
             "plugin.interop",
-            "usage: plugin-interop <broker-subscribe|broker-publish|registry-register|registry-get|registry-get-all|registry-watch|registry-deregister> ...",
+            "usage: plugin-interop <broker-subscribe|broker-publish|registry-register|registry-get|registry-get-all|registry-list|registry-watch|registry-deregister> ...",
         )
     })?;
     match command.as_str() {
@@ -242,6 +253,7 @@ async fn main() -> Result<()> {
         "registry-register" => registry_register(&args).await,
         "registry-get" => registry_get(&args).await,
         "registry-get-all" => registry_get_all(&args).await,
+        "registry-list" => registry_list(&args).await,
         "registry-watch" => registry_watch(&args).await,
         "registry-deregister" => registry_deregister(&args).await,
         other => Err(Error::bad_request(

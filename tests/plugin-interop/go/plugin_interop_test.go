@@ -440,6 +440,60 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		})
 	}
 
+	t.Run("ListServices", func(t *testing.T) {
+		serviceName := fmt.Sprintf("list-%s-%d", name, time.Now().UnixNano())
+		service := &registry.Service{
+			Name:      serviceName,
+			Version:   "v1",
+			Endpoints: []*registry.Endpoint{{Name: serviceName + ".Ping"}},
+			Nodes: []*registry.Node{{
+				Id:      serviceName + "-1",
+				Address: "127.0.0.1:19501",
+			}},
+		}
+		if err := instance.Register(service, registry.RegisterTTL(30*time.Second)); err != nil {
+			t.Fatalf("go register list service: %v", err)
+		}
+		t.Cleanup(func() { _ = instance.Deregister(service) })
+
+		goServices, err := instance.ListServices()
+		if err != nil {
+			t.Fatalf("go list services: %v", err)
+		}
+		raw := runHelper(t,
+			"registry-list",
+			"--registry", name,
+			"--address", address,
+		)
+		var rustServices []*registry.Service
+		if err := json.Unmarshal([]byte(raw), &rustServices); err != nil {
+			t.Fatalf("decode Rust service list: %v\n%s", err, raw)
+		}
+		find := func(services []*registry.Service) *registry.Service {
+			for _, service := range services {
+				if service != nil && service.Name == serviceName {
+					return service
+				}
+			}
+			return nil
+		}
+		goEntry := find(goServices)
+		rustEntry := find(rustServices)
+		if goEntry == nil || rustEntry == nil {
+			t.Fatalf("service %s missing from lists: go=%#v rust=%#v", serviceName, goServices, rustServices)
+		}
+		if name == "consul" {
+			if len(goEntry.Nodes) != 0 || len(goEntry.Endpoints) != 0 || goEntry.Version != "" {
+				t.Fatalf("Go Consul ListServices returned full service: %#v", goEntry)
+			}
+			if len(rustEntry.Nodes) != 0 || len(rustEntry.Endpoints) != 0 || rustEntry.Version != "" {
+				t.Fatalf("Rust Consul ListServices returned full service: %#v", rustEntry)
+			}
+		} else if len(goEntry.Nodes) == 0 || len(rustEntry.Nodes) == 0 {
+			t.Fatalf("etcd ListServices lost nodes: go=%#v rust=%#v", goEntry, rustEntry)
+		}
+	})
+
 	t.Run("MultiVersion", func(t *testing.T) {
 		serviceName := fmt.Sprintf("multi-%s-%d", name, time.Now().UnixNano())
 		v1 := &registry.Service{
