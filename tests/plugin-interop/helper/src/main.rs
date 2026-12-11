@@ -71,6 +71,21 @@ fn service(args: &[String]) -> Result<Service> {
     {
         metadata.insert(key.to_owned(), value.to_owned());
     }
+    let mut nodes = vec![Node {
+        id: node_id,
+        address: node_address,
+        metadata,
+        ..Node::default()
+    }];
+    let second_id = optional_arg(args, "--second-node-id", "");
+    let second_address = optional_arg(args, "--second-node-address", "");
+    if !second_id.is_empty() && !second_address.is_empty() {
+        nodes.push(Node {
+            id: second_id,
+            address: second_address,
+            ..Node::default()
+        });
+    }
     Ok(Service {
         name: name.clone(),
         version: optional_arg(args, "--version", "latest"),
@@ -78,12 +93,7 @@ fn service(args: &[String]) -> Result<Service> {
             name: format!("{name}.Plugin"),
             ..Endpoint::default()
         }],
-        nodes: vec![Node {
-            id: node_id,
-            address: node_address,
-            metadata,
-            ..Node::default()
-        }],
+        nodes,
         ..Service::default()
     })
 }
@@ -143,8 +153,17 @@ async fn broker_publish(args: &[String]) -> Result<()> {
 
 async fn registry_register(args: &[String]) -> Result<()> {
     let registry = registry(args)?;
+    let ttl = optional_arg(args, "--ttl", "0")
+        .parse::<u64>()
+        .map_err(|err| Error::bad_request("plugin.interop", err.to_string()))?;
     registry
-        .register(service(args)?, RegisterOptions::default())
+        .register(
+            service(args)?,
+            RegisterOptions {
+                ttl,
+                ..RegisterOptions::default()
+            },
+        )
         .await?;
     println!("OK");
     Ok(())

@@ -26,6 +26,8 @@ const PREFIX: &str = "/micro/registry/";
 pub struct EtcdRegistry {
     endpoints: Vec<String>,
     client: Mutex<Option<Client>>,
+    leases: Mutex<BTreeMap<String, i64>>,
+    hashes: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl std::fmt::Debug for EtcdRegistry {
@@ -55,6 +57,8 @@ impl EtcdRegistry {
                     .collect()
             },
             client: Mutex::new(None),
+            leases: Mutex::new(BTreeMap::new()),
+            hashes: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -116,6 +120,20 @@ fn group_by_version(values: impl IntoIterator<Item = Service>) -> BTreeMap<Strin
     services
 }
 
+fn node_key(service: &str, node: &str) -> String {
+    format!("{service}/{node}")
+}
+
+fn node_record(service: &Service, node: &micro_core::registry::Node) -> Service {
+    Service {
+        name: service.name.clone(),
+        version: service.version.clone(),
+        metadata: service.metadata.clone(),
+        endpoints: service.endpoints.clone(),
+        nodes: vec![node.clone()],
+    }
+}
+
 #[async_trait]
 impl Registry for EtcdRegistry {
     #[tracing::instrument(name = "registry.init", skip(self), fields(micro.registry = "etcd"), err)]
@@ -131,19 +149,55 @@ impl Registry for EtcdRegistry {
     )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
         let mut client = self.client().await?;
-        let encoded = serde_json::to_vec(&service).map_err(|err| {
-            Error::internal_server_error("go.micro.registry.etcd", err.to_string())
-        })?;
         for node in &service.nodes {
+            let key = node_key(&service.name, &node.id);
+            let record = node_record(&service, node);
+            let encoded = serde_json::to_vec(&record).map_err(|err| {
+                Error::internal_server_error("go.micro.registry.etcd", err.to_string())
+            })?;
+            let hash = serde_json::to_vec(node).map_err(|err| {
+                Error::internal_server_error("go.micro.registry.etcd", err.to_string())
+            })?;
+            let mut lease_id = self.leases.lock().await.get(&key).copied();
+            let mut lease_alive = false;
+            if let Some(id) = lease_id {
+                match client.lease_keep_alive(id).await {
+                    Ok(_) => lease_alive = true,
+                    Err(_) => {
+                        self.leases.lock().await.remove(&key);
+                        lease_id = None;
+                    }
+                }
+            }
+            let unchanged = self
+                .hashes
+                .lock()
+                .await
+                .get(&key)
+                .is_some_and(|known| known == &hash);
+            if unchanged && (opts.ttl == 0 || lease_alive) {
+                continue;
+            }
             let mut put = PutOptions::new();
             if opts.ttl > 0 {
-                let lease = client
-                    .lease_grant(i64::try_from(opts.ttl).unwrap_or(i64::MAX), None)
-                    .await
-                    .map_err(|err| {
-                        Error::service_unavailable("go.micro.registry.etcd", err.to_string())
-                    })?;
-                put = put.with_lease(lease.id());
+                let lease_id = match lease_id {
+                    Some(id) => id,
+                    None => {
+                        let lease = client
+                            .lease_grant(i64::try_from(opts.ttl).unwrap_or(i64::MAX), None)
+                            .await
+                            .map_err(|err| {
+                                Error::service_unavailable(
+                                    "go.micro.registry.etcd",
+                                    err.to_string(),
+                                )
+                            })?;
+                        let id = lease.id();
+                        self.leases.lock().await.insert(key.clone(), id);
+                        id
+                    }
+                };
+                put = put.with_lease(lease_id);
             }
             client
                 .put(
@@ -155,6 +209,7 @@ impl Registry for EtcdRegistry {
                 .map_err(|err| {
                     Error::service_unavailable("go.micro.registry.etcd", err.to_string())
                 })?;
+            self.hashes.lock().await.insert(key, hash);
         }
         Ok(())
     }
@@ -168,12 +223,15 @@ impl Registry for EtcdRegistry {
     async fn deregister(&self, service: Service) -> Result<()> {
         let mut client = self.client().await?;
         for node in &service.nodes {
+            let key = node_key(&service.name, &node.id);
             client
                 .delete(node_path(&service.name, &node.id), None)
                 .await
                 .map_err(|err| {
                     Error::service_unavailable("go.micro.registry.etcd", err.to_string())
                 })?;
+            self.leases.lock().await.remove(&key);
+            self.hashes.lock().await.remove(&key);
         }
         Ok(())
     }
@@ -465,6 +523,36 @@ mod tests {
         assert_eq!(services.len(), 2);
         assert_eq!(services["v1"].nodes[0].address, "127.0.0.1:1001");
         assert_eq!(services["v2"].nodes[0].address, "127.0.0.1:1002");
+    }
+
+    #[test]
+    fn node_records_contain_exactly_one_node() {
+        let service = Service {
+            name: "greeter".to_owned(),
+            version: "v1".to_owned(),
+            metadata: BTreeMap::from([("region".to_owned(), "eu".to_owned())]),
+            nodes: vec![
+                Node {
+                    id: "node-1".to_owned(),
+                    address: "127.0.0.1:1001".to_owned(),
+                    ..Node::default()
+                },
+                Node {
+                    id: "node-2".to_owned(),
+                    address: "127.0.0.1:1002".to_owned(),
+                    ..Node::default()
+                },
+            ],
+            ..Service::default()
+        };
+        let record = node_record(&service, &service.nodes[0]);
+        assert_eq!(record.nodes.len(), 1);
+        assert_eq!(record.nodes[0].id, "node-1");
+        assert_eq!(record.metadata["region"], "eu");
+        assert_eq!(
+            node_key(&service.name, &service.nodes[0].id),
+            "greeter/node-1"
+        );
     }
 
     #[test]

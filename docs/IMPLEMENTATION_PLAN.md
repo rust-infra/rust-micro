@@ -143,7 +143,7 @@ rust-micro/
    - **Step 4**: 按每段最大 **255 字节**切片写入 DNS-SD TXT 记录，并在默认域（`micro` / `_services`）广播 SRV + TXT 记录。
    Rust 侧使用 `flate2` (zlib) + `hex` + `mdns-sd` 严格执行相同编解码流水线，确保本机启动即与 Go 服务互相发现。
 3. **Etcd & Consul 存储规范**：
-   - **Etcd**：默认路径前缀 `/micro/registry/{service_name_escaped}/{node_id}`，写入 Go 兼容 JSON 并使用 Lease TTL。v0.1 watcher 通过轮询发现变更；原生 Watch 与完整租约续约留待 v0.2。
+   - **Etcd**：默认路径前缀 `/micro/registry/{service_name_escaped}/{node_id}`，每个 node 写入一条 Go 兼容 JSON 记录，使用 Lease TTL，并在重复注册时复用 lease 与 KeepAliveOnce；未变更的 node 按 Go 的 hash 规则跳过写入。watcher 使用原生 Watch。后台持续续约仍留待 v0.2。
    - **Consul**：对接 `/v1/agent/service/register` 与 `/v1/health/service/{name}`，将 `version`、序列化后的 `endpoints` 与 `metadata` 按 `go-micro` 标签/Meta 编码规范写入。
 
 ### 3.4 内置调试端点 (`Debug.*`)

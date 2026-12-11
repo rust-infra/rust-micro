@@ -357,6 +357,89 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		t.Fatalf("Go lost Rust registry metadata or endpoints: %#v", services)
 	}
 
+	if name == "etcd" {
+		t.Run("RustMultiNode", func(t *testing.T) {
+			serviceName := fmt.Sprintf("multi-node-%s-%d", name, time.Now().UnixNano())
+			node1 := &registry.Node{Id: serviceName + "-1", Address: "127.0.0.1:19401"}
+			node2 := &registry.Node{Id: serviceName + "-2", Address: "127.0.0.1:19402"}
+			runHelper(t,
+				"registry-register",
+				"--registry", name,
+				"--address", address,
+				"--service", serviceName,
+				"--node-id", node1.Id,
+				"--node-address", node1.Address,
+				"--second-node-id", node2.Id,
+				"--second-node-address", node2.Address,
+				"--ttl", "30",
+			)
+			t.Cleanup(func() {
+				runHelper(t,
+					"registry-deregister",
+					"--registry", name,
+					"--address", address,
+					"--service", serviceName,
+					"--node-id", node1.Id,
+					"--node-address", node1.Address,
+					"--second-node-id", node2.Id,
+					"--second-node-address", node2.Address,
+				)
+			})
+
+			services, err := instance.GetService(serviceName)
+			if err != nil {
+				t.Fatalf("go get Rust multi-node service: %v", err)
+			}
+			assertAddresses := func(label string, got []*registry.Service, want ...string) {
+				t.Helper()
+				addresses := map[string]bool{}
+				for _, service := range got {
+					for _, node := range service.Nodes {
+						addresses[node.Address] = true
+					}
+				}
+				if len(addresses) != len(want) {
+					t.Fatalf("%s saw %#v, want %#v", label, addresses, want)
+				}
+				for _, address := range want {
+					if !addresses[address] {
+						t.Fatalf("%s saw %#v, want %#v", label, addresses, want)
+					}
+				}
+			}
+			assertAddresses("Go", services, node1.Address, node2.Address)
+
+			goMulti := &registry.Service{
+				Name:    serviceName + "-go",
+				Version: "v1",
+				Nodes: []*registry.Node{
+					{Id: serviceName + "-go-1", Address: "127.0.0.1:19411"},
+					{Id: serviceName + "-go-2", Address: "127.0.0.1:19412"},
+				},
+			}
+			if err := instance.Register(goMulti, registry.RegisterTTL(30*time.Second)); err != nil {
+				t.Fatalf("go register multi-node: %v", err)
+			}
+			t.Cleanup(func() { _ = instance.Deregister(goMulti) })
+			raw := runHelper(t,
+				"registry-get-all",
+				"--registry", name,
+				"--address", address,
+				"--service", goMulti.Name,
+			)
+			var found []*registry.Service
+			if err := json.Unmarshal([]byte(raw), &found); err != nil {
+				t.Fatalf("decode Rust multi-node result: %v\n%s", err, raw)
+			}
+			assertAddresses(
+				"Rust",
+				found,
+				goMulti.Nodes[0].Address,
+				goMulti.Nodes[1].Address,
+			)
+		})
+	}
+
 	t.Run("MultiVersion", func(t *testing.T) {
 		serviceName := fmt.Sprintf("multi-%s-%d", name, time.Now().UnixNano())
 		v1 := &registry.Service{
