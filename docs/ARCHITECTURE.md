@@ -1,20 +1,20 @@
 # `rust-micro` Architecture & `go-micro` v5 Protocol Specification
 
-> **Core Principle**: Full Rust port of `github.com/micro/go-micro` (v5) excluding `agent` (LLM/MCP), maintaining **100% wire-protocol and registry metadata compatibility** so Go and Rust services interoperate seamlessly and can be continuously cross-verified against official `go-micro/v5`.
+> **v0.1 Alpha scope**: Preserve the Go wire formats for implemented features and test every claimed interoperability path. This release does not provide full module or driver parity and makes no blanket 100% compatibility claim. Missing drivers and production hardening are tracked for v0.2 in [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) §5.
 
 ## 1. Design Decisions
 
-- **D1 — Wire Compatibility**: 100% compatible with `go-micro` v5 HTTP (`mucp`) headers, codecs, structured JSON errors, and registry schemas (mDNS / Etcd / Consul).
-- **D2 — Full Module Parity (No Agent)**: All 19 core modules: `api`, `auth`, `broker`, `cache`, `client`, `cmd`, `codec`, `config`, `debug`, `errors`, `events`, `logger`, `metadata`, `registry`, `selector`, `server`, `service`, `store`, `transport`, `web`.
-- **D3 — Runtime `cmd` + Standalone CLI**: Runtime CLI flag & `MICRO_*` env var auto-wiring plus standalone `micro` / `cargo-micro` CLI (`services`, `call`, `stream`, `health`, `new`).
+- **D1 — Wire Compatibility**: Match Go's `mucp` headers, codecs, structured JSON errors, and registry fields for implemented paths. The interoperability docs state which peers and adapters each test uses.
+- **D2 — Alpha Module Set (No Agent)**: Deliver the currently implemented modules and label incomplete modules explicitly; full parity is not an alpha acceptance claim.
+- **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring plus one `micro` binary (`services`, `call`, `stream`, `health`, `plugins`, `new`).
 - **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
-- **D5 — Built-in Defaults + Plugin Suite**: All zero-dependency built-in drivers (`mdns`/`memory`, `http`/`memory`, `file`/`memory`, `noop`/`jwt`) plus feature-gated plugins (`grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, `postgres`/`mysql`/`sqlite`).
+- **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
 - **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli`.
 - **D7 — Context & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro) + native 4 wrapper types + `tower::Layer` bridge.
 - **D8 — Web & API Gateway**: `web::Service` mounts `axum::Router` / `tower` HTTP services; `api` implements `rpc`, `proxy`, `event`, and `api` gateway handlers.
-- **D9 — Verification Harness**: `tests/go-interop` (real Go `go-micro/v5` bidirectional tests) + `docker-compose.yml` for external middleware integration tests.
-- **D10 — Toolchain & Dependencies**: Rust Edition 2024 (Nightly features permitted); pure-Rust async libraries (`rustls`, `sqlx`, `rskafka`, etc.) preferred to avoid native C dependency issues.
-- **D11 — Rust Code Style & `tokio` `tracing`**: Idiomatic Rust API guidelines, strict `rustfmt.toml` + `[workspace.lints]` (`clippy -D warnings`, `forbid(unsafe_code)`, zero `unwrap()` in library code), and unified `tokio` `tracing` structured logging & span propagation.
+- **D9 — Verification Harness**: `tests/go-interop` covers its documented Go/Rust paths; `docker-compose.yml` runs the external plugin matrix. Harness adapters and boundaries are documented.
+- **D10 — Toolchain & Dependencies**: Stable Rust, Edition 2024, and pure-Rust async libraries where practical.
+- **D11 — Rust Code Style & `tokio` `tracing`**: Idiomatic APIs, stable rustfmt, workspace lints (`forbid(unsafe_code)`, denied `clippy::all` and selected panic-prone lints), structured logs, and span inheritance for spawned tasks.
 
 ## 2. Wire Protocol Compatibility
 
@@ -54,12 +54,12 @@
 
 Full specification: [`docs/CODE_STYLE.md`](./CODE_STYLE.md). Summary of the enforced rules:
 
-- **Formatting**: `cargo +nightly fmt --all -- --check` using [`rustfmt.toml`](../rustfmt.toml).
+- **Formatting**: `cargo fmt --all -- --check` on stable Rust using [`rustfmt.toml`](../rustfmt.toml).
 - **Linting**: `cargo clippy --workspace --all-targets --all-features -- -D warnings` with `[workspace.lints]` (`unsafe_code = "forbid"`, `clippy::all` deny, `unwrap_used` / `expect_used` / `panic` / `todo` / `dbg_macro` / `print_stdout` deny).
 - **Idiomatic API**: no `get_` prefixes, `as_`/`to_`/`into_`/`try_` conversion semantics, typed builder instead of variadic options, borrowed parameters and `bytes::Bytes` on the hot path.
-- **Zero Panics in Libraries**: no `unwrap()`, `panic!()`, `dbg!()`, or `println!()` in library crates; errors use `thiserror` and convert into `errors::Error` via `From`.
-- **Observability**: `tracing` is the only logging primitive (no `log`, no `println!`). `micro_core::logger` installs `tracing-subscriber` with `EnvFilter` (`MICRO_LOG_LEVEL` / `RUST_LOG`), `pretty` / `compact` / `json` formats, a reload handle, and user-attachable layers (`tracing-opentelemetry`, `console-subscriber`).
-- **Span Rules**: `#[tracing::instrument(name = "rpc.call", skip(self, req), fields(micro.service, micro.endpoint, micro.id), err)]` on every async entry point; `micro.*` structured fields with static messages; `tokio::spawn` must `.instrument(Span::current())` or be owned by a `JoinSet`.
+- **Zero Panics in Libraries**: no `unwrap()`, `panic!()`, `dbg!()`, or `println!()` in library crates. Fallible public behavior uses the shared `errors::Error` model; v0.1 does not require a separate `thiserror` type for every module.
+- **Observability**: `tracing` is the library logging primitive. `micro_core::logger` installs `tracing-subscriber`; optional subscriber integrations can be attached by applications.
+- **Span Rules**: Instrumented RPC boundaries carry service, endpoint, request ID, codec, and supplied `traceparent` fields. Spawned tasks inherit the current tracing span. This does not claim OpenTelemetry context creation or a trace ring buffer.
 - **Async Safety**: Never hold `std::sync::Mutex` across `.await`; use `tokio_util::sync::CancellationToken` for graceful shutdown and `spawn_blocking` for blocking work.
 
 ## 4. Implementation Milestones
@@ -74,7 +74,6 @@ Full plan of record, with the same design decisions and the code-style standard:
 4. **M4**: `web` (Axum Router/WebSocket integration), `api` gateway, and `micro-cli`.
 5. **M5**: `micro-plugins` (`grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, `sqlx`) + `docker-compose.yml` integration suite.
 
-M1–M4 are complete. M5 drivers and the compose matrix are implemented.
-Consul, NATS, Redis, RabbitMQ, Kafka, SQLite, and the in-process gRPC transport
-have been exercised; etcd/PostgreSQL/MySQL await an environment with the
-required images and credentials.
+The v0.1 Alpha implementation state and exact verification results are tracked in
+[`STATUS.md`](./STATUS.md). That status file distinguishes Rust integration tests,
+Go interoperability tests, and behaviors that are only planned.

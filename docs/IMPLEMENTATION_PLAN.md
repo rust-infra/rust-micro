@@ -4,19 +4,14 @@
 > 架构与线级协议契约见 [`ARCHITECTURE.md`](./ARCHITECTURE.md)，完成度见 [`STATUS.md`](./STATUS.md)。
 >
 > [!IMPORTANT]
-> **实施状态（最新）**
+> **v0.1 Alpha 验收口径**
 >
-> * **M1 已完成**：内核、HTTP/1.1/H2C、HTTP Broker、`service::Group` 与严格 Go 双向互通矩阵全部通过。
-> * **M2 已完成**：`#[handler]` / `#[service]`、`prost-build` + vendored `protoc` 的 `.proto` 生成器、四类原生 Wrapper 与 `tower::Layer` 双向桥接。
-> * **M3 已完成**：file store/cache、config 热更新、HS256 JWT + Rule 鉴权 Wrapper、`Debug.Trace`。
-> * **M4 已完成**：`web::Service`（axum Router/WebSocket + TTL 续约）、`api` 四种网关模式、`micro stream` 与脚手架。
-> * **M5 已实现并对真实服务验证**：gRPC/etcd/Consul/NATS/Redis/RabbitMQ/Kafka/sqlx 驱动与 `docker-compose.yml` 已落地；etcd/Consul/NATS/Redis/RabbitMQ/Kafka/PostgreSQL/MySQL/SQLite/gRPC 均已跑通，Go↔Rust Broker 与 Registry 联调用例见 `tests/plugin-interop/go`。
-> * **Go 对拍**：`./tests/go-interop/run.sh` 当前 22 项全部通过，0 skip。
+> 本计划保留完整方向，但 v0.1 Alpha 仅验收已实现功能的正确性、可复现测试和文档诚实度。未实现驱动及生产硬化明确列入 §5 的 v0.2 Roadmap；状态和真实验证结果以 [`STATUS.md`](./STATUS.md) 为准。
 
 构建说明：本机无网络，`.cargo/config.toml`（**已 gitignore**，模板见 [`.cargo/config.toml.example`](../.cargo/config.toml.example)）把 crates.io 替换为 `.vendor` 目录源，`scripts/vendor.sh` 可重建。联网机器克隆后不带该配置，cargo 正常走 crates.io；各驱动与里程碑的完成度以 [`STATUS.md`](./STATUS.md) 为准。
 
 > [!IMPORTANT]
-> **核心准则**：完整复刻 `github.com/micro/go-micro` (v5) 除 `agent`（LLM/MCP）以外的全部 19 个核心模块、插件生态与 CLI 体验，并在**网络传输帧、消息头、编解码、错误模型及服务注册数据结构**上与官方 Go 版保持 100% 线级兼容，以真实 Go <-> Rust 双向互调对拍作为一致性验收基准。
+> **核心准则**：实现范围内遵守 `github.com/micro/go-micro` v5 的协议与数据模型，并通过真实 Go <-> Rust 测试逐项证明兼容性。v0.1 不宣称全模块、全驱动或全协议覆盖。
 
 ---
 
@@ -24,16 +19,16 @@
 
 | 编号 | 决策维度 | 已确认方案 |
 | :--- | :--- | :--- |
-| **D1** | **跨语言协议定位** | 与 `go-micro` v5 **100% 线级协议及注册中心元数据兼容**，支持 Go 与 Rust 服务零改造混部互调 |
-| **D2** | **框架模块范围** | 除 `agent` 外**全量 19 个模块**（`service`, `server`, `client`, `transport`, `codec`, `registry`, `selector`, `broker`, `metadata`, `errors`, `logger`, `config`, `store`, `cache`, `auth`, `events`, `web`, `api`, `debug`） |
-| **D3** | **CLI 与运行时装配** | 实现运行时 `cmd`（自动解析 `--registry=...` 等参数与 `MICRO_*` 环境变量动态装载插件）+ 独立 `micro` / `cargo-micro` CLI 工具（`services`, `call`, `stream`, `health`, `new`） |
+| **D1** | **跨语言协议定位** | 已实现路径遵守 `go-micro` v5 wire 格式；兼容性以每条互通测试和其文档边界为准 |
+| **D2** | **框架模块范围** | v0.1 Alpha 交付当前实现的核心模块；未实现项保留在 v0.2 Roadmap，不宣称全量 19 模块 |
+| **D3** | **CLI 与运行时装配** | 运行时 `cmd` 支持 `--registry` / `MICRO_*` 配置；交付一个 `micro` binary，按 Cargo feature 编译插件 |
 | **D4** | **RPC 服务定义方式** | **双模支持**：`micro-build`（`.proto` 编译生成强类型桩代码）+ `#[micro::handler]` 过程宏（纯 Rust `struct` + `serde` 零 proto 开发并自动导出 Endpoint Schema） |
-| **D5** | **插件后端范围** | 全套内置零依赖默认驱动 + Cargo features 外部驱动全家桶（**gRPC、Etcd、Consul、NATS、Redis、RabbitMQ、Kafka、Postgres / MySQL / SQLite**） |
+| **D5** | **插件后端范围** | v0.1 包含当前实现的内置与 feature-gated 驱动；缺失驱动和可靠性增强见 §5 Roadmap |
 | **D6** | **Workspace 拓扑** | 分层多 Crate + 顶层门面：`rust-micro` + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` |
 | **D7** | **上下文与中间件** | 显式 `Context`（携带 `Metadata` / `Deadline` / `Account`，宏支持省略 `Context` 的简写）+ 原生四类 Wrapper + `tower::Layer` 双向桥接 |
 | **D8** | **Web 与 API 网关** | `web::Service` 原生支持挂载 `axum::Router` / `tower` HTTP 服务；`api` 模块完整实现 `rpc` / `proxy` / `event` / `api` 四种网关处理器模式 |
-| **D9** | **一致性验收体系** | 内置 `tests/go-interop`（真实 Go 1.27 `go-micro/v5` 与 Rust 双向互调测试）+ `docker-compose.yml` 全套外部中间件集成联调 |
-| **D10** | **编译器与依赖策略** | **Rust Edition 2024 + 允许使用 Nightly 特性**优化异步 Trait/闭包实现；网络与存储优先采用纯 Rust 异步生态（`rustls`, `sqlx`, `mdns-sd`, `rskafka`）免除 C 库编译痛点 |
+| **D9** | **一致性验收体系** | `tests/go-interop`、`tests/proto-interop` 和 `tests/plugin-interop` 按 README 中列出的对端、叶子用例和 adapter 边界验收 |
+| **D10** | **编译器与依赖策略** | 使用稳定版 Rust Edition 2024；网络与存储优先采用纯 Rust 异步生态 |
 | **D11** | **代码风格与可观测性** | 严格遵循地道 Rust API 规范、`rustfmt.toml` + `[workspace.lints]`（`clippy -D warnings`、`forbid(unsafe_code)`），全框架统一引入 **`tokio` `tracing`** 作为结构化日志与 Span 追踪底座 |
 
 ---
@@ -43,11 +38,11 @@
 ```mermaid
 flowchart TD
     Facade["rust-micro (顶层门面 Crate / Re-exports & Feature Flags)"]
-    Core["crates/micro-core (19 个核心模块 Trait + 全套内置零依赖驱动)"]
+    Core["crates/micro-core (核心模块 Traits 与当前内置驱动)"]
     Macros["crates/micro-macros (#[handler] / #[service] 过程宏)"]
     Build["crates/micro-build (.proto 编译期代码生成器)"]
     Plugins["crates/micro-plugins (gRPC / Etcd / Consul / NATS / Redis / MQ / SQL)"]
-    Cli["crates/micro-cli (cargo-micro / micro 命令行工具)"]
+    Cli["crates/micro-cli (micro 命令行工具)"]
     Interop["tests/go-interop (官方 Go go-micro/v5 双向对拍测试套件)"]
 
     Facade --> Core
@@ -97,7 +92,7 @@ rust-micro/
 │   │       ├── broker/         # nats, redis, rabbitmq (lapin), kafka (rskafka)
 │   │       ├── store/          # redis, postgres, mysql, sqlite (基于 sqlx)
 │   │       └── config/         # etcd, consul 动态配置源
-│   └── micro-cli/              # `micro` / `cargo-micro` 可执行工具
+│   └── micro-cli/              # `micro` 可执行工具
 ├── tests/
 │   └── go-interop/             # Go 1.27 + go-micro/v5 跨语言自动化对拍程序与集成测试
 └── docker-compose.yml          # Etcd / Consul / NATS / Redis / RabbitMQ / Kafka / PG / MySQL
@@ -148,20 +143,21 @@ rust-micro/
    - **Step 4**: 按每段最大 **255 字节**切片写入 DNS-SD TXT 记录，并在默认域（`micro` / `_services`）广播 SRV + TXT 记录。
    Rust 侧使用 `flate2` (zlib) + `hex` + `mdns-sd` 严格执行相同编解码流水线，确保本机启动即与 Go 服务互相发现。
 3. **Etcd & Consul 存储规范**：
-   - **Etcd**：默认路径前缀 `/micro/registry/{service_name_escaped}/{node_id}`，值为 `registry::Service` 单节点 JSON，配合 Etcd Lease TTL 续约与 Watch 事件转换。
+   - **Etcd**：默认路径前缀 `/micro/registry/{service_name_escaped}/{node_id}`，写入 Go 兼容 JSON 并使用 Lease TTL。v0.1 watcher 通过轮询发现变更；原生 Watch 与完整租约续约留待 v0.2。
    - **Consul**：对接 `/v1/agent/service/register` 与 `/v1/health/service/{name}`，将 `version`、序列化后的 `endpoints` 与 `metadata` 按 `go-micro` 标签/Meta 编码规范写入。
 
 ### 3.4 内置调试端点 (`Debug.*`)
-每个 `Server` 启动时默认自动挂载内置处理器（对齐 `micro health` / `micro stats` 命令）：
-- `Debug.Health`：返回 `{"status": "ok"}`（兼容 Protobuf & JSON 双编码）
-- `Debug.Stats`：返回进程启动时长、请求计数、内存及活跃连接指标
+每个 `Server` 启动时挂载内置调试处理器：
+- `Debug.Health`：返回 `status=ok`，支持 JSON 与 Protobuf。
+- `Debug.Stats`：返回当前服务、节点、uptime、endpoint 列表、transport 和 log level；不包含请求计数、内存和活跃连接指标。
+- `Debug.Trace`：返回当前请求的 ID、service、endpoint 和 metadata 快照；不是历史 span ring buffer。
 
 ---
 
 ## 4. Rust 核心接口与人体工学设计
 
 ### 4.1 动态插件注册表与 Builder 装配
-利用 Nightly Rust Edition 2024，内部组合使用原生异步 Trait，插件边界提供统一的对象安全动态句柄（`Arc<dyn Registry>`、`Arc<dyn Transport>`、`Arc<dyn Broker>`、`Arc<dyn Store>` 等），并通过全局 `PluginRegistry` 支持按字符串名称构造实例（满足 `--registry=etcd` / `MICRO_BROKER=nats` 动态切换）：
+使用 Stable Rust Edition 2024。插件边界通过对象安全动态句柄（`Arc<dyn Registry>`、`Arc<dyn Transport>`、`Arc<dyn Broker>`、`Arc<dyn Store>` 等）接入工厂注册表。库用户启用根 crate 的插件 feature 后调用 `rust_micro::register_plugins()`；`micro-cli` 在启动时自动注册当前编译启用的插件：
 
 当前已落地的写法（与 [`examples/greeter.rs`](../examples/greeter.rs) 一致）：
 
@@ -220,22 +216,23 @@ async fn main() -> Result<()> {
 
 ---
 
-## 5. 全量模块与插件对照表
+## 5. v0.1 Alpha 交付范围与 v0.2 Roadmap
 
-> 下表是**目标**覆盖范围。`micro-core` 内置驱动与 `micro-plugins` 外部驱动
-> 均已实现；`driver_status()` 按 Cargo feature 如实报告可用性，验证状态见
-> [`STATUS.md`](./STATUS.md)。
+下表区分已实现内容与下一阶段目标。每项验证证据见 [`STATUS.md`](./STATUS.md)。
 
-| 模块分类 | 模块名 | 内置零依赖驱动 (`micro-core`) | Feature-Gated 外部驱动 (`micro-plugins`) |
-| :--- | :--- | :--- | :--- |
-| **生命周期** | `service`, `cmd` | `Single Service`, `service::Group`, Flag/Env 解析器 | 动态注册所有已启用 Feature 的外部驱动工厂 |
-| **RPC 通信** | `server`, `client`, `transport` | `http` (`mucp` 协议，HTTP/1.1 & H2), `memory` | `grpc` (`tonic` / HTTP2 双向流), `nats` |
-| **编解码** | `codec` | `proto`, `json`, `protorpc`, `jsonrpc`, `bytes`, `grpc`, `text` | — |
-| **发现与路由** | `registry`, `selector` | `mdns` (默认), `memory`; `random`, `roundrobin` | `etcd`, `consul`, `nats` |
-| **异步消息** | `broker`, `events` | `http` (默认), `memory`, `file` (events) | `nats`, `redis`, `rabbitmq`, `kafka` |
-| **配置与存储** | `config`, `store`, `cache` | `memory`, `file` (`notify` 热监听), `env`, `flag` | `etcd`, `consul` (config); `redis`, `postgres`, `mysql`, `sqlite` (store/cache) |
-| **安全与可观测** | `auth`, `debug`, `logger`, `metadata`, `errors` | `noop`, `jwt` (`rustls`/纯 Rust 验签); `tracing` 桥接; `Debug.Health/Stats` | — |
-| **HTTP 与网关** | `web`, `api` | `axum::Router` 容器; `rpc`, `proxy`, `event`, `api` 四种网关处理器 | — |
+| 模块分类 | v0.1 Alpha 已实现 | v0.2 Roadmap：未实现驱动或增强 |
+| :--- | :--- | :--- |
+| **生命周期** | `service`, `service::Group`, `cmd`, 单一 `micro` binary；feature-gated plugin factories | 连接池复用、server connection draining、全面的任务取消与优雅排空 |
+| **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；tonic gRPC transport | `transport(nats)`；跨驱动 TLS 和连接池 |
+| **编解码** | JSON、Protobuf、JSON-RPC/ProtoRPC 帧、bytes、text | 增补 codec 组合和未覆盖协议的 Go 对拍 |
+| **发现与路由** | mDNS、memory、etcd、Consul；random、round-robin selector | `registry(nats)`；etcd/Consul 原生 Watch（当前 watcher 为轮询） |
+| **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；events memory | `events(file)`；RabbitMQ durable subscriber/reconnect；Kafka partition assignment 与 consumer groups |
+| **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
+| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace 基础端点 | 各协议 TLS、OpenTelemetry propagator、历史 trace store、完整请求/连接指标 |
+| **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
+| **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
+
+v0.1 的 `Debug.Trace` 是当前请求 metadata 快照；`Debug.Stats` 暴露 uptime、endpoint 和配置字段，不声称提供 trace ring buffer、内存或连接计数。
 
 ---
 
@@ -253,14 +250,14 @@ async fn main() -> Result<()> {
    - 用类型安全的 **Builder 模式**（`Service::builder().name(...).build()`）替代 Go 的变参 `...Option` 函数切片。
 2. **所有权、零拷贝与错误处理**：
    - 网络传输、编解码与帧缓冲统一使用 `bytes::Bytes` / `bytes::BytesMut`，避免热路径上不必要的 `Vec<u8>` / `String` 克隆；函数入参优先接受 `impl Into<String>` / `&str` / `&[u8]`。
-   - **库代码零 Panic 原则**：`crates/` 下所有非测试代码严禁使用 `unwrap()`、`expect()`、`panic!()`、`todo!()`；内部错误统一用 `thiserror` 建模，并实现向 `micro_core::errors::Error` 的无损转换（`From`）。
+   - **库代码零 Panic 原则**：`crates/` 下所有非测试代码严禁使用 `unwrap()`、`expect()`、`panic!()`、`todo!()`；公共 fallible APIs 使用统一的 `micro_core::errors::Error`。仅在增加上下文有价值时新增模块错误类型，不强制每个模块引入 `thiserror`。
    - **安全与并发纪律**：
      - Workspace 级别启用 `unsafe_code = "forbid"`（除非极特殊底层 FFI 并在独立模块显式评审）。
      - 严禁跨 `.await` 持有 `std::sync::Mutex` / `RwLock` 守卫；短同步临界区使用无锁容器或 `parking_lot`，跨异步边界统一使用 `tokio::sync`。
-     - 后台任务（mDNS 监听、心跳续约、Broker 消费循环）统一由 `tokio_util::sync::CancellationToken` 与 `JoinSet` 管理，确保优雅停机无任务泄漏。
+     - 新增后台任务需要继承当前 `tracing` span 并明确取消/JoinHandle 所有权。v0.1 仍有 detached listener 和 broker tasks；完整取消、排空与续约管理列入 v0.2。
 3. **格式化与静态检查门禁**：
-   - 仓库根目录提供 `rustfmt.toml`（`edition = "2024"`、`max_width = 100`、`imports_granularity = "Crate"`、`group_imports = "StdExternalCrate"`）。
-   - 根 `Cargo.toml` 统一配置 `[workspace.lints.rust]` 与 `[workspace.lints.clippy]`，开启 `clippy::all`、`clippy::pedantic`（按需放行少量噪音项），显式禁止库代码中出现 `clippy::print_stdout`、`clippy::dbg_macro`、`clippy::unwrap_used`。
+   - 仓库根目录提供 stable `rustfmt.toml`（`edition = "2024"`、`max_width = 100` 等稳定选项）。
+   - 根 `Cargo.toml` 统一配置 `[workspace.lints.rust]` 与 `[workspace.lints.clippy]`；`clippy::all` 为 deny，pedantic 当前为 allow，并显式禁止库代码中出现 `clippy::print_stdout`、`clippy::dbg_macro`、`clippy::unwrap_used`。
    - 所有公开模块、Trait 与核心 API 必须编写 Rustdoc（`///`）注释。
 
 ### 6.2 `tokio` `tracing` 结构化日志与分布式追踪规范
@@ -286,11 +283,11 @@ async fn main() -> Result<()> {
      - `debug!`：单次 RPC 路由选择、Codec 协商、Broker 投递；
      - `trace!`：原始 Transport 帧收发、Header 列表、心跳续约细节。
 3. **异步 Span 与 `#[tracing::instrument]` 约定**：
-   - 核心异步入口（`Client::call`、`Server::handle_request`、`Broker::publish`、`Registry::register`）统一挂载 `tracing::Span` 或 `#[tracing::instrument]`。
+   - RPC call/stream 边界和 server 生命周期带 `tracing` span；所有 `tokio::spawn` future 继承调用点 span。为新增核心异步边界补充结构化 span。
    - **必须显式 `skip(...)`**：对 `self`、请求/响应 Body、敏感凭据（Token/Password）必须使用 `skip(self, req, body)`，避免大对象格式化开销与敏感信息泄露。
    - 跨线程/跨任务 `tokio::spawn` 时必须显式 `.instrument(tracing::Span::current())` 保持异步链路上下文不丢失。
 4. **跨进程分布式追踪传播**：
-   - `Client` / `Server` 内置 Tracing Wrapper 自动在当前 `tracing::Span` 与 `metadata::Metadata`（`Micro-Id`、`traceparent` / `X-Trace-Id`）之间执行注入与提取，确保 Go 与 Rust 服务跨进程调用时链路 ID 全程贯通。
+   - Client 发送 `Micro-Id` 及调用方显式放入 Context 的 `traceparent`；Server 将 incoming headers 放入 Context。v0.1 不从当前 span 自动创建 W3C trace context，也不声称有 OpenTelemetry propagator。
 
 ---
 
@@ -299,13 +296,12 @@ async fn main() -> Result<()> {
 > [!TIP]
 > 每个里程碑均要求 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test` 零警告通过，且从 **M1** 起即跑通与真实 Go 版 `go-micro/v5` 的跨语言自动化互通测试，确保地基完全稳固后再向上叠加外围模块。
 >
-> **当前进度**：M1–M5 完成；外部基础设施矩阵已逐项对真实服务验证，
-> 验证命令与剩余环境差异见 `docs/STATUS.md`。
+> **当前进度**：v0.1 Alpha 范围和真实验证状态见 `docs/STATUS.md`；§5 Roadmap 项不作为本版已交付声明。
 
 1. **Milestone 1 — 核心协议地基、工程规范与 Go 双向互通闭环**
    - 建立 6-Crate Workspace 骨架，落地 `rustfmt.toml`、`[workspace.lints]`（Clippy 门禁）与 `tracing` / `tracing-subscriber` 基础观测体系。
    - 完成 `metadata`, `errors`, `logger` (`tracing` 封装), `codec`（JSON + Protobuf + RPC 帧封装）, `transport` (`memory` + `http`), `registry` (`memory` + `mdns` zlib/hex 兼容实现), `selector`, `broker` (`memory` + `http`), `server`, `client`, `debug`, `cmd`, `service` (含 `Group`)。
-   - 建立 `tests/go-interop`：使用本机 `go 1.27` 拉起官方 `go-micro/v5` 服务与客户端，自动化验收 **Go <-> Rust 双向 mDNS 服务发现、JSON/Protobuf RPC 调用、双向流（Streaming）、错误码透传、HTTP Broker 事件收发**。
+   - 建立 `tests/go-interop`：使用 Go `go-micro.dev/v5` 客户端/服务端验证文档列出的 JSON/Protobuf、stream、Health、HTTP/1.1、H2C adapter 与 gRPC 路径。mDNS 对拍的 Go registry 和 H2C 一侧使用测试 adapter，边界见 `tests/go-interop/README.md`。
 2. **Milestone 2 — 双模代码生成与 Tower 中间件生态**
    - 实现 `crates/micro-macros`：`#[micro::handler]` / `#[micro::service]` 过程宏，自动生成路由绑定与 `registry::Endpoint` 参数结构描述。
    - 实现 `crates/micro-build`：基于 `prost-build` + vendored `protoc` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
@@ -315,7 +311,7 @@ async fn main() -> Result<()> {
    - 完成 `store` 与 `cache`（`memory` + `file` 本地持久化，支持前缀查询、分页、TTL 过期）。
    - 完成 `auth`（`noop` + `jwt` 签发/验签与基于 `Rule` 的 Handler 鉴权 Wrapper）及 `events` 事件流。
 4. **Milestone 4 — `web`、`api` 网关与 `micro-cli` 工具**
-   - 完成 `web::Service`（无缝托管 `axum::Router` / WebSocket 并自动向 `Registry` 注册续约）。
+   - `web::Service` 托管 `axum::Router` / WebSocket 并注册服务；TTL 续约循环的可靠性增强列入 v0.2。
    - 完成 `api` 网关核心（路径到服务名的动态解析 + `rpc` / `proxy` / `event` / `api` 四种转发模式）。
    - 完成 `crates/micro-cli`（`micro services`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架）。
 5. **Milestone 5 — 外部基础设施插件全家桶与 Docker 联调套件**

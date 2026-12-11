@@ -3,20 +3,31 @@
 Milestone definitions live in [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md);
 this file tracks what of them is actually built.
 
-Verified on this machine (macOS, `rustc 1.102.0-nightly`, offline cargo vendor):
+Verified on this machine on 2026-12-11 (macOS, stable Rust 1.100.1):
 
 ```text
 cargo fmt --all -- --check                         clean
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                             pass (1 multicast test ignored)
 cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
-./tests/go-interop/run.sh                          pass, 0 skipped
-./tests/proto-interop/run.sh                       pass, 1 endpoint matched
+cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
+cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
+cargo test --workspace                             pass (1 multicast test ignored)
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
+./tests/proto-interop/run.sh                       pass, 2 unary + 1 streaming
+./tests/plugin-interop/run.sh                      pass, Rust 8/8 + Go cross-language
 ```
 
-The interoperability gate runs against Go 1.27.4 and `go-micro.dev/v5` v5.0.0
-on `en0`, writes `tests/go-interop/interop-report.json`, and covers both call
-directions. A failed, timed-out, or skipped test fails the gate.
+The all-features driver checks set `PROTOC` from
+`tests/proto-interop/dumper`, so they do not depend on a system protobuf
+installation.
+
+The Go interoperability gate uses `go-micro.dev/v5` v5.30.1, auto-selects an
+active multicast IPv4 interface, and writes
+`tests/go-interop/interop-report.json`. A failed, timed-out, or skipped test
+fails the gate. Its mDNS and Go→Rust length-framed H2C cases use documented test
+adapters; the scripts and tests do not benchmark every official transport
+combination.
 
 ## M1 — kernel and protocol foundation
 
@@ -107,26 +118,28 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
-matrix. On this machine every external driver was exercised against a real
-service: gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka,
-PostgreSQL, MySQL, and SQLite. The Go module additionally proves cross-language
-broker traffic in both directions for NATS, Redis, RabbitMQ, and Kafka, and
-cross-language registry discovery in both directions for Consul and etcd. The
-full compose wrapper was not run end to end
-because unrelated local services already occupied several default ports; each
-driver was pointed at an equivalent local service instead. The runner remains
-fail-closed when an expected service is absent.
+matrix. The complete wrapper was run end to end with every Compose host port
+overridden. The Rust suite passed against real gRPC, etcd, Consul, NATS, Redis,
+RabbitMQ, Kafka, PostgreSQL, MySQL, and SQLite services. The Go module passed
+both broker directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and
+header propagation, plus both registry directions for Consul and etcd with
+metadata and endpoint assertions. SQL and gRPC are covered by the Rust plugin
+suite, not the Go plugin module.
 
 ## Go interop
 
-Run `./tests/go-interop/run.sh`. The strict matrix verifies:
+Run `./tests/go-interop/run.sh`. The report contains 19 leaf cases:
 
 * two-node mDNS discovery on the configured multicast interface;
+* `Debug.Health` in both directions;
 * JSON and protobuf calls in both directions;
 * bidirectional streaming over HTTP/1.1 and H2C in both directions;
+* the `go-micro.dev/v5` gRPC transport in both directions;
 * structured 403/404 errors and stream errors;
 * HTTP broker events in both directions.
 
 The Go test is the orchestrator. It starts and tears down isolated Rust peers,
 uses the official Go client/server APIs, and treats skips, timeouts, or missing
-multicast support as failures.
+multicast support as failures. See
+[`tests/go-interop/README.md`](../tests/go-interop/README.md) for exact adapter
+boundaries.

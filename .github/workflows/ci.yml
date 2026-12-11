@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust stable gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate vendored protoc
+        run: echo "PROTOC=$(cargo run --quiet --manifest-path tests/proto-interop/dumper/Cargo.toml -- --print-protoc)" >> "$GITHUB_ENV"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
+      - run: cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
+      - run: cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  go-interop:
+    name: Go/Rust wire interoperability
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+      - uses: Swatinem/rust-cache@v2
+      - run: ./tests/go-interop/run.sh
+      - run: ./tests/proto-interop/run.sh
+
+  plugin-interop:
+    name: External plugin matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+      - uses: Swatinem/rust-cache@v2
+      - run: ./tests/plugin-interop/run.sh

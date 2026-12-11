@@ -85,7 +85,7 @@ The 19 modules are traits. Follow these rules so both static and dynamic dispatc
 
 - Core traits are **object safe**; keep generic methods out of them, or provide a sealed extension
   trait with a `dyn`-compatible mirror.
-- Async methods use native `async fn` in traits (Edition 2024 / Nightly is permitted per D10).
+- Async methods use Edition 2024 on stable Rust. Keep dynamic trait boundaries object safe.
   Where a trait must be `dyn`-safe, use `fn f(&self) -> impl Future` + `dynosaur`-style erasure, or
   an explicit `BoxFuture` alias — pick one and apply it consistently across all modules.
 - Every plugin exposes exactly two entry points: a concrete zero-arg (or `::new(opts)`) constructor
@@ -105,10 +105,9 @@ with an "agent", rename it (`Worker`, `Handler`, `Runner`) rather than reintrodu
 
 ### 2.1 Error types
 
-- Library crates define errors with `thiserror`; one error enum per module boundary
-  (`TransportError`, `RegistryError`, `CodecError`, ...).
-- Every module error implements `From<ModuleError> for micro_core::errors::Error` so it can cross
-  the wire as the `{id, code, detail, status}` JSON envelope.
+- Fallible public APIs use the shared `micro_core::errors::Error` type and preserve the
+  `{id, code, detail, status}` wire envelope. Module-specific `thiserror` enums are optional when
+  they add useful context; introducing one is not an alpha requirement.
 - Never `impl From<SomeError> for String`. Never return `Result<T, String>`.
 - Preserve source chains (`#[source]`, `#[from]`) so `tracing` can render `?err` chains.
 
@@ -125,10 +124,11 @@ bootstrap.
 
 - No `std::sync::Mutex` / `RwLock` guard held across `.await`. Short, non-async critical sections
   may use `parking_lot`; anything crossing an `.await` uses `tokio::sync` or an actor/mpsc.
-- Long-lived loops (mDNS watcher, TTL re-registration, broker consumer, API gateway accept loop)
-  take a `tokio_util::sync::CancellationToken` and are owned by a `JoinSet`, so `Service::run()`
-  can return only after all children stopped.
-- `tokio::spawn` handles are always retained or aborted; no detached tasks that outlive `Service`.
+- New long-lived loops should take a `tokio_util::sync::CancellationToken` and retain their
+  `JoinHandle` or run in a `JoinSet`. The current alpha still has detached listener and broker
+  tasks; ownership and drain-on-shutdown are v0.2 hardening work.
+- Every `tokio::spawn` must inherit the current tracing span. Span propagation does not replace
+  task cancellation or ownership.
 - Blocking work (fs, `zlib` on large buffers where it matters, SQL drivers' sync paths) goes to
   `spawn_blocking`. `file` config watching uses `notify` + a channel, not a sleep loop.
 - Never `std::thread::sleep` in async code; use `tokio::time`.
@@ -151,14 +151,11 @@ max_width = 100
 tab_spaces = 4
 newline_style = "Unix"
 use_small_heuristics = "Default"
-imports_granularity = "Crate"
-group_imports = "StdExternalCrate"
 reorder_imports = true
 reorder_modules = true
-format_code_in_doc_comments = true
 ```
 
-`cargo +nightly fmt --all -- --check` must pass in CI. Do not hand-format around the tool.
+`cargo fmt --all -- --check` must pass on stable Rust in CI. Do not hand-format around the tool.
 
 ### 3.2 Workspace lints
 
@@ -172,7 +169,7 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
@@ -293,15 +290,11 @@ tracing::info!(
 ### 4.5 Cross-process propagation
 
 - `Client` injects the current span's correlation data into outgoing `Metadata`:
-  `Micro-Id` (generated if absent) and `traceparent` when a `tracing-opentelemetry` layer is
-  installed.
-- `Server` extracts `Micro-Id` / `traceparent` from incoming headers into the request `Context`
-  and into the `rpc.call` span (as a parent where a propagator is configured), so a Go caller and a
-  Rust callee share one trace id.
-- The `Micro-Id` generated for a request is the same value written to the outgoing header, the
-  span field, and any `errors::Error` detail logged for that request — one id, end to end.
-- `Debug.Trace` (when enabled) is implemented as a `tracing` layer that records span close events
-  into the ring buffer served by `Debug.Stats`; do not build a parallel tracing mechanism.
+  `Micro-Id`; an explicitly supplied `traceparent` is forwarded with request metadata.
+- `Server` extracts incoming metadata, including `traceparent`, into request `Context`. The alpha
+  does not create W3C trace IDs from tracing spans or install an OpenTelemetry propagator.
+- `Debug.Trace` currently returns the request ID, service, endpoint, and request metadata. It is not
+  a tracing ring buffer; replacing it with an exporter-backed trace store is future work.
 
 ### 4.6 Required span fields by module
 
@@ -333,13 +326,13 @@ tracing::info!(
 
 Before a PR is reviewable:
 
-- [ ] `cargo +nightly fmt --all -- --check`
+- [ ] `cargo fmt --all -- --check` on stable Rust
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - [ ] `cargo test --workspace` (and `cargo test -p <crate> --features <plugin>` for touched plugins)
 - [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 - [ ] No `unwrap`/`expect`/`panic!`/`println!`/`log::` added to library code
 - [ ] New public API has rustdoc with an example, and an `# Errors` section if fallible
 - [ ] New async entry point has a span with the fields from §4.6
-- [ ] New `tokio::spawn` propagates the span or is owned by a `JoinSet`/`CancellationToken`
+- [ ] New `tokio::spawn` propagates the span and has an explicit cancellation/ownership plan
 - [ ] Wire-affecting changes cross-checked against `go-micro` v5 source and covered by
       `tests/go-interop`

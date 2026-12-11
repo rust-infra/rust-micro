@@ -3,9 +3,11 @@
 ## Project
 
 `rust-micro` is an idiomatic Rust port of `go-micro` v5. Wire compatibility with
-the real Go implementation is the primary constraint: a Rust and a Go service
-must discover each other over mDNS and exchange the same RPC, stream, error, and
-broker frames without a gateway.
+the real Go implementation is the primary constraint. Treat interoperability
+claims as scoped to the real Go/Rust cases listed in `tests/*-interop/README.md`;
+some mDNS and H2C cases use test adapters and are not proof of the official Go
+mDNS plugin or every transport combination. The v0.1 Alpha scope and v0.2
+roadmap are recorded in `docs/IMPLEMENTATION_PLAN.md` §5.
 
 The project intentionally has no `agent`, model, or MCP module. Do not add one.
 
@@ -48,15 +50,16 @@ cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-The interop gate needs Go and a multicast-capable IPv4 interface. It defaults to
-`en0`; override with `INTEROP_MDNS_INTERFACE`. The gate is fail-closed: skips,
-timeouts, and missing multicast support are failures, not acceptable results.
-It writes the git-ignored `tests/go-interop/interop-report.json`.
+The Go interop gate needs Go and an active multicast-capable IPv4 interface. It
+auto-selects one when `INTEROP_MDNS_INTERFACE` is unset; set that variable to
+pin an interface. The gate is fail-closed: skips, timeouts, and missing
+multicast support are failures. It writes the git-ignored
+`tests/go-interop/interop-report.json`.
 
-The plugin matrix starts `docker-compose.yml` and runs the M5 backends. Some
-drivers compile protobuf definitions (notably `etcd-client`); set `PROTOC` to
-the vendored `protoc-bin-vendored` binary when building with `--all-features`.
-`tests/plugin-interop/run.sh` does this automatically.
+The plugin matrix starts `docker-compose.yml` and runs the configured backends.
+Host ports can be overridden with the `MICRO_*_PORT` variables documented in
+`tests/plugin-interop/README.md`. Protobuf builds use `protoc-bin-vendored`; the
+interop scripts do not depend on `.vendor/`.
 
 This checkout may use a local, git-ignored `.cargo/config.toml` and `.vendor/`
 for offline builds. Never commit those paths or edit `.vendor/`; reproduce the

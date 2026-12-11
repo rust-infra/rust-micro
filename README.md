@@ -3,8 +3,14 @@
 An idiomatic Rust port of [`go-micro`](https://github.com/micro/go-micro) v5,
 excluding the `agent` (LLM/MCP) module.
 
-It is **wire compatible**: a Rust service and a Go service discover each other
-over mDNS and call each other over the HTTP (`mucp`) transport with no gateway.
+It implements Go-compatible `mucp` headers, codecs, error envelopes, registry
+records, and external driver protocols for the paths covered by its
+interoperability suite. See the suite docs for test adapters and coverage limits.
+
+**v0.1 Alpha** focuses on correctness and reproducible evidence for implemented
+features. It does not claim complete go-micro module parity or production
+hardening; unimplemented drivers and hardening work are listed in
+[`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) §5.
 
 ```rust
 use rust_micro::prelude::*;
@@ -42,18 +48,33 @@ cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
 cargo run -p micro-cli -- stream greeter Greeter.Chat '{}'
 cargo run -p micro-cli -- services                 # registry listing
 cargo run -p micro-cli -- plugins                  # driver availability
+cargo run -p micro-cli --features plugins -- plugins # compile external drivers into the CLI
 ```
 
 Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
 environment).
 
+The facade exposes feature flags for `jwt`, `grpc`, `etcd`, `consul`, `nats`,
+`redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated
+driver call `rust_micro::register_plugins()` before building the runtime config.
+The CLI registers enabled plugins on startup; `micro-cli` has matching driver
+features and an aggregate `plugins` feature.
+
+The aggregate plugin features build etcd's protobuf bindings and therefore need
+`protoc`. If it is not installed, use the vendored binary:
+
+```bash
+export PROTOC="$(cargo run --quiet --manifest-path tests/proto-interop/dumper/Cargo.toml -- --print-protoc)"
+cargo clippy -p rust-micro --all-features
+```
+
 ## Workspace
 
 | crate | role |
 | :--- | :--- |
 | [`rust-micro`](src/lib.rs) | facade, 1:1 module paths (`rust_micro::registry`, ...) |
-| [`micro-core`](crates/micro-core) | the kernel: 19 modules, zero-dependency drivers |
+| [`micro-core`](crates/micro-core) | the kernel: core modules and built-in drivers |
 | [`micro-macros`](crates/micro-macros) | `#[handler]` / `#[service]` |
 | [`micro-build`](crates/micro-build) | `.proto` codegen for `build.rs` (prost + vendored protoc) |
 | [`micro-plugins`](crates/micro-plugins) | gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka, sqlx |
