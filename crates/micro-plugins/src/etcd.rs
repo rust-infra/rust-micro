@@ -94,6 +94,21 @@ fn merge_service(target: &mut Service, mut incoming: Service) {
     }
 }
 
+fn group_by_version(values: impl IntoIterator<Item = Service>) -> BTreeMap<String, Service> {
+    let mut services: BTreeMap<String, Service> = BTreeMap::new();
+    for service in values {
+        let entry = services
+            .entry(service.version.clone())
+            .or_insert_with(|| Service {
+                name: service.name.clone(),
+                version: service.version.clone(),
+                ..Service::default()
+            });
+        merge_service(entry, service);
+    }
+    services
+}
+
 #[async_trait]
 impl Registry for EtcdRegistry {
     #[tracing::instrument(name = "registry.init", skip(self), fields(micro.registry = "etcd"), err)]
@@ -163,30 +178,40 @@ impl Registry for EtcdRegistry {
         err
     )]
     async fn get_service(&self, name: &str) -> Result<Service> {
-        let mut client = self.client().await?;
-        let response = client
-            .get(service_path(name), Some(GetOptions::new().with_prefix()))
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
-        let mut services: BTreeMap<String, Service> = BTreeMap::new();
-        for value in response.kvs() {
-            if let Ok(service) = serde_json::from_slice::<Service>(value.value()) {
-                let entry = services
-                    .entry(service.version.clone())
-                    .or_insert_with(|| Service {
-                        name: service.name.clone(),
-                        version: service.version.clone(),
-                        ..Service::default()
-                    });
-                merge_service(entry, service);
-            }
-        }
-        services.into_values().next().ok_or_else(|| {
+        let services = self.get_services(name).await?;
+        services.into_iter().next().ok_or_else(|| {
             Error::not_found(
                 "go.micro.registry.etcd",
                 format!("service {name} not found"),
             )
         })
+    }
+
+    #[tracing::instrument(
+        name = "registry.get_services",
+        skip(self),
+        fields(micro.registry = "etcd", micro.service = %name),
+        err
+    )]
+    async fn get_services(&self, name: &str) -> Result<Vec<Service>> {
+        let mut client = self.client().await?;
+        let response = client
+            .get(service_path(name), Some(GetOptions::new().with_prefix()))
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
+        let services = group_by_version(
+            response
+                .kvs()
+                .iter()
+                .filter_map(|value| serde_json::from_slice::<Service>(value.value()).ok()),
+        );
+        if services.is_empty() {
+            return Err(Error::not_found(
+                "go.micro.registry.etcd",
+                format!("service {name} not found"),
+            ));
+        }
+        Ok(services.into_values().collect())
     }
 
     #[tracing::instrument(name = "registry.list_services", skip(self), fields(micro.registry = "etcd"), err)]
@@ -309,6 +334,35 @@ mod tests {
             },
         );
         assert_eq!(service.nodes.len(), 2);
+    }
+
+    #[test]
+    fn groups_multiple_versions_without_mixing_nodes() {
+        let services = group_by_version([
+            Service {
+                name: "greeter".to_owned(),
+                version: "v1".to_owned(),
+                nodes: vec![Node {
+                    id: "v1-node".to_owned(),
+                    address: "127.0.0.1:1001".to_owned(),
+                    ..Node::default()
+                }],
+                ..Service::default()
+            },
+            Service {
+                name: "greeter".to_owned(),
+                version: "v2".to_owned(),
+                nodes: vec![Node {
+                    id: "v2-node".to_owned(),
+                    address: "127.0.0.1:1002".to_owned(),
+                    ..Node::default()
+                }],
+                ..Service::default()
+            },
+        ]);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services["v1"].nodes[0].address, "127.0.0.1:1001");
+        assert_eq!(services["v2"].nodes[0].address, "127.0.0.1:1002");
     }
 
     #[test]

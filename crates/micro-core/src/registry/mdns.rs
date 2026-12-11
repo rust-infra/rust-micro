@@ -644,17 +644,28 @@ impl Registry for MdnsRegistry {
     }
 
     async fn get_service(&self, name: &str) -> Result<Service> {
-        let cached = self.collect(name);
-        if let Some(service) = cached {
-            return Ok(service);
+        let services = self.get_services(name).await?;
+        services.into_iter().next().ok_or_else(|| {
+            Error::not_found(
+                "go.micro.registry.mdns",
+                format!("service {name} not found"),
+            )
+        })
+    }
+
+    async fn get_services(&self, name: &str) -> Result<Vec<Service>> {
+        let cached = self.collect_services(name);
+        if !cached.is_empty() {
+            return Ok(cached);
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             self.query_once(&service_type(name, &self.domain), TYPE_PTR)
                 .await?;
-            if let Some(service) = self.collect(name) {
-                return Ok(service);
+            let services = self.collect_services(name);
+            if !services.is_empty() {
+                return Ok(services);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::not_found(
@@ -686,27 +697,13 @@ impl Registry for MdnsRegistry {
 }
 
 impl MdnsRegistry {
-    fn collect(&self, name: &str) -> Option<Service> {
-        let entries = self.entries.read();
-        let mut merged: Option<Service> = None;
-        for service in entries.values().filter(|service| service.name == name) {
-            match merged.as_mut() {
-                None => merged = Some(service.clone()),
-                Some(target) => {
-                    for node in &service.nodes {
-                        if !target.nodes.iter().any(|known| known.id == node.id) {
-                            target.nodes.push(node.clone());
-                        }
-                    }
-                    for endpoint in &service.endpoints {
-                        if target.endpoint(&endpoint.name).is_none() {
-                            target.endpoints.push(endpoint.clone());
-                        }
-                    }
-                }
-            }
-        }
-        merged
+    fn collect_services(&self, name: &str) -> Vec<Service> {
+        self.entries
+            .read()
+            .values()
+            .filter(|service| service.name == name)
+            .cloned()
+            .collect()
     }
 }
 

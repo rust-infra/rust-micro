@@ -308,7 +308,8 @@ impl Client {
     }
 
     pub(crate) async fn select_node(&self, service: &str) -> Result<crate::registry::Node> {
-        let record = self.registry.get_service(service).await?;
+        let services = self.registry.get_services(service).await?;
+        let record = merge_services(service, services);
         self.selector.select(&record).await
     }
 
@@ -504,8 +505,7 @@ impl Client {
     ) -> Result<Stream> {
         let timeout = self.timeout_for(ctx)?;
         tokio::time::timeout(timeout, async {
-            let record = self.registry.get_service(service).await?;
-            let node = self.selector.select(&record).await?;
+            let node = self.select_node(service).await?;
             let mut socket = self.transport.dial(&node.address).await?;
             let initial =
                 request_frame_for(ctx, service, endpoint, ctx.id(), content_type, body, None);
@@ -534,8 +534,7 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Bytes> {
-        let record = self.registry.get_service(service).await?;
-        let node = self.selector.select(&record).await?;
+        let node = self.select_node(service).await?;
 
         let mut frame = Frame::default();
         frame.header_set("Micro-Service", service);
@@ -679,12 +678,39 @@ impl StreamOpener for WrappedStreamOpener {
     }
 }
 
+fn merge_services(name: &str, services: Vec<crate::registry::Service>) -> crate::registry::Service {
+    let mut merged = crate::registry::Service {
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    for service in services {
+        for node in service.nodes {
+            if !merged
+                .nodes
+                .iter()
+                .any(|known| known.id == node.id && known.address == node.address)
+            {
+                merged.nodes.push(node);
+            }
+        }
+        for endpoint in service.endpoints {
+            if merged.endpoint(&endpoint.name).is_none() {
+                merged.endpoints.push(endpoint);
+            }
+        }
+        for (key, value) in service.metadata {
+            merged.metadata.entry(key).or_insert(value);
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        registry::{Node, Service, memory::MemoryRegistry},
-        selector::RandomSelector,
+        registry::{Node, RegisterOptions, Service, memory::MemoryRegistry},
+        selector::{RandomSelector, RoundRobinSelector},
         server::{HandlerFunc, Options as ServerOptions, Server, Stream, StreamHandler},
         transport::{
             http::{HttpTransport, HttpVersion},
@@ -693,6 +719,37 @@ mod tests {
     };
 
     struct EchoStream;
+
+    #[tokio::test]
+    async fn selects_nodes_across_service_versions() {
+        let registry = MemoryRegistry::new();
+        for (version, address) in [("v1", "127.0.0.1:1"), ("v2", "127.0.0.1:2")] {
+            registry
+                .register(
+                    Service {
+                        name: "multi".to_owned(),
+                        version: version.to_owned(),
+                        nodes: vec![Node {
+                            id: version.to_owned(),
+                            address: address.to_owned(),
+                            ..Node::default()
+                        }],
+                        ..Service::default()
+                    },
+                    RegisterOptions::default(),
+                )
+                .await
+                .expect("register");
+        }
+        let client = Client::new(
+            Arc::new(registry),
+            Arc::new(RoundRobinSelector::default()),
+            Arc::new(MemoryTransport::new()),
+        );
+        let first = client.select_node("multi").await.expect("first node");
+        let second = client.select_node("multi").await.expect("second node");
+        assert_ne!(first.address, second.address);
+    }
 
     struct CountingCall {
         inner: Arc<dyn CallHandler>,

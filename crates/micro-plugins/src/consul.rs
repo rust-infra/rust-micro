@@ -135,7 +135,7 @@ impl Registry for ConsulRegistry {
         let check = (opts.ttl > 0).then(|| {
             serde_json::json!({
                 "TTL": format!("{}s", opts.ttl),
-                "DeregisterCriticalServiceAfter": format!("{}s", opts.ttl.saturating_mul(3)),
+                "DeregisterCriticalServiceAfter": format!("{}s", deregister_after(opts.ttl)),
             })
         });
         let body = serde_json::json!({
@@ -214,15 +214,31 @@ impl Registry for ConsulRegistry {
         err
     )]
     async fn get_service(&self, name: &str) -> Result<Service> {
+        let services = self.get_services(name).await?;
+        services.into_iter().next().ok_or_else(|| {
+            Error::not_found(
+                "go.micro.registry.consul",
+                format!("service {name} not found"),
+            )
+        })
+    }
+
+    #[tracing::instrument(
+        name = "registry.get_services",
+        skip(self),
+        fields(micro.registry = "consul", micro.service = %name),
+        err
+    )]
+    async fn get_services(&self, name: &str) -> Result<Vec<Service>> {
         let entries = self.get_health(name).await?;
         let services = group_versions(name, entries.into_iter().map(|entry| entry.service));
-        let Some(service) = services.into_values().next() else {
+        if services.is_empty() {
             return Err(Error::not_found(
                 "go.micro.registry.consul",
                 format!("service {name} not found"),
             ));
-        };
-        Ok(service)
+        }
+        Ok(services.into_values().collect())
     }
 
     #[tracing::instrument(name = "registry.list_services", skip(self), fields(micro.registry = "consul"), err)]
@@ -316,6 +332,10 @@ fn split_host_port(address: &str) -> (String, u16) {
     }
 }
 
+fn deregister_after(ttl: u64) -> u64 {
+    if ttl < 60 { 65 } else { ttl.saturating_add(5) }
+}
+
 fn group_versions(
     requested_name: &str,
     entries: impl IntoIterator<Item = ConsulService>,
@@ -323,11 +343,6 @@ fn group_versions(
     let mut services: BTreeMap<String, Service> = BTreeMap::new();
     for entry in entries {
         let (version, _) = decode_version(&entry.tags);
-        let version = if version.is_empty() {
-            "latest".to_owned()
-        } else {
-            version
-        };
         let name = if entry.name.is_empty() {
             requested_name.to_owned()
         } else {
@@ -510,5 +525,29 @@ mod tests {
         assert_eq!(services["v2"].nodes[0].address, "127.0.0.1:1002");
         assert_eq!(services["v1"].nodes[0].metadata["region"], "eu");
         assert!(services["v2"].nodes[0].metadata.is_empty());
+    }
+
+    #[test]
+    fn preserves_empty_version_like_go() {
+        let services = group_versions(
+            "greeter",
+            [ConsulService {
+                id: "node".to_owned(),
+                name: "greeter".to_owned(),
+                tags: Vec::new(),
+                address: "127.0.0.1".to_owned(),
+                port: 1001,
+                meta: BTreeMap::new(),
+            }],
+        );
+        assert_eq!(services.len(), 1);
+        assert!(services[""].version.is_empty());
+    }
+
+    #[test]
+    fn deregister_after_matches_go_boundary() {
+        assert_eq!(deregister_after(1), 65);
+        assert_eq!(deregister_after(60), 65);
+        assert_eq!(deregister_after(120), 125);
     }
 }

@@ -116,35 +116,32 @@ impl Registry for MemoryRegistry {
     }
 
     async fn get_service(&self, name: &str) -> Result<Service> {
+        let services = self.get_services(name).await?;
+        services.into_iter().next().ok_or_else(|| {
+            Error::not_found(
+                "go.micro.registry.memory",
+                format!("service {name} not found"),
+            )
+        })
+    }
+
+    async fn get_services(&self, name: &str) -> Result<Vec<Service>> {
         let services = self.services.lock();
-        let matches: Vec<&Service> = services
+        let matches: Vec<Service> = services
             .iter()
             .filter(|(key, _)| {
                 key.rsplit_once('/')
                     .is_some_and(|(service_name, _)| service_name == name)
             })
-            .map(|(_, service)| service)
+            .map(|(_, service)| service.clone())
             .collect();
-
-        match matches.as_slice() {
-            [] => Err(Error::not_found(
+        if matches.is_empty() {
+            return Err(Error::not_found(
                 "go.micro.registry.memory",
                 format!("service {name} not found"),
-            )),
-            [single] => Ok((*single).clone()),
-            many => {
-                let mut merged = (*many[0]).clone();
-                for service in &many[1..] {
-                    merged.nodes.extend(service.nodes.iter().cloned());
-                    for endpoint in &service.endpoints {
-                        if merged.endpoint(&endpoint.name).is_none() {
-                            merged.endpoints.push(endpoint.clone());
-                        }
-                    }
-                }
-                Ok(merged)
-            }
+            ));
         }
+        Ok(matches)
     }
 
     async fn list_services(&self) -> Result<Vec<Service>> {
@@ -229,6 +226,34 @@ mod tests {
         let found = registry.get_service("greeter").await.expect("get");
         assert_eq!(found.address(), Some("127.0.0.1:8080"));
         assert_eq!(registry.list_services().await.expect("list").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_service_does_not_mix_versions() {
+        let registry = MemoryRegistry::new();
+        for (version, address) in [("v1", "127.0.0.1:1001"), ("v2", "127.0.0.1:1002")] {
+            registry
+                .register(
+                    Service {
+                        name: "multi".to_owned(),
+                        version: version.to_owned(),
+                        nodes: vec![Node {
+                            id: version.to_owned(),
+                            address: address.to_owned(),
+                            ..Node::default()
+                        }],
+                        ..Service::default()
+                    },
+                    RegisterOptions::default(),
+                )
+                .await
+                .expect("register");
+        }
+        assert_eq!(registry.get_services("multi").await.expect("all").len(), 2);
+        let found = registry.get_service("multi").await.expect("one");
+        assert_eq!(found.version, "v1");
+        assert_eq!(found.nodes.len(), 1);
+        assert_eq!(found.address(), Some("127.0.0.1:1001"));
     }
 
     #[tokio::test]

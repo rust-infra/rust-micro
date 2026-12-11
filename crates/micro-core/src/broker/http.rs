@@ -218,8 +218,8 @@ impl Broker for HttpBroker {
         };
         let body = serde_json::to_vec(&wire)
             .map_err(|err| Error::internal_server_error("go.micro.broker.http", err.to_string()))?;
-        let service = match self.inner.registry.get_service(SERVICE_NAME).await {
-            Ok(service) => service,
+        let services = match self.inner.registry.get_services(SERVICE_NAME).await {
+            Ok(services) => services,
             Err(err) if err.code == 404 => return Ok(()),
             Err(err) => return Err(err),
         };
@@ -228,25 +228,27 @@ impl Broker for HttpBroker {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(tracing::Instrument::instrument(
             async move {
-                for node in service.nodes {
-                    if node.metadata.get("broker").map(String::as_str) != Some("http")
-                        || node.metadata.get("topic").map(String::as_str) != Some(&topic)
-                    {
-                        continue;
-                    }
-                    let path = format!("/?id={}", node.id);
-                    tracing::debug!(
-                        micro.topic = %topic,
-                        micro.node = %node.id,
-                        address = %node.address,
-                        "HTTP broker publishing"
-                    );
-                    if let Err(err) = post_json(&node.address, &path, &body).await {
-                        tracing::warn!(
+                for service in services {
+                    for node in service.nodes {
+                        if node.metadata.get("broker").map(String::as_str) != Some("http")
+                            || node.metadata.get("topic").map(String::as_str) != Some(&topic)
+                        {
+                            continue;
+                        }
+                        let path = format!("/?id={}", node.id);
+                        tracing::debug!(
+                            micro.topic = %topic,
+                            micro.node = %node.id,
                             address = %node.address,
-                            error = %err.detail,
-                            "HTTP broker delivery failed"
+                            "HTTP broker publishing"
                         );
+                        if let Err(err) = post_json(&node.address, &path, &body).await {
+                            tracing::warn!(
+                                address = %node.address,
+                                error = %err.detail,
+                                "HTTP broker delivery failed"
+                            );
+                        }
                     }
                 }
                 inner.inflight.fetch_sub(1, Ordering::SeqCst);

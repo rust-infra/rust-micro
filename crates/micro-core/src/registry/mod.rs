@@ -219,6 +219,10 @@ pub trait Registry: Send + Sync + 'static {
     async fn deregister(&self, service: Service) -> Result<()>;
     /// Returns a service with all known nodes.
     async fn get_service(&self, name: &str) -> Result<Service>;
+    /// Returns every registered version with its nodes.
+    async fn get_services(&self, name: &str) -> Result<Vec<Service>> {
+        Ok(vec![self.get_service(name).await?])
+    }
     /// Lists every registered service name.
     async fn list_services(&self) -> Result<Vec<Service>>;
     /// Watches registry changes.

@@ -411,6 +411,30 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		if !ok || found.Nodes[0].Address != wantAddress {
 			t.Fatalf("Rust mixed versions instead of selecting one: %#v", found)
 		}
+
+		raw = runHelper(t,
+			"registry-get-all",
+			"--registry", name,
+			"--address", address,
+			"--service", serviceName,
+		)
+		var versions []registry.Service
+		if err := json.Unmarshal([]byte(raw), &versions); err != nil {
+			t.Fatalf("decode Rust all-versions result: %v\n%s", err, raw)
+		}
+		if len(versions) < 2 {
+			t.Fatalf("Rust did not see both versions: %#v", versions)
+		}
+		seen := map[string]string{}
+		for _, service := range versions {
+			if len(service.Nodes) != 1 {
+				t.Fatalf("unexpected nodes in version %q: %#v", service.Version, service)
+			}
+			seen[service.Version] = service.Nodes[0].Address
+		}
+		if seen["v1"] != "127.0.0.1:19201" || seen["v2"] != "127.0.0.1:19202" {
+			t.Fatalf("Rust versions were not preserved: %#v", seen)
+		}
 	})
 }
 
