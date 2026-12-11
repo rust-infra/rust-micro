@@ -62,7 +62,7 @@ combination.
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, `net/rpc` framing (`jsonrpc`/`protorpc`) |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), and persistent streaming frames |
-| `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation and watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
+| `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
 | `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`/`Debug.Trace`, graceful stop, and public bidirectional `server::Stream` |

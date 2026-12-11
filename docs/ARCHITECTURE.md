@@ -52,6 +52,7 @@
 
 PTR names use go-micro's `<service>.<domain>` shape, not the DNS-SD
 `_<service>._tcp.<domain>` convention.
+`ListServices` returns unique service names, matching go-micro's mDNS registry.
 
 ## 3. Code Style & `tracing` Standards
 

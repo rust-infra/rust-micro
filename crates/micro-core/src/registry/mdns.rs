@@ -105,6 +105,20 @@ fn service_type(name: &str, domain: &str) -> String {
     format!("{name}.{domain}")
 }
 
+fn list_names(entries: &BTreeMap<String, Service>) -> Vec<Service> {
+    let names: BTreeSet<String> = entries
+        .values()
+        .map(|service| service.name.clone())
+        .collect();
+    names
+        .into_iter()
+        .map(|name| Service {
+            name,
+            ..Service::default()
+        })
+        .collect()
+}
+
 /// mDNS registry.
 pub struct MdnsRegistry {
     domain: String,
@@ -675,7 +689,7 @@ impl Registry for MdnsRegistry {
     async fn list_services(&self) -> Result<Vec<Service>> {
         self.query_once(&format!("_services._dns-sd._udp.{}", self.domain), TYPE_PTR)
             .await?;
-        Ok(self.entries.read().values().cloned().collect())
+        Ok(list_names(&self.entries.read()))
     }
 
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
@@ -792,6 +806,34 @@ mod tests {
             service_type("com.example.greeter", "local."),
             "com.example.greeter.local."
         );
+    }
+
+    #[test]
+    fn list_names_are_unique_and_empty() {
+        let entries = BTreeMap::from([
+            ("greeter/v1".to_owned(), service()),
+            (
+                "greeter/v2".to_owned(),
+                Service {
+                    version: "v2".to_owned(),
+                    ..service()
+                },
+            ),
+            (
+                "other/v1".to_owned(),
+                Service {
+                    name: "other".to_owned(),
+                    ..Service::default()
+                },
+            ),
+        ]);
+        let services = list_names(&entries);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].name, "greeter");
+        assert_eq!(services[1].name, "other");
+        assert!(services.iter().all(|service| {
+            service.nodes.is_empty() && service.endpoints.is_empty() && service.version.is_empty()
+        }));
     }
 
     #[test]
