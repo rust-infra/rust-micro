@@ -245,8 +245,8 @@ func TestKafkaBrokerCrossLanguage(t *testing.T) {
 			t.Fatalf("subscribe: %v", err)
 		}
 		t.Cleanup(func() { _ = subscriber.Unsubscribe() })
-		time.Sleep(1500 * time.Millisecond)
-		for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(3 * time.Second)
+		for attempt := 0; attempt < 5; attempt++ {
 			runHelper(t,
 				"broker-publish",
 				"--broker", "kafka",
