@@ -1,0 +1,22 @@
+[package]
+name = "micro-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The `micro` command line tool for rust-micro services"
+
+[[bin]]
+name = "micro"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+micro-core.workspace = true
+micro-plugins.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

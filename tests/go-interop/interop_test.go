@@ -1,0 +1,1212 @@
+package interop
+
+import (
+	"bufio"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/golang/protobuf/proto"
+	"github.com/miekg/dns"
+	micro "go-micro.dev/v5"
+	"go-micro.dev/v5/broker"
+	"go-micro.dev/v5/client"
+	merrors "go-micro.dev/v5/errors"
+	"go-micro.dev/v5/metadata"
+	"go-micro.dev/v5/registry"
+	"go-micro.dev/v5/server"
+	"go-micro.dev/v5/transport"
+	"golang.org/x/net/ipv4"
+
+	"gointerop/h2transport"
+)
+
+const (
+	jsonContentType  = "application/json"
+	protoContentType = "application/protobuf"
+	waitTimeout      = 20 * time.Second
+)
+
+var (
+	rustBinary string
+	mdnsIP     string
+	mdnsIface  *net.Interface
+	nameSeq    uint64
+)
+
+func TestMain(m *testing.M) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve workspace: %v\n", err)
+		os.Exit(1)
+	}
+	build := exec.Command("cargo", "build", "--bin", "interop", "--manifest-path", filepath.Join(root, "Cargo.toml"))
+	build.Stdout = os.Stderr
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "build Rust interop peer: %v\n", err)
+		os.Exit(1)
+	}
+	rustBinary = filepath.Join(root, "target", "debug", "interop")
+	interfaceName := os.Getenv("INTEROP_MDNS_INTERFACE")
+	if interfaceName == "" {
+		interfaceName = "en0"
+	}
+	mdnsIP, err = interfaceIPv4(interfaceName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "interop requires an active multicast IPv4 interface: %v\n", err)
+		os.Exit(1)
+	}
+	if err := verifyMulticast(interfaceName); err != nil {
+		fmt.Fprintf(os.Stderr, "interop interface check failed: %v\n", err)
+		os.Exit(1)
+	}
+	mdnsIface, err = net.InterfaceByName(interfaceName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve mDNS interface: %v\n", err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+func interfaceIPv4(name string) (string, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return "", err
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return "", err
+	}
+	for _, address := range addresses {
+		ip, _, err := net.ParseCIDR(address.String())
+		if err == nil && ip.To4() != nil && !ip.IsLoopback() {
+			return ip.String(), nil
+		}
+	}
+	return "", fmt.Errorf("%s has no non-loopback IPv4 address", name)
+}
+
+func verifyMulticast(name string) error {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return err
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		return fmt.Errorf("%s is down", name)
+	}
+	if iface.Flags&net.FlagMulticast == 0 {
+		return fmt.Errorf("%s does not support multicast", name)
+	}
+	return nil
+}
+
+func uniqueName(prefix string) string {
+	nameSeq++
+	return fmt.Sprintf("%s-%x-%x", prefix, time.Now().UnixNano()&0xfffff, nameSeq)
+}
+
+type interfaceRegistry struct {
+	iface   *net.Interface
+	domain  string
+	mu      sync.Mutex
+	options registry.Options
+	records map[string]*registry.Service
+	started bool
+}
+
+type mdnsTXT struct {
+	Metadata  map[string]string    `json:"metadata"`
+	Service   string               `json:"service"`
+	Version   string               `json:"version"`
+	Endpoints []*registry.Endpoint `json:"endpoints"`
+}
+
+func (r *interfaceRegistry) Init(opts ...registry.Option) error {
+	for _, option := range opts {
+		option(&r.options)
+	}
+	return nil
+}
+
+func (r *interfaceRegistry) Options() registry.Options { return r.options }
+
+func (r *interfaceRegistry) Register(service *registry.Service, _ ...registry.RegisterOption) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := service.Name + "/" + service.Version
+	if existing := r.records[key]; existing != nil {
+		for _, node := range service.Nodes {
+			found := false
+			for _, known := range existing.Nodes {
+				if known.Id == node.Id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				existing.Nodes = append(existing.Nodes, node)
+			}
+		}
+	} else {
+		copyRecord := *service
+		r.records[key] = &copyRecord
+	}
+	if !r.started {
+		if err := r.startResponder(); err != nil {
+			return err
+		}
+		r.started = true
+	}
+	return nil
+}
+
+func (r *interfaceRegistry) Deregister(service *registry.Service, _ ...registry.DeregisterOption) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, node := range service.Nodes {
+		key := service.Name + "/" + service.Version
+		if record := r.records[key]; record != nil {
+			filtered := record.Nodes[:0]
+			for _, known := range record.Nodes {
+				if known.Id != node.Id {
+					filtered = append(filtered, known)
+				}
+			}
+			record.Nodes = filtered
+		}
+	}
+	return nil
+}
+
+func (r *interfaceRegistry) ListServices(_ ...registry.ListOption) ([]*registry.Service, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	services := make([]*registry.Service, 0, len(r.records))
+	for _, service := range r.records {
+		if len(service.Nodes) > 0 {
+			services = append(services, service)
+		}
+	}
+	return services, nil
+}
+
+func (r *interfaceRegistry) Watch(_ ...registry.WatchOption) (registry.Watcher, error) {
+	return &interfaceWatcher{closed: make(chan struct{})}, nil
+}
+
+func (r *interfaceRegistry) String() string { return "mdns-" + r.iface.Name }
+
+type interfaceWatcher struct {
+	closed chan struct{}
+}
+
+func (w *interfaceWatcher) Next() (*registry.Result, error) {
+	<-w.closed
+	return nil, registry.ErrWatcherStopped
+}
+
+func (w *interfaceWatcher) Stop() {
+	select {
+	case <-w.closed:
+	default:
+		close(w.closed)
+	}
+}
+
+func encodeMDNSTXT(txt mdnsTXT) ([]string, error) {
+	value, err := json.Marshal(txt)
+	if err != nil {
+		return nil, err
+	}
+	var compressed bytes.Buffer
+	writer := zlib.NewWriter(&compressed)
+	if _, err := writer.Write(value); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	encoded := hex.EncodeToString(compressed.Bytes())
+	fields := make([]string, 0, (len(encoded)+254)/255)
+	for len(encoded) > 0 {
+		size := 255
+		if len(encoded) < size {
+			size = len(encoded)
+		}
+		fields = append(fields, encoded[:size])
+		encoded = encoded[size:]
+	}
+	return fields, nil
+}
+
+func (r *interfaceRegistry) startResponder() error {
+	group := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	connection, err := net.ListenMulticastUDP("udp4", r.iface, group)
+	if err != nil {
+		return err
+	}
+	_ = connection.SetReadBuffer(65536)
+	go func() {
+		buffer := make([]byte, 65536)
+		for {
+			read, source, err := connection.ReadFromUDP(buffer)
+			if err != nil {
+				return
+			}
+			query := new(dns.Msg)
+			if query.Unpack(buffer[:read]) != nil || query.Response {
+				continue
+			}
+			response := r.responseFor(query)
+			if response == nil {
+				continue
+			}
+			wire, err := response.Pack()
+			if err == nil {
+				_, _ = connection.WriteToUDP(wire, source)
+				_, _ = connection.WriteToUDP(wire, group)
+			}
+		}
+	}()
+	return nil
+}
+
+func (r *interfaceRegistry) responseFor(query *dns.Msg) *dns.Msg {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var answers []dns.RR
+	for _, question := range query.Question {
+		for _, service := range r.records {
+			serviceType := "_" + strings.ReplaceAll(service.Name, ".", "-") + "._tcp." + r.domain + "."
+			if question.Qtype != dns.TypePTR || strings.TrimSuffix(question.Name, ".") != strings.TrimSuffix(serviceType, ".") {
+				continue
+			}
+			for _, node := range service.Nodes {
+				host, portText, err := net.SplitHostPort(node.Address)
+				if err != nil {
+					continue
+				}
+				port, err := strconv.Atoi(portText)
+				if err != nil {
+					continue
+				}
+				fields, err := encodeMDNSTXT(mdnsTXT{
+					Metadata:  node.Metadata,
+					Service:   service.Name,
+					Version:   service.Version,
+					Endpoints: service.Endpoints,
+				})
+				if err != nil {
+					continue
+				}
+				instance := node.Id + "." + serviceType
+				hostName := "go-micro.local."
+				header := func(name string, recordType uint16) dns.RR_Header {
+					return dns.RR_Header{Name: name, Rrtype: recordType, Class: dns.ClassINET, Ttl: 120}
+				}
+				answers = append(answers,
+					&dns.PTR{Hdr: header(serviceType, dns.TypePTR), Ptr: instance},
+					&dns.SRV{
+						Hdr:      header(instance, dns.TypeSRV),
+						Priority: 0,
+						Weight:   0,
+						Port:     uint16(port),
+						Target:   hostName,
+					},
+					&dns.TXT{Hdr: header(instance, dns.TypeTXT), Txt: fields},
+					&dns.A{Hdr: header(hostName, dns.TypeA), A: net.ParseIP(host)},
+				)
+			}
+		}
+	}
+	if len(answers) == 0 {
+		return nil
+	}
+	response := new(dns.Msg)
+	response.SetReply(query)
+	response.Authoritative = true
+	response.RecursionAvailable = false
+	response.Answer = answers
+	return response
+}
+
+func (r *interfaceRegistry) GetService(name string, _ ...registry.GetOption) ([]*registry.Service, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+	defer cancel()
+	connection, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(mdnsIP)})
+	if err != nil {
+		return nil, err
+	}
+	defer connection.Close()
+	ipv4Connection := ipv4.NewPacketConn(connection)
+	group := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	if err := ipv4Connection.SetMulticastInterface(r.iface); err != nil {
+		return nil, err
+	}
+	if err := ipv4Connection.SetMulticastLoopback(true); err != nil {
+		return nil, err
+	}
+	query := new(dns.Msg)
+	serviceType := "_" + strings.ReplaceAll(strings.TrimSuffix(name, "."), ".", "-") + "._tcp." + r.domain
+	query.SetQuestion(serviceType+".", dns.TypePTR)
+	query.RecursionDesired = false
+	query.Question[0].Qclass |= 1 << 15
+	wire, err := query.Pack()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := connection.WriteToUDP(wire, group); err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = connection.SetReadDeadline(deadline)
+
+	serviceMap := map[string]*registry.Service{}
+	records := map[string]map[string]any{}
+	packets := 0
+	parseFailures := 0
+	for {
+		buffer := make([]byte, 65536)
+		read, source, err := connection.ReadFromUDP(buffer)
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				break
+			}
+			return nil, err
+		}
+		packets++
+		message := new(dns.Msg)
+		if err := message.Unpack(buffer[:read]); err != nil {
+			parseFailures++
+			continue
+		}
+		for _, record := range append(message.Answer, message.Extra...) {
+			entry := records[record.Header().Name]
+			if entry == nil {
+				entry = map[string]any{}
+				records[record.Header().Name] = entry
+			}
+			switch value := record.(type) {
+			case *dns.SRV:
+				entry["srv"] = value
+			case *dns.TXT:
+				entry["txt"] = value
+			case *dns.A:
+				entry["addr"] = value.A
+			}
+		}
+		for instance, entry := range records {
+			serviceRecord, ok := entry["srv"].(*dns.SRV)
+			if !ok {
+				continue
+			}
+			txtRecord, ok := entry["txt"].(*dns.TXT)
+			if !ok {
+				continue
+			}
+			txt, err := decodeMDNSTXT(txtRecord.Txt)
+			if err != nil || txt.Service != name || serviceRecord.Hdr.Ttl == 0 {
+				continue
+			}
+			addressIP, _ := entry["addr"].(net.IP)
+			if addressIP == nil {
+				addressIP, _ = records[serviceRecord.Target]["addr"].(net.IP)
+			}
+			if addressIP == nil {
+				addressIP = source.IP
+			}
+			service := serviceMap[txt.Version]
+			if service == nil {
+				service = &registry.Service{
+					Name:      txt.Service,
+					Version:   txt.Version,
+					Endpoints: txt.Endpoints,
+				}
+				serviceMap[txt.Version] = service
+			}
+			nodeID := strings.TrimSuffix(instance, "."+serviceType+".")
+			found := false
+			for _, node := range service.Nodes {
+				if node.Id == nodeID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				service.Nodes = append(service.Nodes, &registry.Node{
+					Id:       nodeID,
+					Address:  net.JoinHostPort(addressIP.String(), fmt.Sprint(serviceRecord.Port)),
+					Metadata: txt.Metadata,
+				})
+			}
+		}
+	}
+	r.mu.Lock()
+	for _, local := range r.records {
+		if local.Name != name {
+			continue
+		}
+		target := serviceMap[local.Version]
+		if target == nil {
+			copyRecord := *local
+			copyRecord.Nodes = append([]*registry.Node(nil), local.Nodes...)
+			serviceMap[local.Version] = &copyRecord
+			continue
+		}
+		for _, node := range local.Nodes {
+			found := false
+			for _, known := range target.Nodes {
+				if known.Id == node.Id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				target.Nodes = append(target.Nodes, node)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if len(serviceMap) == 0 {
+		return nil, fmt.Errorf("%w (packets=%d parse_failures=%d records=%d)", registry.ErrNotFound, packets, parseFailures, len(records))
+	}
+	services := make([]*registry.Service, 0, len(serviceMap))
+	for _, service := range serviceMap {
+		services = append(services, service)
+	}
+	return services, nil
+}
+
+func decodeMDNSTXT(fields []string) (*mdnsTXT, error) {
+	compressed, err := hex.DecodeString(strings.Join(fields, ""))
+	if err != nil {
+		return nil, err
+	}
+	reader, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	var txt mdnsTXT
+	if err := json.Unmarshal(data, &txt); err != nil {
+		return nil, err
+	}
+	return &txt, nil
+}
+
+func newRegistry() registry.Registry {
+	return &interfaceRegistry{
+		iface:   mdnsIface,
+		domain:  "micro",
+		options: *registry.NewOptions(registry.Timeout(2 * time.Second)),
+		records: map[string]*registry.Service{},
+	}
+}
+
+func cleanEnvironment(extra map[string]string) []string {
+	environment := make([]string, 0, len(os.Environ())+len(extra))
+	for _, value := range os.Environ() {
+		key := strings.SplitN(value, "=", 2)[0]
+		if strings.HasPrefix(key, "MICRO_") || strings.HasPrefix(key, "INTEROP_") {
+			continue
+		}
+		environment = append(environment, value)
+	}
+	for key, value := range extra {
+		environment = append(environment, key+"="+value)
+	}
+	return environment
+}
+
+type rustProcess struct {
+	command *exec.Cmd
+	stdout  io.ReadCloser
+	stderr  *bytes.Buffer
+	output  *lockedBuffer
+	events  chan map[string]any
+	name    string
+}
+
+type lockedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(value []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, _ = b.buffer.Write(value)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+func startRust(t *testing.T, arguments []string, environment map[string]string, expectReady bool) *rustProcess {
+	t.Helper()
+	command := exec.Command(rustBinary, arguments...)
+	command.Env = cleanEnvironment(environment)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := new(bytes.Buffer)
+	command.Stderr = stderr
+	if err := command.Start(); err != nil {
+		t.Fatalf("start Rust peer: %v", err)
+	}
+	process := &rustProcess{
+		command: command,
+		stdout:  stdout,
+		stderr:  stderr,
+		output:  &lockedBuffer{},
+		events:  make(chan map[string]any, 16),
+		name:    strings.Join(arguments, " "),
+	}
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			process.output.Write([]byte(line + "\n"))
+			var value map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(line)), &value) == nil {
+				process.events <- value
+			}
+		}
+		close(process.events)
+	}()
+	t.Cleanup(func() {
+		_ = command.Process.Signal(os.Interrupt)
+		done := make(chan error, 1)
+		go func() { done <- command.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = command.Process.Kill()
+			<-done
+		}
+		if t.Failed() {
+			t.Logf("Rust %s stdout:\n%s", process.name, process.output.String())
+			t.Logf("Rust %s stderr:\n%s", process.name, stderr.String())
+		}
+	})
+	if expectReady {
+		ready := readJSONLine(t, process)
+		if ready["event"] != "ready" {
+			t.Fatalf("Rust %s did not report ready: %#v", process.name, ready)
+		}
+	}
+	return process
+}
+
+func readJSONLine(t *testing.T, process *rustProcess) map[string]any {
+	t.Helper()
+	select {
+	case value, ok := <-process.events:
+		if !ok {
+			t.Fatalf("Rust process exited before writing JSON\nstdout:\n%s\nstderr:\n%s", process.output.String(), process.stderr.String())
+		}
+		return value
+	case <-time.After(waitTimeout):
+		t.Fatalf("timed out waiting for Rust output\nstdout:\n%s\nstderr:\n%s", process.output.String(), process.stderr.String())
+	}
+	return nil
+}
+
+func rustEnvironment(service, httpVersion string, extra map[string]string) map[string]string {
+	environment := map[string]string{
+		"MICRO_REGISTRY":           "mdns",
+		"MICRO_REGISTRY_INTERFACE": mdnsIP,
+		"MICRO_SERVER_ADDRESS":     mdnsIP + ":0",
+		"MICRO_HTTP_VERSION":       httpVersion,
+		"MICRO_LOG_LEVEL":          "warn",
+		"INTEROP_SERVICE":          service,
+	}
+	for key, value := range extra {
+		environment[key] = value
+	}
+	return environment
+}
+
+func runRust(t *testing.T, arguments []string, environment map[string]string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, rustBinary, arguments...)
+	command.Env = cleanEnvironment(environment)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			t.Fatalf("Rust %s timed out\n%s", strings.Join(arguments, " "), output)
+		}
+		t.Fatalf("Rust %s failed: %v\n%s", strings.Join(arguments, " "), err, output)
+	}
+	return output
+}
+
+func decodeRustJSON(t *testing.T, output []byte, target any) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		line := strings.TrimSpace(lines[index])
+		if !strings.HasPrefix(line, "{") && !strings.HasPrefix(line, "[") {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), target); err == nil {
+			return
+		}
+	}
+	t.Fatalf("decode Rust JSON %q: no JSON value found", output)
+}
+
+type goPeer struct {
+	service micro.Service
+	name    string
+}
+
+func startGoServer(t *testing.T, reg registry.Registry, name string, handler any) *goPeer {
+	t.Helper()
+	service := micro.NewService(
+		micro.Server(server.NewRPCServer()),
+		micro.Name(name),
+		micro.Version("1.0.0"),
+		micro.Address(mdnsIP+":0"),
+		micro.Registry(reg),
+	)
+	if err := micro.RegisterHandler(service.Server(), handler); err != nil {
+		t.Fatalf("register Go handler: %v", err)
+	}
+	if err := service.Server().Start(); err != nil {
+		t.Fatalf("start Go server: %v", err)
+	}
+	peer := &goPeer{service: service, name: name}
+	t.Cleanup(func() {
+		_ = service.Server().Stop()
+	})
+	return peer
+}
+
+func goClient(reg registry.Registry, h2 bool) client.Client {
+	var wire transport.Transport = transport.NewHTTPTransport()
+	if h2 {
+		wire = h2transport.New()
+	}
+	return client.NewClient(
+		client.Registry(reg),
+		client.Transport(wire),
+		client.Retries(0),
+	)
+}
+
+func waitForNodes(t *testing.T, reg registry.Registry, service string, count int) []*registry.Node {
+	t.Helper()
+	deadline := time.Now().Add(waitTimeout)
+	var lastError error
+	var lastCount int
+	var lastNodes []*registry.Node
+	for time.Now().Before(deadline) {
+		services, err := reg.GetService(service)
+		if err == nil {
+			var nodes []*registry.Node
+			for _, record := range services {
+				if record.Name == service {
+					nodes = append(nodes, record.Nodes...)
+				}
+			}
+			lastCount = len(nodes)
+			lastNodes = nodes
+			if len(nodes) >= count {
+				return nodes
+			}
+		} else {
+			lastError = err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	summary := make([]string, 0, len(lastNodes))
+	for _, node := range lastNodes {
+		summary = append(summary, node.Id+"@"+node.Address)
+	}
+	t.Fatalf("service %s exposed %d nodes, want %d; registry error: %v; nodes: %v", service, lastCount, count, lastError, summary)
+	return nil
+}
+
+func call(
+	t *testing.T,
+	reg registry.Registry,
+	h2 bool,
+	service string,
+	endpoint string,
+	request any,
+	response any,
+	contentType string,
+	id string,
+) error {
+	t.Helper()
+	ctx := metadata.Set(context.Background(), "Micro-Id", id)
+	ctx, cancel := context.WithTimeout(ctx, waitTimeout)
+	defer cancel()
+	wire := goClient(reg, h2)
+	rpcRequest := wire.NewRequest(
+		service,
+		endpoint,
+		request,
+		client.WithContentType(contentType),
+	)
+	return wire.Call(ctx, rpcRequest, response)
+}
+
+type HelloRequest struct {
+	Name string `json:"name"`
+}
+
+type HelloResponse struct {
+	Greeting string `json:"greeting"`
+	TraceID  string `json:"trace_id"`
+}
+
+type ProtoHelloRequest struct {
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+}
+
+func (message *ProtoHelloRequest) Reset()         { *message = ProtoHelloRequest{} }
+func (message *ProtoHelloRequest) String() string { return proto.CompactTextString(message) }
+func (*ProtoHelloRequest) ProtoMessage()          {}
+
+type ProtoHelloResponse struct {
+	Greeting string `protobuf:"bytes,1,opt,name=greeting,proto3" json:"greeting,omitempty"`
+	TraceID  string `protobuf:"bytes,2,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+}
+
+func (message *ProtoHelloResponse) Reset()         { *message = ProtoHelloResponse{} }
+func (message *ProtoHelloResponse) String() string { return proto.CompactTextString(message) }
+func (*ProtoHelloResponse) ProtoMessage()          {}
+
+type StreamMessage struct {
+	Sequence int32  `json:"sequence"`
+	Source   string `json:"source"`
+}
+
+type errorEnvelope struct {
+	ID     string `json:"id"`
+	Code   int32  `json:"code"`
+	Detail string `json:"detail"`
+	Status string `json:"status"`
+}
+
+type Greeter struct{}
+
+func (greeter *Greeter) Hello(ctx context.Context, request *HelloRequest, response *HelloResponse) error {
+	response.Greeting = fmt.Sprintf("hello %s from go", request.Name)
+	response.TraceID, _ = metadata.Get(ctx, "Micro-Id")
+	return nil
+}
+
+func (greeter *Greeter) ProtoHello(ctx context.Context, request *ProtoHelloRequest, response *ProtoHelloResponse) error {
+	response.Greeting = fmt.Sprintf("hello %s from go", request.Name)
+	response.TraceID, _ = metadata.Get(ctx, "Micro-Id")
+	return nil
+}
+
+func (greeter *Greeter) Forbidden(context.Context, *HelloRequest, *HelloResponse) error {
+	return merrors.Forbidden("interop.go", "go forbidden")
+}
+
+func (greeter *Greeter) NotFound(context.Context, *HelloRequest, *HelloResponse) error {
+	return merrors.NotFound("interop.go", "go missing")
+}
+
+func (greeter *Greeter) Stream(_ context.Context, stream server.Stream) error {
+	for {
+		request := new(StreamMessage)
+		if err := stream.Recv(request); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if err := stream.Send(&StreamMessage{
+			Sequence: request.Sequence,
+			Source:   "go:" + request.Source,
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (greeter *Greeter) StreamError(_ context.Context, stream server.Stream) error {
+	request := new(StreamMessage)
+	if err := stream.Recv(request); err != nil {
+		return err
+	}
+	if err := stream.Send(&StreamMessage{
+		Sequence: request.Sequence,
+		Source:   "go:before-error",
+	}); err != nil {
+		return err
+	}
+	return merrors.Conflict("interop.go", "go stream conflict")
+}
+
+func TestM1Interop(t *testing.T) {
+	t.Run("Discovery", testDiscovery)
+	t.Run("JSON_HTTP1", testJSONHTTP1)
+	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
+	t.Run("Streaming_HTTP1", testStreamingHTTP1)
+	t.Run("H2C", testH2C)
+	t.Run("Errors", testErrors)
+	t.Run("HTTPBroker", testHTTPBroker)
+}
+
+func testDiscovery(t *testing.T) {
+	reg := newRegistry()
+	name := uniqueName("mesh")
+	_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+	_ = startGoServer(t, reg, name, &Greeter{})
+	nodes := waitForNodes(t, reg, name, 2)
+	addresses := map[string]bool{}
+	for _, node := range nodes {
+		addresses[node.Address] = true
+	}
+	if len(addresses) != 2 {
+		t.Fatalf("want two distinct addresses, got %#v", addresses)
+	}
+}
+
+func testJSONHTTP1(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("json-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		var response HelloResponse
+		id := "go-to-rust-json"
+		if err := call(t, reg, false, name, "Greeter.Hello", &HelloRequest{Name: "go"}, &response, jsonContentType, id); err != nil {
+			t.Fatal(err)
+		}
+		if response.Greeting != "hello go from rust" || response.TraceID == "" {
+			t.Fatalf("unexpected response: %#v", response)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("json-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"call-json"}, rustEnvironment(name, "http1", map[string]string{
+			"INTEROP_ID": "rust-to-go-json",
+		}))
+		var response HelloResponse
+		decodeRustJSON(t, output, &response)
+		if response.Greeting != "hello go from go" || response.TraceID != "rust-to-go-json" {
+			t.Fatalf("unexpected response: %#v", response)
+		}
+	})
+}
+
+func testProtobufHTTP1(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("proto-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		var response ProtoHelloResponse
+		id := "go-to-rust-proto"
+		if err := call(t, reg, false, name, "Greeter.ProtoHello", &ProtoHelloRequest{Name: "go"}, &response, protoContentType, id); err != nil {
+			t.Fatal(err)
+		}
+		if response.Greeting != "hello go from rust" || response.TraceID == "" {
+			t.Fatalf("unexpected protobuf response: %#v", response)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("proto-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"call-proto"}, rustEnvironment(name, "http1", map[string]string{"INTEROP_ID": "rust-to-go-proto"}))
+		var response HelloResponse
+		decodeRustJSON(t, output, &response)
+		if response.Greeting != "hello go from go" || response.TraceID != "rust-to-go-proto" {
+			t.Fatalf("unexpected protobuf response: %#v", response)
+		}
+	})
+}
+
+func testStreamingHTTP1(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("stream-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		request := wire.NewRequest(name, "Greeter.Stream", &StreamMessage{Sequence: 1, Source: "go"}, client.WithContentType(jsonContentType))
+		stream, err := wire.Stream(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		if err := stream.Send(&StreamMessage{Sequence: 1, Source: "go"}); err != nil {
+			t.Fatal(err)
+		}
+		var first StreamMessage
+		if err := stream.Recv(&first); err != nil {
+			t.Fatal(err)
+		}
+		secondRequest := &StreamMessage{Sequence: 2, Source: "go"}
+		if err := stream.Send(secondRequest); err != nil {
+			t.Fatal(err)
+		}
+		var second StreamMessage
+		if err := stream.Recv(&second); err != nil {
+			t.Fatal(err)
+		}
+		if first != (StreamMessage{Sequence: 1, Source: "rust:go"}) ||
+			second != (StreamMessage{Sequence: 2, Source: "rust:go"}) {
+			t.Fatalf("unexpected stream messages: %#v %#v", first, second)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("stream-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"stream"}, rustEnvironment(name, "http1", nil))
+		var messages []StreamMessage
+		decodeRustJSON(t, output, &messages)
+		if len(messages) != 2 ||
+			messages[0] != (StreamMessage{Sequence: 1, Source: "go:rust"}) ||
+			messages[1] != (StreamMessage{Sequence: 2, Source: "go:rust"}) {
+			t.Fatalf("unexpected stream messages: %#v", messages)
+		}
+	})
+}
+
+func testH2C(t *testing.T) {
+	t.Run("GoToRustProbe", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("h2-probe-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "h2c", nil), true)
+		var response HelloResponse
+		if err := call(t, reg, true, name, "Greeter.Hello", &HelloRequest{Name: "go"}, &response, jsonContentType, "h2-go-to-rust"); err != nil {
+			t.Fatal(err)
+		}
+		if response.Greeting != "hello go from rust" {
+			t.Fatalf("unexpected H2 response: %#v", response)
+		}
+	})
+
+	t.Run("RustToGoProbe", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("h2-probe-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"call-json"}, rustEnvironment(name, "h2c", nil))
+		var response HelloResponse
+		decodeRustJSON(t, output, &response)
+		if response.Greeting != "hello go from go" {
+			t.Fatalf("unexpected H2 response: %#v", response)
+		}
+	})
+
+	t.Run("GoToRustStream", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("h2-stream-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "h2c", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, true)
+		request := wire.NewRequest(name, "Greeter.Stream", &StreamMessage{Sequence: 1, Source: "go"}, client.WithContentType(jsonContentType))
+		stream, err := wire.Stream(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		if err := stream.Send(&StreamMessage{Sequence: 1, Source: "go"}); err != nil {
+			t.Fatal(err)
+		}
+		var first StreamMessage
+		if err := stream.Recv(&first); err != nil {
+			t.Fatal(err)
+		}
+		if first.Source != "rust:go" {
+			t.Fatalf("unexpected H2 stream response: %#v", first)
+		}
+	})
+
+	t.Run("RustToGoStream", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("h2-stream-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"stream"}, rustEnvironment(name, "h2c", nil))
+		var messages []StreamMessage
+		decodeRustJSON(t, output, &messages)
+		if len(messages) != 2 || messages[0].Source != "go:rust" {
+			t.Fatalf("unexpected H2 stream response: %#v", messages)
+		}
+	})
+}
+
+func testErrors(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("errors-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		var response HelloResponse
+		err := call(t, reg, false, name, "Error.Forbidden", &HelloRequest{}, &response, jsonContentType, "go-rust-error")
+		parsed := merrors.Parse(err.Error())
+		if parsed.Code != 403 || parsed.Id != "interop.rust" || parsed.Detail != "rust forbidden" {
+			t.Fatalf("unexpected forbidden error: %#v", parsed)
+		}
+		err = call(t, reg, false, name, "Missing.Endpoint", &HelloRequest{}, &response, jsonContentType, "go-rust-missing")
+		parsed = merrors.Parse(err.Error())
+		if parsed.Code != 404 || parsed.Status != "Not Found" {
+			t.Fatalf("unexpected missing error: %#v", parsed)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		request := wire.NewRequest(name, "Greeter.StreamError", &StreamMessage{Sequence: 1, Source: "go"}, client.WithContentType(jsonContentType))
+		stream, err := wire.Stream(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		if err := stream.Send(&StreamMessage{Sequence: 1, Source: "go"}); err != nil {
+			t.Fatal(err)
+		}
+		var first StreamMessage
+		if err := stream.Recv(&first); err != nil {
+			t.Fatal(err)
+		}
+		var ignored StreamMessage
+		err = stream.Recv(&ignored)
+		parsed = merrors.Parse(err.Error())
+		if parsed.Code != 409 || parsed.Detail != "rust stream conflict" {
+			t.Fatalf("unexpected stream error: %#v", parsed)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("errors-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"error"}, rustEnvironment(name, "http1", nil))
+		var result struct {
+			Forbidden errorEnvelope `json:"forbidden"`
+			Missing   errorEnvelope `json:"missing"`
+		}
+		decodeRustJSON(t, output, &result)
+		if result.Forbidden.Code != 403 || result.Forbidden.Detail != "go forbidden" ||
+			result.Missing.Code != 404 {
+			t.Fatalf("unexpected Rust error report: %#v", result)
+		}
+		output = runRust(t, []string{"stream-error"}, rustEnvironment(name, "http1", nil))
+		var streamResult struct {
+			Error errorEnvelope `json:"error"`
+		}
+		decodeRustJSON(t, output, &streamResult)
+		if streamResult.Error.Code != 409 || streamResult.Error.Detail != "go stream conflict" {
+			t.Fatalf("unexpected Rust stream error: %#v", streamResult)
+		}
+	})
+}
+
+func testHTTPBroker(t *testing.T) {
+	topic := uniqueName("events")
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		process := startRust(t, []string{"broker-subscribe"}, rustEnvironment("", "http1", map[string]string{
+			"MICRO_BROKER":         "http",
+			"MICRO_BROKER_ADDRESS": mdnsIP + ":0",
+			"INTEROP_TOPIC":        topic,
+		}), true)
+		goBroker := broker.NewBroker(
+			broker.Addrs(mdnsIP+":0"),
+			broker.Registry(reg),
+		)
+		if err := goBroker.Connect(); err != nil {
+			t.Fatal(err)
+		}
+		defer goBroker.Disconnect()
+		deadline := time.Now().Add(waitTimeout)
+		var lastError error
+		for {
+			lastError = goBroker.Publish(topic, &broker.Message{
+				Header: map[string]string{"X-Interop": "go"},
+				Body:   []byte("from-go"),
+			})
+			if lastError == nil || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if lastError != nil {
+			t.Fatalf("Go broker publish: %v", lastError)
+		}
+		value := readJSONLine(t, process)
+		if value["body"] != "from-go" {
+			t.Fatalf("unexpected Rust broker event: %#v", value)
+		}
+	})
+
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		goBroker := broker.NewBroker(
+			broker.Addrs(mdnsIP+":0"),
+			broker.Registry(reg),
+		)
+		if err := goBroker.Connect(); err != nil {
+			t.Fatal(err)
+		}
+		defer goBroker.Disconnect()
+		received := make(chan string, 1)
+		subscription, err := goBroker.Subscribe(topic, func(event broker.Event) error {
+			received <- string(event.Message().Body)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subscription.Unsubscribe()
+		output := runRust(t, []string{"broker-publish"}, rustEnvironment("", "http1", map[string]string{
+			"MICRO_BROKER":         "http",
+			"MICRO_BROKER_ADDRESS": mdnsIP + ":0",
+			"INTEROP_TOPIC":        topic,
+			"INTEROP_BODY":         "from-rust",
+		}))
+		var report map[string]any
+		decodeRustJSON(t, output, &report)
+		if report["event"] != "published" {
+			t.Fatalf("unexpected publish report: %#v", report)
+		}
+		select {
+		case body := <-received:
+			if body != "from-rust" {
+				t.Fatalf("unexpected Go broker event: %q", body)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatal("timed out waiting for Go broker event")
+		}
+	})
+}
