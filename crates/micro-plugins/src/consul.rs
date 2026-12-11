@@ -215,43 +215,13 @@ impl Registry for ConsulRegistry {
     )]
     async fn get_service(&self, name: &str) -> Result<Service> {
         let entries = self.get_health(name).await?;
-        let mut service = Service {
-            name: name.to_owned(),
-            version: "latest".to_owned(),
-            ..Service::default()
-        };
-        for entry in entries {
-            let entry = entry.service;
-            if !entry.name.is_empty() {
-                service.name = entry.name;
-            }
-            let (version, _) = decode_version(&entry.tags);
-            if version.is_empty() {
-                service.version = "latest".to_owned();
-            } else {
-                service.version = version;
-            }
-            service.endpoints = decode_endpoints(&entry.tags);
-            let metadata = decode_metadata(&entry.tags);
-            service.nodes.push(Node {
-                id: entry.id,
-                address: format!("{}:{}", entry.address, entry.port),
-                // go-micro decodes the `t-` tags into registry.Node.Metadata.
-                // Consul's Meta field is a duplicate written for direct Consul
-                // clients, not the source used by the Go registry adapter.
-                metadata: if metadata.is_empty() {
-                    entry.meta
-                } else {
-                    metadata
-                },
-            });
-        }
-        if service.nodes.is_empty() {
+        let services = group_versions(name, entries.into_iter().map(|entry| entry.service));
+        let Some(service) = services.into_values().next() else {
             return Err(Error::not_found(
                 "go.micro.registry.consul",
                 format!("service {name} not found"),
             ));
-        }
+        };
         Ok(service)
     }
 
@@ -344,6 +314,47 @@ fn split_host_port(address: &str) -> (String, u16) {
         Some((host, port)) => (host.to_owned(), port.parse().unwrap_or_default()),
         None => (address.to_owned(), 0),
     }
+}
+
+fn group_versions(
+    requested_name: &str,
+    entries: impl IntoIterator<Item = ConsulService>,
+) -> BTreeMap<String, Service> {
+    let mut services: BTreeMap<String, Service> = BTreeMap::new();
+    for entry in entries {
+        let (version, _) = decode_version(&entry.tags);
+        let version = if version.is_empty() {
+            "latest".to_owned()
+        } else {
+            version
+        };
+        let name = if entry.name.is_empty() {
+            requested_name.to_owned()
+        } else {
+            entry.name
+        };
+        let metadata = decode_metadata(&entry.tags);
+        let metadata = if metadata.is_empty() {
+            entry.meta
+        } else {
+            metadata
+        };
+        services
+            .entry(version.clone())
+            .or_insert_with(|| Service {
+                name,
+                version,
+                endpoints: decode_endpoints(&entry.tags),
+                ..Service::default()
+            })
+            .nodes
+            .push(Node {
+                id: entry.id,
+                address: format!("{}:{}", entry.address, entry.port),
+                metadata,
+            });
+    }
+    services
 }
 
 fn encode(value: &[u8]) -> String {
@@ -468,5 +479,36 @@ mod tests {
             split_host_port("127.0.0.1:8080"),
             ("127.0.0.1".to_owned(), 8080)
         );
+    }
+
+    #[test]
+    fn groups_versions_without_mixing_nodes() {
+        let entries = vec![
+            ConsulService {
+                id: "v1-node".to_owned(),
+                name: "greeter".to_owned(),
+                tags: encode_metadata(&BTreeMap::from([("region".to_owned(), "eu".to_owned())]))
+                    .into_iter()
+                    .chain(encode_version("v1"))
+                    .collect(),
+                address: "127.0.0.1".to_owned(),
+                port: 1001,
+                meta: BTreeMap::new(),
+            },
+            ConsulService {
+                id: "v2-node".to_owned(),
+                name: "greeter".to_owned(),
+                tags: encode_version("v2"),
+                address: "127.0.0.1".to_owned(),
+                port: 1002,
+                meta: BTreeMap::new(),
+            },
+        ];
+        let services = group_versions("greeter", entries);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services["v1"].nodes[0].address, "127.0.0.1:1001");
+        assert_eq!(services["v2"].nodes[0].address, "127.0.0.1:1002");
+        assert_eq!(services["v1"].nodes[0].metadata["region"], "eu");
+        assert!(services["v2"].nodes[0].metadata.is_empty());
     }
 }

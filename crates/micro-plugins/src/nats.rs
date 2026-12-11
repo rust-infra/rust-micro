@@ -154,10 +154,13 @@ impl Broker for NatsBroker {
         err
     )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
-        let mut subscriber = self
-            .client()
-            .await?
+        let client = self.client().await?;
+        let mut subscriber = client
             .subscribe(topic.to_owned())
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        client
+            .flush()
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
         let topic_owned = topic.to_owned();

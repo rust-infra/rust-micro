@@ -19,6 +19,11 @@ assert body plus `X-Interop` header. Registry tests exercise both directions and
 assert node metadata and endpoint names. The Go suite does not cover SQL or
 gRPC; those drivers have Rust integration tests in `micro-plugins`.
 
+The Go baseline here is `go-micro.dev/v5` v5.2.0 with the pinned plugin modules
+(`v1.0.2`); it is separate from the v5.30.1 core wire matrix. Registry tests
+include a multi-version case: Go must see both versions, while Rust v0.1
+`get_service` selects one version and must not mix nodes from another.
+
 ## Service addresses and port overrides
 
 The URL variables override addresses passed to the Rust and Go clients:

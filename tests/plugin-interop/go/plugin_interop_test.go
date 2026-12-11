@@ -119,6 +119,7 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 	rustBody := "from-rust-" + topic
 
 	t.Run("GoToRust", func(t *testing.T) {
+		instance := brokerFor(t, name, address)
 		process := startHelper(t,
 			"broker-subscribe",
 			"--broker", name,
@@ -126,7 +127,6 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 			"--topic", topic,
 		)
 		process.line(t, "READY")
-		instance := brokerFor(t, name, address)
 		if err := instance.Publish(topic, &broker.Message{
 			Header: map[string]string{"X-Interop": "from-go"},
 			Body:   []byte(goBody),
@@ -351,6 +351,67 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 	if services[0].Nodes[0].Metadata["region"] != "from-rust" || len(services[0].Endpoints) == 0 || services[0].Endpoints[0].Name != rustService.Name+".Plugin" {
 		t.Fatalf("Go lost Rust registry metadata or endpoints: %#v", services)
 	}
+
+	t.Run("MultiVersion", func(t *testing.T) {
+		serviceName := fmt.Sprintf("multi-%s-%d", name, time.Now().UnixNano())
+		v1 := &registry.Service{
+			Name:      serviceName,
+			Version:   "v1",
+			Endpoints: []*registry.Endpoint{{Name: serviceName + ".V1"}},
+			Nodes: []*registry.Node{{
+				Id:       fmt.Sprintf("%s-v1-%d", serviceName, time.Now().UnixNano()),
+				Address:  "127.0.0.1:19201",
+				Metadata: map[string]string{"version": "v1"},
+			}},
+		}
+		v2 := &registry.Service{
+			Name:      serviceName,
+			Version:   "v2",
+			Endpoints: []*registry.Endpoint{{Name: serviceName + ".V2"}},
+			Nodes: []*registry.Node{{
+				Id:       fmt.Sprintf("%s-v2-%d", serviceName, time.Now().UnixNano()),
+				Address:  "127.0.0.1:19202",
+				Metadata: map[string]string{"version": "v2"},
+			}},
+		}
+		if err := instance.Register(v1, registry.RegisterTTL(30*time.Second)); err != nil {
+			t.Fatalf("go register v1: %v", err)
+		}
+		t.Cleanup(func() { _ = instance.Deregister(v1) })
+		if err := instance.Register(v2, registry.RegisterTTL(30*time.Second)); err != nil {
+			t.Fatalf("go register v2: %v", err)
+		}
+		t.Cleanup(func() { _ = instance.Deregister(v2) })
+
+		services, err := instance.GetService(serviceName)
+		if err != nil {
+			t.Fatalf("go get multi-version service: %v", err)
+		}
+		if len(services) < 2 {
+			t.Fatalf("go did not see both versions: %#v", services)
+		}
+
+		raw := runHelper(t,
+			"registry-get",
+			"--registry", name,
+			"--address", address,
+			"--service", serviceName,
+		)
+		var found registry.Service
+		if err := json.Unmarshal([]byte(raw), &found); err != nil {
+			t.Fatalf("decode Rust multi-version result: %v\n%s", err, raw)
+		}
+		if len(found.Nodes) != 1 {
+			t.Fatalf("v0.1 get_service must select one version, got %#v", found)
+		}
+		wantAddress, ok := map[string]string{
+			"v1": "127.0.0.1:19201",
+			"v2": "127.0.0.1:19202",
+		}[found.Version]
+		if !ok || found.Nodes[0].Address != wantAddress {
+			t.Fatalf("Rust mixed versions instead of selecting one: %#v", found)
+		}
+	})
 }
 
 func TestConsulRegistryCrossLanguage(t *testing.T) {

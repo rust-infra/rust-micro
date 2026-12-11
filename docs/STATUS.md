@@ -12,6 +12,7 @@ cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
 cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
 cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
+cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 1 streaming
@@ -21,6 +22,22 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 The all-features driver checks set `PROTOC` from
 `tests/proto-interop/dumper`, so they do not depend on a system protobuf
 installation.
+
+## Compatibility baselines
+
+"Go compatible" in this repository means the finite paths and baselines below,
+not blanket go-micro parity:
+
+- Core wire matrix: `go-micro.dev/v5` v5.30.1.
+- External plugin matrix: `go-micro.dev/v5` v5.2.0 with the pinned go-micro
+  plugin modules (`v1.0.2`). This is a separate baseline from the core matrix.
+- The mDNS test uses a test-local Go registry adapter, not the official Go mDNS
+  plugin. Go→Rust H2C uses a test-only Go transport adapter; Rust→Go H2C uses
+  the raw go-micro DATA-chunk convention.
+- SQL, the HTTP gateway, the CLI, and several Rust-native modules have Rust
+  tests but no Go cross-language counterpart.
+- `Registry::get_service` returns one version in v0.1. Multi-version aggregation
+  is a v0.2 roadmap item; drivers must not mix nodes across versions.
 
 The Go interoperability gate uses `go-micro.dev/v5` v5.30.1, auto-selects an
 active multicast IPv4 interface, and writes

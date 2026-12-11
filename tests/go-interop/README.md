@@ -26,6 +26,9 @@ Go `transport.Transport` adapter with `Micro-H2-Framing: length`; Rust→Go H2C
 uses go-micro's raw DATA-chunk convention. Those adapter cases prove the stated
 frame exchange, not every official transport implementation combination.
 
+This matrix uses `go-micro.dev/v5` v5.30.1. The Docker-backed plugin matrix uses
+a separate Go baseline and is documented in `tests/plugin-interop/README.md`.
+
 Each CI/review run should report the number of leaf tests from the JSON report;
 parent `TestM1Interop` subtest groups are not counted as leaf cases. No blanket
 "100% wire compatibility" claim follows from this finite matrix.
