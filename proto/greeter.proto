@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package rust_micro.fixture;
 
+option go_package = "example.com/rust_micro_fixture;fixture";
+
 message HelloRequest {
   string name = 1;
 }
