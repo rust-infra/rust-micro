@@ -3,13 +3,17 @@
 //! Keys live under `/micro/registry/<service>/<node>` and values are the same
 //! `registry.Service` JSON used by the Go plugin.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use etcd_client::{Client, GetOptions, PutOptions};
 use micro_core::{
     errors::{Error, Result},
-    registry::{Event, EventType, RegisterOptions, Registry, Service, WatchOptions, Watcher},
+    registry::{Event, RegisterOptions, Registry, Service, WatchOptions, Watcher},
 };
 use tokio::sync::Mutex;
 
@@ -246,7 +250,8 @@ impl Registry for EtcdRegistry {
         Ok(Box::new(EtcdWatcher {
             registry: Arc::new(Self::new(&self.endpoints)),
             service: opts.service,
-            last: Mutex::new(None),
+            last: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -258,28 +263,39 @@ impl Registry for EtcdRegistry {
 struct EtcdWatcher {
     registry: Arc<EtcdRegistry>,
     service: String,
-    last: Mutex<Option<String>>,
+    last: Mutex<BTreeMap<String, Service>>,
+    pending: Mutex<VecDeque<Event>>,
 }
 
 #[async_trait]
 impl Watcher for EtcdWatcher {
     async fn next(&mut self) -> Result<Option<Event>> {
         loop {
-            let current = self.registry.get_service(&self.service).await?;
-            let encoded = serde_json::to_string(&current).map_err(|err| {
-                Error::internal_server_error("go.micro.registry.etcd", err.to_string())
-            })?;
-            let mut last = self.last.lock().await;
-            if last.as_deref() != Some(encoded.as_str()) {
-                *last = Some(encoded);
-                return Ok(Some(Event {
-                    id: micro_core::util::unique_id("etcd"),
-                    kind: EventType::Update,
-                    timestamp: micro_core::util::unix_seconds(),
-                    service: Some(current),
-                }));
+            if let Some(event) = self.pending.lock().await.pop_front() {
+                return Ok(Some(event));
             }
-            drop(last);
+            let current = if self.service.is_empty() {
+                self.registry.list_services().await?
+            } else {
+                match self.registry.get_services(&self.service).await {
+                    Ok(services) => services,
+                    Err(err) if err.code == 404 => Vec::new(),
+                    Err(err) => return Err(err),
+                }
+            };
+            let events = {
+                let mut last = self.last.lock().await;
+                let (events, snapshot) =
+                    crate::registry_watch::diff_services("etcd", &last, current);
+                *last = snapshot;
+                events
+            };
+            let mut pending = self.pending.lock().await;
+            pending.extend(events);
+            if let Some(event) = pending.pop_front() {
+                return Ok(Some(event));
+            }
+            drop(pending);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }

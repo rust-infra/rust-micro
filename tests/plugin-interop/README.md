@@ -23,7 +23,9 @@ The Go baseline here is `go-micro.dev/v5` v5.2.0 with the pinned plugin modules
 (`v1.0.2`); it is separate from the v5.30.1 core wire matrix. Registry tests
 include a multi-version case: Go and Rust `get_services` must both see every
 version with its own nodes. The single-version compatibility `get_service`
-must select one version and must not mix nodes from another.
+must select one version and must not mix nodes from another. A watcher case
+verifies Rust emits create events for both versions and a delete event when one
+version is removed.
 
 ## Service addresses and port overrides
 

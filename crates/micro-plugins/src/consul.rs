@@ -3,15 +3,18 @@
 //! Tags use the same `v-`, `e-`, and `t-` zlib/hex encoding as
 //! `go-micro`'s Consul plugin, so Go and Rust nodes read each other's records.
 
-use std::{collections::BTreeMap, io::Write as _, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Write as _,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use flate2::{Compression, write::ZlibEncoder};
 use micro_core::{
     errors::{Error, Result},
-    registry::{
-        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher,
-    },
+    registry::{Endpoint, Event, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher},
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -262,8 +265,8 @@ impl Registry for ConsulRegistry {
         })?;
         let mut services = Vec::new();
         for name in names.keys() {
-            if let Ok(service) = self.get_service(name).await {
-                services.push(service);
+            if let Ok(versions) = self.get_services(name).await {
+                services.extend(versions);
             }
         }
         Ok(services)
@@ -282,7 +285,8 @@ impl Registry for ConsulRegistry {
                 client: self.client.clone(),
             }),
             service: opts.service,
-            last: Mutex::new(None),
+            last: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -294,28 +298,39 @@ impl Registry for ConsulRegistry {
 struct ConsulWatcher {
     registry: Arc<ConsulRegistry>,
     service: String,
-    last: Mutex<Option<String>>,
+    last: Mutex<BTreeMap<String, Service>>,
+    pending: Mutex<VecDeque<Event>>,
 }
 
 #[async_trait]
 impl Watcher for ConsulWatcher {
     async fn next(&mut self) -> Result<Option<Event>> {
         loop {
-            let current = self.registry.get_service(&self.service).await?;
-            let encoded = serde_json::to_string(&current).map_err(|err| {
-                Error::internal_server_error("go.micro.registry.consul", err.to_string())
-            })?;
-            let mut last = self.last.lock().await;
-            if last.as_deref() != Some(encoded.as_str()) {
-                *last = Some(encoded);
-                return Ok(Some(Event {
-                    id: micro_core::util::unique_id("consul"),
-                    kind: EventType::Update,
-                    timestamp: micro_core::util::unix_seconds(),
-                    service: Some(current),
-                }));
+            if let Some(event) = self.pending.lock().await.pop_front() {
+                return Ok(Some(event));
             }
-            drop(last);
+            let current = if self.service.is_empty() {
+                self.registry.list_services().await?
+            } else {
+                match self.registry.get_services(&self.service).await {
+                    Ok(services) => services,
+                    Err(err) if err.code == 404 => Vec::new(),
+                    Err(err) => return Err(err),
+                }
+            };
+            let events = {
+                let mut last = self.last.lock().await;
+                let (events, snapshot) =
+                    crate::registry_watch::diff_services("consul", &last, current);
+                *last = snapshot;
+                events
+            };
+            let mut pending = self.pending.lock().await;
+            pending.extend(events);
+            if let Some(event) = pending.pop_front() {
+                return Ok(Some(event));
+            }
+            drop(pending);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }

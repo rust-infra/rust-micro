@@ -90,6 +90,11 @@ type brokerResult struct {
 	header string
 }
 
+type rustRegistryEvent struct {
+	Type    int              `json:"type"`
+	Service registry.Service `json:"service"`
+}
+
 func brokerFor(t *testing.T, name, address string) broker.Broker {
 	t.Helper()
 	var instance broker.Broker
@@ -434,6 +439,70 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		}
 		if seen["v1"] != "127.0.0.1:19201" || seen["v2"] != "127.0.0.1:19202" {
 			t.Fatalf("Rust versions were not preserved: %#v", seen)
+		}
+	})
+
+	t.Run("WatchMultiVersion", func(t *testing.T) {
+		serviceName := fmt.Sprintf("watch-%s-%d", name, time.Now().UnixNano())
+		process := startHelper(t,
+			"registry-watch",
+			"--registry", name,
+			"--address", address,
+			"--service", serviceName,
+			"--count", "3",
+		)
+		process.line(t, "READY")
+
+		v1 := &registry.Service{
+			Name:    serviceName,
+			Version: "v1",
+			Nodes: []*registry.Node{{
+				Id:      fmt.Sprintf("%s-v1-%d", serviceName, time.Now().UnixNano()),
+				Address: "127.0.0.1:19301",
+			}},
+		}
+		v2 := &registry.Service{
+			Name:    serviceName,
+			Version: "v2",
+			Nodes: []*registry.Node{{
+				Id:      fmt.Sprintf("%s-v2-%d", serviceName, time.Now().UnixNano()),
+				Address: "127.0.0.1:19302",
+			}},
+		}
+		if err := instance.Register(v1, registry.RegisterTTL(30*time.Second)); err != nil {
+			t.Fatalf("go register watch v1: %v", err)
+		}
+		t.Cleanup(func() { _ = instance.Deregister(v1) })
+		if err := instance.Register(v2, registry.RegisterTTL(30*time.Second)); err != nil {
+			t.Fatalf("go register watch v2: %v", err)
+		}
+		t.Cleanup(func() { _ = instance.Deregister(v2) })
+
+		parseEvent := func(line string) rustRegistryEvent {
+			var event rustRegistryEvent
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "EVENT:")), &event); err != nil {
+				t.Fatalf("decode Rust registry event: %v\n%s", err, line)
+			}
+			return event
+		}
+		created := map[string]bool{}
+		for range 2 {
+			event := parseEvent(process.line(t, "EVENT:"))
+			if event.Type != 0 {
+				t.Fatalf("expected create event, got %#v", event)
+			}
+			created[event.Service.Version] = true
+		}
+		if !created["v1"] || !created["v2"] {
+			t.Fatalf("Rust watcher did not create all versions: %#v", created)
+		}
+
+		if err := instance.Deregister(v2); err != nil {
+			t.Fatalf("go deregister watch v2: %v", err)
+		}
+		deleted := parseEvent(process.line(t, "EVENT:"))
+		if deleted.Type != 2 || deleted.Service.Version != "v2" {
+			t.Fatalf("expected delete event for v2, got %#v", deleted)
 		}
 	})
 }
