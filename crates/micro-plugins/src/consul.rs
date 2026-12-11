@@ -17,7 +17,7 @@ use micro_core::{
     registry::{Endpoint, Event, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher},
 };
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 
 fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -31,6 +31,7 @@ where
 pub struct ConsulRegistry {
     base: String,
     client: reqwest::Client,
+    hashes: Mutex<BTreeMap<String, (Vec<u8>, Instant)>>,
 }
 
 impl std::fmt::Debug for ConsulRegistry {
@@ -58,6 +59,7 @@ impl ConsulRegistry {
         Self {
             base: base.trim_end_matches('/').to_owned(),
             client: reqwest::Client::new(),
+            hashes: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -108,6 +110,25 @@ impl ConsulRegistry {
         })?;
         Ok((entries, next_index))
     }
+
+    async fn pass_ttl(&self, id: &str) -> Result<()> {
+        let response = self
+            .client
+            .put(format!("{}/v1/agent/check/pass/service:{id}", self.base))
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("check pass returned {}", response.status()),
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +170,42 @@ impl Registry for ConsulRegistry {
         let node = service.nodes.first().ok_or_else(|| {
             Error::bad_request("go.micro.registry.consul", "service has no nodes")
         })?;
+        let service_name = service.name.clone();
+        let node_id = node.id.clone();
+        let hash = serde_json::to_vec(&service).map_err(|err| {
+            Error::internal_server_error("go.micro.registry.consul", err.to_string())
+        })?;
+        let last_checked = self
+            .hashes
+            .lock()
+            .await
+            .get(&service_name)
+            .filter(|(known, _)| known == &hash)
+            .map(|(_, checked)| *checked);
+        if let Some(last_checked) = last_checked {
+            if opts.ttl == 0 {
+                if last_checked.elapsed() <= Duration::from_secs(65) {
+                    return Ok(());
+                }
+                if self
+                    .get_health(&service_name)
+                    .await
+                    .is_ok_and(|entries| entries.iter().any(|entry| entry.service.id == node_id))
+                {
+                    self.hashes
+                        .lock()
+                        .await
+                        .insert(service_name, (hash, Instant::now()));
+                    return Ok(());
+                }
+            } else if self.pass_ttl(&node_id).await.is_ok() {
+                self.hashes
+                    .lock()
+                    .await
+                    .insert(service_name, (hash, Instant::now()));
+                return Ok(());
+            }
+        }
         let (host, port) = split_host_port(&node.address);
         let mut tags = encode_metadata(&node.metadata);
         tags.extend(encode_endpoints(&service.endpoints));
@@ -179,15 +236,12 @@ impl Registry for ConsulRegistry {
             })?;
         if response.status().is_success() {
             if opts.ttl > 0 {
-                let _ = self
-                    .client
-                    .put(format!(
-                        "{}/v1/agent/check/pass/service:{}",
-                        self.base, node.id
-                    ))
-                    .send()
-                    .await;
+                self.pass_ttl(&node_id).await?;
             }
+            self.hashes
+                .lock()
+                .await
+                .insert(service_name, (hash, Instant::now()));
             Ok(())
         } else {
             Err(Error::service_unavailable(
@@ -207,6 +261,7 @@ impl Registry for ConsulRegistry {
         let Some(node) = service.nodes.first() else {
             return Ok(());
         };
+        self.hashes.lock().await.remove(&service.name);
         let response = self
             .client
             .put(format!(
@@ -301,6 +356,7 @@ impl Registry for ConsulRegistry {
             registry: Arc::new(Self {
                 base: self.base.clone(),
                 client: self.client.clone(),
+                hashes: Mutex::new(BTreeMap::new()),
             }),
             service: opts.service,
             index: Mutex::new(None),
