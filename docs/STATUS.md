@@ -16,7 +16,7 @@ cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
-./tests/plugin-interop/run.sh                      pass, Rust 8/8 + Go cross-language
+./tests/plugin-interop/run.sh                      pass, Rust 9/9 + Go cross-language
 ```
 
 The all-features driver checks set `PROTOC` from
@@ -135,7 +135,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `nats` | JSON broker envelope publish/subscribe |
 | `redis` | Redis pub/sub broker |
 | `rabbitmq` | `micro` topic exchange, raw body/headers, ack, reconnect/resubscribe |
-| `kafka` | rskafka record producer and latest-offset consumer |
+| `kafka` | rskafka partition-aware producer and latest-offset multi-partition consumer |
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure

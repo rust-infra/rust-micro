@@ -1,9 +1,16 @@
 //! Kafka broker driver.
 //!
-//! Messages are JSON broker envelopes in the record value. Subscriptions start
-//! at the latest offset and poll the partition.
+//! Messages are JSON broker envelopes in the record value. Publishing is
+//! partition-aware, and subscriptions start at the latest offset on every
+//! partition.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -26,6 +33,8 @@ use tokio::{sync::Mutex, task::JoinHandle};
 pub struct KafkaBroker {
     brokers: Vec<String>,
     client: Mutex<Option<Arc<Client>>>,
+    partitions: Mutex<BTreeMap<String, Vec<i32>>>,
+    cursor: AtomicUsize,
 }
 
 impl std::fmt::Debug for KafkaBroker {
@@ -47,6 +56,8 @@ impl KafkaBroker {
                 brokers.to_vec()
             },
             client: Mutex::new(None),
+            partitions: Mutex::new(BTreeMap::new()),
+            cursor: AtomicUsize::new(0),
         }
     }
 
@@ -72,11 +83,40 @@ impl KafkaBroker {
         let _ = controller.create_topic(topic.to_owned(), 1, 1, 5000).await;
         Ok(())
     }
+
+    async fn partitions(&self, topic: &str) -> Result<Vec<i32>> {
+        {
+            let cached = self.partitions.lock().await;
+            if let Some(partitions) = cached.get(topic)
+                && !partitions.is_empty()
+            {
+                return Ok(partitions.clone());
+            }
+        }
+        let client = self.client().await?;
+        let topics = client
+            .list_topics()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.kafka", err.to_string()))?;
+        let mut partitions = topics
+            .into_iter()
+            .find(|entry| entry.name == topic)
+            .map(|entry| entry.partitions.into_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if partitions.is_empty() {
+            partitions.push(0);
+        }
+        self.partitions
+            .lock()
+            .await
+            .insert(topic.to_owned(), partitions.clone());
+        Ok(partitions)
+    }
 }
 
 struct KafkaSubscriber {
     topic: String,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 #[async_trait]
@@ -86,7 +126,9 @@ impl Subscriber for KafkaSubscriber {
     }
 
     async fn unsubscribe(&self) -> Result<()> {
-        self.task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
         Ok(())
     }
 }
@@ -102,6 +144,8 @@ impl Broker for KafkaBroker {
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "kafka"), err)]
     async fn disconnect(&self) -> Result<()> {
         *self.client.lock().await = None;
+        self.partitions.lock().await.clear();
+        self.cursor.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -114,8 +158,11 @@ impl Broker for KafkaBroker {
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         self.ensure_topic(topic).await?;
         let client = self.client().await?;
+        let partitions = self.partitions(topic).await?;
+        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
+        let partition_id = partitions[index];
         let partition = client
-            .partition_client(topic.to_owned(), 0, UnknownTopicHandling::Retry)
+            .partition_client(topic.to_owned(), partition_id, UnknownTopicHandling::Retry)
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.kafka", err.to_string()))?;
         partition
@@ -142,41 +189,45 @@ impl Broker for KafkaBroker {
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         self.ensure_topic(topic).await?;
         let client = self.client().await?;
-        let partition = Arc::new(
-            client
-                .partition_client(topic.to_owned(), 0, UnknownTopicHandling::Retry)
-                .await
-                .map_err(|err| {
-                    Error::service_unavailable("go.micro.broker.kafka", err.to_string())
-                })?,
-        );
-        let mut consumer = StreamConsumerBuilder::new(partition, StartOffset::Latest)
-            .with_max_wait_ms(500)
-            .build();
-        let topic_owned = topic.to_owned();
-        let task = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                while let Some(item) = consumer.next().await {
-                    let Ok((record, _)) = item else {
-                        break;
-                    };
-                    let Some(value) = record.record.value else {
-                        continue;
-                    };
-                    let event = Event {
-                        id: micro_core::util::unique_id("kafka"),
-                        topic: topic_owned.clone(),
-                        message: crate::wire::decode(&value),
-                        timestamp: micro_core::util::unix_seconds(),
-                    };
-                    handler(event).await;
-                }
-            },
-            tracing::Span::current(),
-        ));
+        let mut tasks = Vec::new();
+        for partition_id in self.partitions(topic).await? {
+            let partition = Arc::new(
+                client
+                    .partition_client(topic.to_owned(), partition_id, UnknownTopicHandling::Retry)
+                    .await
+                    .map_err(|err| {
+                        Error::service_unavailable("go.micro.broker.kafka", err.to_string())
+                    })?,
+            );
+            let mut consumer = StreamConsumerBuilder::new(partition, StartOffset::Latest)
+                .with_max_wait_ms(500)
+                .build();
+            let topic_owned = topic.to_owned();
+            let handler = handler.clone();
+            tasks.push(tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    while let Some(item) = consumer.next().await {
+                        let Ok((record, _)) = item else {
+                            break;
+                        };
+                        let Some(value) = record.record.value else {
+                            continue;
+                        };
+                        let event = Event {
+                            id: micro_core::util::unique_id("kafka"),
+                            topic: topic_owned.clone(),
+                            message: crate::wire::decode(&value),
+                            timestamp: micro_core::util::unix_seconds(),
+                        };
+                        handler(event).await;
+                    }
+                },
+                tracing::Span::current(),
+            )));
+        }
         Ok(Box::new(KafkaSubscriber {
             topic: topic.to_owned(),
-            task,
+            tasks,
         }))
     }
 

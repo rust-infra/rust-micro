@@ -28,6 +28,11 @@ verifies Rust emits create events for both versions and a delete event when one
 version is removed; it exercises etcd's native watch and Consul blocking
 queries.
 
+The Rust Kafka integration test also creates a two-partition topic and verifies
+that a message produced to partition 1 is delivered by the multi-partition
+subscriber. Consumer-group assignment and offset commits remain outside the
+v0.1 scope.
+
 ## Service addresses and port overrides
 
 The URL variables override addresses passed to the Rust and Go clients:

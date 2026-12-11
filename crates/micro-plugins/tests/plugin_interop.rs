@@ -251,6 +251,79 @@ async fn kafka_broker_roundtrip() {
     assert_eq!(receive(&mut rx).await.body, "kafka");
 }
 
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn kafka_multi_partition_subscribe() {
+    if !enabled() {
+        return;
+    }
+    use base64::Engine as _;
+    use chrono::Utc;
+    use micro_core::broker::{Broker, handler};
+    use micro_plugins::kafka::KafkaBroker;
+    use rskafka::{
+        client::{ClientBuilder, partition::UnknownTopicHandling},
+        record::Record,
+    };
+
+    let address = env_or("MICRO_KAFKA_URL", "127.0.0.1:9092");
+    let topic = format!("plugin-kafka-multi-{}", std::process::id());
+    let client = ClientBuilder::new(vec![address.clone()])
+        .build()
+        .await
+        .expect("kafka client");
+    client
+        .controller_client()
+        .expect("controller")
+        .create_topic(topic.clone(), 2, 1, 5000)
+        .await
+        .expect("create two-partition topic");
+
+    let broker = KafkaBroker::new(&[address]);
+    broker.connect().await.expect("connect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = broker
+        .subscribe(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+
+    let partition = client
+        .partition_client(topic.clone(), 1, UnknownTopicHandling::Retry)
+        .await
+        .expect("partition 1");
+    let payload = serde_json::json!({
+        "Header": {},
+        "Body": base64::engine::general_purpose::STANDARD.encode(b"partition-1"),
+    });
+    for _ in 0..5 {
+        partition
+            .produce(
+                vec![Record {
+                    key: None,
+                    value: Some(payload.to_string().into_bytes()),
+                    headers: std::collections::BTreeMap::new(),
+                    timestamp: Utc::now(),
+                }],
+                rskafka::client::partition::Compression::NoCompression,
+            )
+            .await
+            .expect("produce to partition 1");
+        if let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            assert_eq!(message.body, "partition-1");
+            return;
+        }
+    }
+    panic!("partition 1 message was not received");
+}
+
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn sql_store_roundtrip() {
