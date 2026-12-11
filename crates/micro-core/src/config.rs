@@ -4,7 +4,17 @@
 //! are addressed with dotted paths (`server.address`), matching
 //! `go-micro.dev/v5/config`.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use notify::Watcher as _;
 
 use crate::errors::{Error, Result};
 
@@ -98,6 +108,132 @@ impl Config {
     }
 }
 
+/// A live view of a JSON configuration file.
+///
+/// The initial value is loaded synchronously; later changes are delivered on
+/// [`FileWatcher::receiver`]. The watcher owns its OS thread and must be stopped
+/// (or dropped) to release the file watch.
+pub struct FileWatcher {
+    receiver: tokio::sync::watch::Receiver<Config>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for FileWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileWatcher").finish_non_exhaustive()
+    }
+}
+
+impl FileWatcher {
+    /// Watches `path`, starting from its current contents.
+    ///
+    /// # Errors
+    /// Fails when the initial file cannot be loaded or the platform watcher
+    /// cannot be created.
+    pub fn watch(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let initial = Config::from_file(&path)?;
+        let (config_tx, config_rx) = tokio::sync::watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_by_thread = Arc::clone(&stop);
+        let watch_path = path.clone();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = event_tx.send(event);
+        })
+        .map_err(|err| {
+            Error::internal_server_error(
+                "go.micro.config",
+                format!("create watcher for {}: {err}", path.display()),
+            )
+        })?;
+        watcher
+            .watch(&path, notify::RecursiveMode::NonRecursive)
+            .map_err(|err| {
+                Error::internal_server_error(
+                    "go.micro.config",
+                    format!("watch {}: {err}", path.display()),
+                )
+            })?;
+
+        let thread = std::thread::spawn(move || {
+            let _watcher = watcher;
+            while !stop_by_thread.load(Ordering::Relaxed) {
+                match event_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Ok(event))
+                        if event.kind.is_modify()
+                            || event.kind.is_create()
+                            || event.kind.is_remove() =>
+                    {
+                        match Config::from_file(&watch_path) {
+                            Ok(config) => {
+                                let _ = config_tx.send(config);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %watch_path.display(),
+                                    error = %err,
+                                    "config reload failed"
+                                );
+                            }
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "config watcher error");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            receiver: config_rx,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// A receiver for the latest configuration.
+    #[must_use]
+    pub fn receiver(&self) -> tokio::sync::watch::Receiver<Config> {
+        self.receiver.clone()
+    }
+
+    /// Current configuration.
+    #[must_use]
+    pub fn current(&self) -> Config {
+        self.receiver.borrow().clone()
+    }
+
+    /// Stops the watcher and joins its thread.
+    ///
+    /// # Errors
+    /// Fails when the watcher thread panicked.
+    pub async fn stop(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            tokio::task::spawn_blocking(move || thread.join())
+                .await
+                .map_err(|err| {
+                    Error::internal_server_error("go.micro.config", format!("join watcher: {err}"))
+                })?
+                .map_err(|_| {
+                    Error::internal_server_error("go.micro.config", "config watcher panicked")
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 fn flatten(config: &mut Config, prefix: &str, value: &serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
@@ -141,5 +277,31 @@ mod tests {
         overlay.set("a", "2");
         base.merge(&overlay);
         assert_eq!(base.get("a"), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn file_watcher_reloads_changes() {
+        let dir = std::env::temp_dir().join(format!("rust-micro-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"name":"before"}"#).expect("write");
+
+        let mut watcher = FileWatcher::watch(&path).expect("watch");
+        let mut receiver = watcher.receiver();
+        assert_eq!(watcher.current().get("name"), Some("before"));
+
+        std::fs::write(&path, r#"{"name":"after"}"#).expect("write");
+        let changed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                receiver.changed().await.expect("changed");
+                if receiver.borrow().get("name") == Some("after") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(changed.is_ok());
+        watcher.stop().await.expect("stop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

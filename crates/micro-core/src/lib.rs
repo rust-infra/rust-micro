@@ -5,7 +5,7 @@
 //!
 //! | module | go-micro equivalent |
 //! | :--- | :--- |
-//! | `api` | `go-micro.dev/v5/api` (M4, not yet implemented) |
+//! | [`api`] | `go-micro.dev/v5/api` |
 //! | [`auth`] | `go-micro.dev/v5/auth` (M3) |
 //! | [`broker`] | `go-micro.dev/v5/broker` |
 //! | [`cache`] | `go-micro.dev/v5/cache` (M3) |
@@ -24,7 +24,7 @@
 //! | [`service`] | `go-micro.dev/v5` (the `Service` type) |
 //! | [`store`] | `go-micro.dev/v5/store` (M3) |
 //! | [`transport`] | `go-micro.dev/v5/transport` |
-//! | `web` | `go-micro.dev/v5/web` (M4, not yet implemented) |
+//! | [`web`] | `go-micro.dev/v5/web` |
 //!
 //! There is deliberately no `agent` module (D2).
 #![cfg_attr(
@@ -46,6 +46,7 @@ extern crate self as micro_core;
 pub use async_trait;
 pub use bytes;
 
+pub mod api;
 pub mod auth;
 pub mod broker;
 pub mod cache;
@@ -66,5 +67,6 @@ pub mod service;
 pub mod store;
 pub mod transport;
 pub mod util;
+pub mod web;
 pub use context::Context;
 pub use errors::{Error, Result};

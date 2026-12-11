@@ -19,7 +19,7 @@ pub struct HelloResponse { pub greeting: String }
 #[derive(Default)]
 pub struct Greeter;
 
-#[rust_micro::handler]
+#[rust_micro::service(name = "greeter")]
 impl Greeter {
     pub async fn hello(&self, req: HelloRequest) -> Result<HelloResponse> {
         Ok(HelloResponse { greeting: format!("hello {}", req.name) })
@@ -29,10 +29,7 @@ impl Greeter {
 #[tokio::main]
 async fn main() -> Result<()> {
     rust_micro::logger::init_from_env()?;
-    let mut service = Service::builder().name("greeter").build()?;
-    for handler in Greeter::handlers() {
-        service.handle(handler)?;
-    }
+    let service = Greeter::service_builder().build()?;
     service.run().await
 }
 ```
@@ -42,6 +39,7 @@ async fn main() -> Result<()> {
 ```bash
 cargo run --example greeter                       # mDNS + HTTP on :8080
 cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
+cargo run -p micro-cli -- stream greeter Greeter.Chat '{}'
 cargo run -p micro-cli -- services                 # registry listing
 cargo run -p micro-cli -- plugins                  # driver availability
 ```
@@ -56,18 +54,20 @@ environment).
 | :--- | :--- |
 | [`rust-micro`](src/lib.rs) | facade, 1:1 module paths (`rust_micro::registry`, ...) |
 | [`micro-core`](crates/micro-core) | the kernel: 19 modules, zero-dependency drivers |
-| [`micro-macros`](crates/micro-macros) | `#[handler]` |
-| [`micro-build`](crates/micro-build) | `.proto` codegen for `build.rs` |
-| [`micro-plugins`](crates/micro-plugins) | external drivers (gRPC, etcd, NATS, ...) |
+| [`micro-macros`](crates/micro-macros) | `#[handler]` / `#[service]` |
+| [`micro-build`](crates/micro-build) | `.proto` codegen for `build.rs` (prost + vendored protoc) |
+| [`micro-plugins`](crates/micro-plugins) | gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka, sqlx |
 | [`micro-cli`](crates/micro-cli) | the `micro` binary |
 | [`tests/go-interop`](tests/go-interop) | Go <-> Rust conformance harness |
 
 Built-in drivers need no external process: `mdns` / `memory` registry,
 `http` (HTTP/1.1 + H2C, with optional length-framed H2C) / `memory` transport,
 `http` / `memory` broker,
-`file` / `memory` config, `memory` store and cache, `noop` auth. The client and
-server expose bidirectional streams, and `service::Group` manages services that
-share a registry and broker.
+`file` / `memory` store and cache, JSON config with file watching, `noop` / HS256
+JWT auth. The client and server expose bidirectional streams, `service::Group`
+manages services that share a registry and broker, `web::Service` hosts an axum
+router (including WebSocket routes), and `api::Gateway` provides `rpc`, `api`,
+`event`, and `proxy` modes.
 
 Raw H2C follows go-micro's DATA-chunk convention. Use
 `MICRO_HTTP_VERSION=h2c-framed` between Rust peers (or the interop adapter) for
@@ -77,7 +77,7 @@ length-prefixed messages, empty bodies, structured stream errors, and EOS.
 
 `This checkout was built on a machine without network access, so it carries a
 local, **git-ignored** `.cargo/config.toml` that replaces crates.io with `.vendor`
-(symlinks into the cargo registry cache) and sets `offline = true`.
+and sets `offline = true`.
 
 * On a networked machine nothing extra is needed: `.cargo/config.toml` is not
   committed, so cargo resolves from crates.io normally.
@@ -102,5 +102,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./tests/go-interop/run.sh
+./tests/plugin-interop/run.sh   # Docker-backed M5 matrix
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

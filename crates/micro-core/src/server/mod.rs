@@ -132,6 +132,17 @@ impl Stream {
             .transpose()
     }
 
+    /// Takes and decodes the initial protobuf stream request.
+    ///
+    /// # Errors
+    /// Fails when the request body is not valid protobuf for `T`.
+    pub fn request_proto<T: prost::Message + Default>(&mut self) -> Result<Option<T>> {
+        self.request
+            .take()
+            .map(|frame| codec::proto::decode(&frame.body))
+            .transpose()
+    }
+
     /// Receives and decodes one JSON message.
     ///
     /// # Errors
@@ -928,13 +939,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_health_and_stats() {
+    async fn registers_debug_endpoints() {
         let (server, registry, _) = echo_server().await;
         server.register().await.expect("register");
         let record = registry.get_service("echo").await.expect("service");
         let names: Vec<_> = record.endpoints.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"Debug.Health"));
         assert!(names.contains(&"Debug.Stats"));
+        assert!(names.contains(&"Debug.Trace"));
         assert!(names.contains(&"Echo.Call"));
         server.stop().await.expect("stop");
     }

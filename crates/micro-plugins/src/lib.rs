@@ -1,27 +1,22 @@
 //! External infrastructure drivers.
 //!
-//! # Status
-//!
 //! Each driver is a separate Cargo feature so a service only compiles the
-//! backends it uses. The drivers themselves need crates that are **not** present
-//! in this environment's offline crate cache:
+//! backends it uses:
 //!
-//! | feature | planned crates | status |
-//! | :--- | :--- | :--- |
-//! | `grpc` | `tonic`, `tonic-prost` | cached, driver not written yet |
-//! | `etcd` | `etcd-client` (or tonic + gRPC gateway) | crate missing |
-//! | `consul` | `reqwest` (HTTP API) | cached, driver not written yet |
-//! | `nats` | `async-nats` | cached, driver not written yet |
-//! | `redis` | `redis` | cached, driver not written yet |
-//! | `rabbitmq` | `lapin` | crate missing |
-//! | `kafka` | `rskafka` | crate missing |
-//! | `sql` | `sqlx` (postgres/mysql/sqlite) | cached, driver not written yet |
+//! | feature | implementation |
+//! | :--- | :--- |
+//! | `grpc` | tonic transport over the go-micro `Transport.Stream` protocol |
+//! | `etcd` | etcd registry with leases |
+//! | `consul` | Consul registry with Go-compatible tags |
+//! | `nats` | NATS broker |
+//! | `redis` | Redis pub/sub broker |
+//! | `rabbitmq` | RabbitMQ topic exchange broker |
+//! | `kafka` | Kafka record broker |
+//! | `sql` | sqlx store for Postgres/MySQL/SQLite |
 //!
-//! Rather than ship drivers that cannot be compiled or tested, this crate exposes
-//! the registration contract ([`driver_status`]) so `cmd` can report exactly what
-//! is available, and every driver lands as its own module once its dependency is
-//! vendorable. Built-in backends (`mdns`, `memory`, `http`) live in `micro-core`
-//! and need no plugin at all.
+//! [`driver_status`] reports which features are enabled in the current build;
+//! [`register_all`] installs their `cmd` factories. Built-in backends (`mdns`,
+//! `memory`, `http`) live in `micro-core` and need no plugin.
 #![cfg_attr(
     test,
     allow(
@@ -33,6 +28,25 @@
 )]
 
 use micro_core::cmd;
+
+#[cfg(feature = "consul")]
+pub mod consul;
+#[cfg(feature = "etcd")]
+pub mod etcd;
+#[cfg(feature = "grpc")]
+pub mod grpc;
+#[cfg(feature = "kafka")]
+pub mod kafka;
+#[cfg(feature = "nats")]
+pub mod nats;
+#[cfg(feature = "rabbitmq")]
+pub mod rabbitmq;
+#[cfg(feature = "redis")]
+pub mod redis;
+#[cfg(feature = "sql")]
+pub mod sql;
+#[cfg(any(feature = "kafka", feature = "redis"))]
+mod wire;
 
 /// A driver and whether this build can use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +74,7 @@ const PLANNED: &[(&str, &str, &str)] = &[
     ("sqlite", "store", "sql"),
 ];
 
+#[allow(clippy::match_like_matches_macro)]
 fn feature_enabled(feature: &str) -> bool {
     match feature {
         "grpc" => cfg!(feature = "grpc"),
@@ -90,16 +105,24 @@ pub fn driver_status() -> Vec<DriverStatus> {
 
 /// Registers every enabled driver with `micro_core::cmd`.
 ///
-/// Safe to call more than once. Today no driver has an implementation, so this
-/// only documents intent; built-in drivers are always available without it.
+/// Safe to call more than once. Built-in drivers are always available without it.
 pub fn register_all() {
-    for status in driver_status().into_iter().filter(|status| status.enabled) {
-        tracing::warn!(
-            driver = status.name,
-            component = status.component,
-            "plugin feature enabled but driver not implemented in this build"
-        );
-    }
+    #[cfg(feature = "consul")]
+    consul::register();
+    #[cfg(feature = "etcd")]
+    etcd::register();
+    #[cfg(feature = "grpc")]
+    grpc::register();
+    #[cfg(feature = "kafka")]
+    kafka::register();
+    #[cfg(feature = "nats")]
+    nats::register();
+    #[cfg(feature = "rabbitmq")]
+    rabbitmq::register();
+    #[cfg(feature = "redis")]
+    redis::register();
+    #[cfg(feature = "sql")]
+    sql::register();
     let _ = cmd::registered_registries();
 }
 

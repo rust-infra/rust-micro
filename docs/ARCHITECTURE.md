@@ -69,7 +69,12 @@ Full plan of record, with the same design decisions and the code-style standard:
 [`docs/IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md).
 
 1. **M1**: Workspace scaffold, `rustfmt.toml`, `[workspace.lints]`, core protocol & runtime (`metadata`, `errors`, `logger`, `codec`, `transport`, `registry`, `selector`, `broker`, `server`, `client`, `debug`, `cmd`, `service`) + Go `go-micro/v5` bidirectional interop tests.
-2. **M2**: `micro-macros` (`#[micro::handler]`), `micro-build` (`.proto` codegen), and `tower::Layer` bridge.
+2. **M2**: `micro-macros` (`#[micro::handler]` / `#[micro::service]`), `micro-build` (prost + vendored protoc), and `tower::Layer` bridge.
 3. **M3**: State & governance suite (`config`, `store`, `cache`, `auth`, `events`).
-4. **M4**: `web` (Axum integration), `api` gateway, and `micro-cli`.
+4. **M4**: `web` (Axum Router/WebSocket integration), `api` gateway, and `micro-cli`.
 5. **M5**: `micro-plugins` (`grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, `sqlx`) + `docker-compose.yml` integration suite.
+
+M1–M4 are complete. M5 drivers and the compose matrix are implemented.
+Consul, NATS, Redis, RabbitMQ, Kafka, SQLite, and the in-process gRPC transport
+have been exercised; etcd/PostgreSQL/MySQL await an environment with the
+required images and credentials.

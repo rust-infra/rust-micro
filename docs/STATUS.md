@@ -8,8 +8,8 @@ Verified on this machine (macOS, `rustc 1.102.0-nightly`, offline cargo vendor):
 ```text
 cargo fmt --all -- --check                         clean
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                             pass
-cargo build --examples --bins                      ok
+cargo test --workspace                             pass (106 tests, 1 multicast test ignored)
+cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
 ./tests/go-interop/run.sh                          pass, 0 skipped
 ```
 
@@ -32,70 +32,77 @@ directions. A failed, timed-out, or skipped test fails the gate.
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node aggregation, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
-| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`, graceful stop, and public bidirectional `server::Stream` |
-| `client` | discovery -> select -> dial, unary calls, retries/timeouts, and public bidirectional `Client::Stream` |
+| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`/`Debug.Trace`, graceful stop, and public bidirectional `server::Stream` |
+| `client` | discovery -> select -> dial, unary calls, retries/timeouts, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder, `MICRO_*`/flag wiring, lifecycle, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
-| `cmd` | env+flag parsing, driver factories with a plugin registration hook |
-| `debug` | `Debug.Health`, `Debug.Stats` |
+| `cmd` | env+flag parsing, registry/broker/transport/store/cache driver factories |
+| `debug` | `Debug.Health`, `Debug.Stats`, `Debug.Trace` |
 
 Tests cover the kernel and both HTTP versions, streams, broker delivery, common
 registry semantics, service groups, and the full Go/Rust matrix.
 
 ## M2 — code generation and middleware
 
-**Partially done.**
+**Done.**
 
-* `#[rust_micro::handler]` works: one handler type per public async method,
-  `Greeter.Hello` endpoint names, optional `Context`, JSON decode/encode,
-  `Type::handlers()` / `Type::endpoints()` / `Type::register(&server)`.
-  Covered by `tests/handler_macro.rs` (5 tests).
-* `tower::Layer` bridge, call/stream/subscriber wrappers: **not implemented**.
-  Handler wrappers exist (`server::wrapper`), with `trace()` as the first one.
-* `micro-build` (.proto): **blocked**. `prost-build` and `protox` are not in this
-  machine's offline crate cache, so `Builder::compile` returns a 503 with the
-  exact remedy instead of emitting nothing. The `#[handler]` path covers the same
-  use case without `.proto` files until the generator can run on a networked
-  machine.
+* `#[rust_micro::handler]` generates one handler per public async method,
+  `Greeter.Hello` endpoint names, JSON decode/encode, `handlers()`,
+  `endpoints()`, `endpoint_schemas()`, and `register(&server)`.
+* `#[rust_micro::service(name = "...")]` additionally generates
+  `service_builder()`, including every handler.
+* `micro-build` uses `prost-build` plus a vendored `protoc`, emits prost message
+  types, a server trait, typed client stubs, streaming stubs, and an optional
+  `rust_micro.json` service descriptor. The facade includes a generated fixture
+  in its test build, so the generator is compile-tested end to end.
+* Native wrappers: handler, unary call, stream-open, and subscriber. `tower::Layer`
+  bridges both directions (`wrapper::tower_layer` and `wrapper::HandlerLayer`).
 
 ## M3 — state and governance
 
-**Core memory implementations only.**
+**Done.**
 
-* `store`: `Store` trait, `MemoryStore` with TTL, prefix/suffix/limit/offset.
-* `cache`: `Cache` trait, `MemoryCache` with expiry.
-* `config`: flat dotted config, env prefix reader, JSON file flattening, merge.
-* `events`: `EventStore` trait, `MemoryEventStore` with replay + live streams.
-* `auth`: account/token/resource/rule types, `Auth` trait, `NoopAuth`.
-* Missing: `file` config watching (`notify`), `file` store, `jwt` auth driver,
-  `Debug.Trace`, per-module `thiserror` enums (the framework uses one structured
-  `Error` for the wire, as Go does).
+* `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset.
+* `cache`: `MemoryCache` and `FileCache`.
+* `config`: dotted-path merge, JSON file loading, and `FileWatcher` hot reload
+  via `notify`.
+* `auth`: `NoopAuth`, HS256 `JwtAuth` (issue/verify/rules), and an
+  `auth::handler_wrapper` that enforces `Rule` and attaches the account.
+* `events`: memory event store with replay and live streams.
+* `Debug.Trace` exposes request id, service, endpoint, and metadata.
 
 ## M4 — HTTP, gateway, CLI
 
-* `micro` CLI: `services`, `call`, `health`, `plugins`, `new`, `help` — working.
-* `web` (axum hosting) and `api` (rpc/proxy/event gateway): **not implemented**.
-  `axum` is in the offline cache but the modules are not written yet, and the
-  crate list no longer carries an unused `axum` dependency.
+**Done.**
+
+* `web::Service` serves an `axum::Router` (including WebSocket routes enabled by
+  axum's `ws` feature), registers the node, renews its TTL, and deregisters on
+  shutdown.
+* `api::Gateway` supports `rpc`, `api`, `event`, and `proxy` path families,
+  resolving service names through the registry.
+* `micro` CLI: `services`, `call`, `stream`, `health`, `plugins`, `new`, `help`.
+  `micro new` scaffolds a `#[service]` project using `service_builder()`.
 
 ## M5 — external drivers
 
-**Not implemented.** `micro-plugins` reports driver availability honestly
-(`driver_status()`), and `register_all()` registers only what exists (nothing
-yet). Per driver:
+**Implemented; infrastructure matrix pending.**
 
-| driver | blocker |
+| driver | implementation |
 | :--- | :--- |
-| gRPC | `tonic` cached; driver unwritten |
-| etcd | `etcd-client` missing from cache |
-| consul | `reqwest` cached; driver unwritten |
-| NATS | `async-nats` cached; driver unwritten |
-| Redis | `redis` cached; driver unwritten |
-| RabbitMQ | `lapin` missing from cache |
-| Kafka | `rskafka` missing from cache |
-| SQL | `sqlx` cached; driver unwritten |
+| `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol |
+| `etcd` | `/micro/registry/<service>/<node>` JSON records, leases, multi-node reads |
+| `consul` | agent registration, health queries, zlib/hex `v-`/`e-`/`t-` tags |
+| `nats` | JSON broker envelope publish/subscribe |
+| `redis` | Redis pub/sub broker |
+| `rabbitmq` | `micro` topic exchange, raw body/headers, ack |
+| `kafka` | rskafka record producer and latest-offset consumer |
+| `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
-`docker-compose.yml` and the cross-middleware interop suite are not written, since
-there is nothing to run them against yet.
+`docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
+matrix. On this machine the following were exercised against real services:
+Consul, NATS, Redis, RabbitMQ, Kafka, SQLite, and the in-process gRPC transport.
+etcd, PostgreSQL, and MySQL remain unverified here because the etcd image could
+not be pulled and the local PostgreSQL credentials are unknown; the compose
+matrix stays fail-closed when those services are required.
 
 ## Go interop
 

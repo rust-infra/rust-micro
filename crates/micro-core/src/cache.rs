@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::RwLock;
 
-use crate::errors::Result;
+use crate::{
+    errors::Result,
+    store::{FileStore, Record, Store, WriteOptions},
+};
 
 /// Cache backend.
 #[async_trait]
@@ -83,6 +86,69 @@ impl Cache for MemoryCache {
     }
 }
 
+/// A file-backed cache using [`FileStore`].
+#[derive(Clone, Debug)]
+pub struct FileCache {
+    store: FileStore,
+}
+
+impl FileCache {
+    /// Opens (or creates) a cache at `path`.
+    #[must_use]
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(path),
+        }
+    }
+
+    /// Backing file.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        self.store.path()
+    }
+
+    /// Loads the backing file.
+    ///
+    /// # Errors
+    /// Fails when the file cannot be read or decoded.
+    pub async fn init(&self) -> Result<()> {
+        self.store.init().await
+    }
+}
+
+#[async_trait]
+impl Cache for FileCache {
+    async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+        Ok(self
+            .store
+            .read(key)
+            .await?
+            .map(|record| Bytes::from(record.value)))
+    }
+
+    async fn set(&self, key: &str, value: Bytes, ttl: Duration) -> Result<()> {
+        let ttl = ttl.as_secs();
+        self.store
+            .write(
+                Record {
+                    key: key.to_owned(),
+                    value: value.to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions { ttl },
+            )
+            .await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.store.delete(key).await
+    }
+
+    fn string(&self) -> String {
+        "file".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +167,26 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(cache.get("k").await.expect("get"), None);
+    }
+
+    #[tokio::test]
+    async fn file_cache_persists() {
+        let path =
+            std::env::temp_dir().join(format!("rust-micro-cache-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cache = FileCache::new(&path);
+        cache.init().await.expect("init");
+        cache
+            .set("k", Bytes::from_static(b"v"), Duration::from_secs(60))
+            .await
+            .expect("set");
+
+        let reopened = FileCache::new(&path);
+        reopened.init().await.expect("reopen");
+        assert_eq!(
+            reopened.get("k").await.expect("get"),
+            Some(Bytes::from_static(b"v"))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

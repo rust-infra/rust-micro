@@ -35,7 +35,20 @@ pub struct Stats {
     pub log_level: String,
 }
 
-/// Registers `Debug.Health` and `Debug.Stats` on `server`.
+/// Request trace payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct Trace {
+    /// Request correlation id.
+    pub id: String,
+    /// Service name.
+    pub service: String,
+    /// Endpoint being inspected.
+    pub endpoint: String,
+    /// Request metadata.
+    pub metadata: std::collections::BTreeMap<String, String>,
+}
+
+/// Registers `Debug.Health`, `Debug.Stats`, and `Debug.Trace` on `server`.
 pub fn register(server: &Server) {
     let started = Instant::now();
 
@@ -66,6 +79,20 @@ pub fn register(server: &Server) {
                 log_level: log_level.clone(),
             };
             async move { crate::codec::json::encode(&stats) }
+        },
+    )));
+
+    let trace_service = server.name().to_owned();
+    let _ = server.handle(Arc::new(HandlerFunc::new(
+        "Debug.Trace",
+        move |ctx: Context, _body: Bytes| {
+            let trace = Trace {
+                id: ctx.id().to_owned(),
+                service: trace_service.clone(),
+                endpoint: "Debug.Trace".to_owned(),
+                metadata: ctx.metadata().to_map(),
+            };
+            async move { crate::codec::json::encode(&trace) }
         },
     )));
 }

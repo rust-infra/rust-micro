@@ -6,10 +6,12 @@
 > [!IMPORTANT]
 > **实施状态（最新）**
 >
-> * **M1 已完成**：19 模块内核（errors/metadata/context/logger/codec/transport/registry/selector/broker/server/client/service/cmd/debug + store/cache/config/events 内存实现），`memory` 与 `http`(hyper) 传输、`memory` 与 `mdns`(zlib+hex TXT) 注册中心，`cargo test --workspace` 72 项通过、4 项在沙箱或无组播环境下忽略（HTTP 传输测试在沙箱外已跑通）。
-> * **M2 部分完成**：`#[rust_micro::handler]` 已可用且有 5 项集成测试；`.proto` 生成因本机离线缓存缺少 `prost-build`/`protox` 而不可运行，`micro-build` 返回可操作的 503 说明。
-> * **M3/M4/M5 部分完成**：store/cache/config/events 内存驱动、`micro` CLI 子命令可用；`web`/`api`、外部中间件驱动、docker-compose 联调尚未实现（逐项原因见 STATUS.md）。
-> * **Go 对拍**：`tests/go-interop` 已就绪，但本机无 Go module 缓存与网络，无法执行；Rust 侧已离线断言相同的报文头/错误信封/注册 JSON/TXT 字节。
+> * **M1 已完成**：内核、HTTP/1.1/H2C、HTTP Broker、`service::Group` 与严格 Go 双向互通矩阵全部通过。
+> * **M2 已完成**：`#[handler]` / `#[service]`、`prost-build` + vendored `protoc` 的 `.proto` 生成器、四类原生 Wrapper 与 `tower::Layer` 双向桥接。
+> * **M3 已完成**：file store/cache、config 热更新、HS256 JWT + Rule 鉴权 Wrapper、`Debug.Trace`。
+> * **M4 已完成**：`web::Service`（axum Router/WebSocket + TTL 续约）、`api` 四种网关模式、`micro stream` 与脚手架。
+> * **M5 已实现，基础设施矩阵部分验证**：gRPC/etcd/Consul/NATS/Redis/RabbitMQ/Kafka/sqlx 驱动与 `docker-compose.yml` 已落地；Consul/NATS/Redis/RabbitMQ/Kafka/SQLite/gRPC 已对真实服务跑通，etcd/PostgreSQL/MySQL 因本机镜像与凭据限制待补跑。
+> * **Go 对拍**：`./tests/go-interop/run.sh` 当前 22 项全部通过，0 skip。
 
 构建说明：本机无网络，`.cargo/config.toml`（**已 gitignore**，模板见 [`.cargo/config.toml.example`](../.cargo/config.toml.example)）把 crates.io 替换为 `.vendor` 目录源，`scripts/vendor.sh` 可重建。联网机器克隆后不带该配置，cargo 正常走 crates.io；各驱动与里程碑的完成度以 [`STATUS.md`](./STATUS.md) 为准。
 
@@ -57,7 +59,7 @@ flowchart TD
     Interop --> Facade
 ```
 
-### 目录结构规划（目标布局；实际文件以仓库为准，`web/`、`api/` 尚未创建）
+### 目录结构规划（目标布局；实际文件以仓库为准）
 
 ```text
 rust-micro/
@@ -87,7 +89,7 @@ rust-micro/
 │   │       ├── transport/      # 双向字节流 Socket 抽象 + http / memory 内置实现
 │   │       └── web/            # Axum / Tower HTTP 服务容器与注册中心生命周期绑定
 │   ├── micro-macros/           # #[micro::handler] 属性宏与 Endpoint Schema 自动提取
-│   ├── micro-build/            # prost-build + protox 纯 Rust .proto 客户端/服务端生成
+│   ├── micro-build/            # prost-build + vendored protoc 的 .proto 客户端/服务端生成
 │   ├── micro-plugins/          # 外部基础设施驱动 (按 feature 隔离编译)
 │   │   └── src/
 │   │       ├── grpc/           # gRPC Transport / Server / Client (基于 tonic/h2)
@@ -208,16 +210,21 @@ async fn main() -> Result<()> {
 ```
 
 > [!NOTE]
-> `tower::Layer` 桥接（`.layer(...)`）是 M2 的剩余项，尚未实现；当前中间件只有原生 `HandlerWrapper`。
+> M2 已实现 handler/call/stream/subscriber 四类原生 Wrapper，以及
+> `server::wrapper::tower_layer` 与 `server::wrapper::HandlerLayer` 双向桥接。
 
 ### 4.2 模块化单体支持 (`service::Group`)
-**尚未实现。** 目标是支持在单个 Rust 二进制进程中同时编排多个 `Service`（共享底层 `Registry` 与 `Broker`，各自拥有独立的 `Server`、`Client` 与端口），开发期单进程一键运行，生产期零代码改动拆分为独立微服务进程。当前 `Service` 已经是“一个 server + 一个 client + 共享 registry/transport”的组合，`Group` 只需在此之上加编排层。
+**已实现。** `Group::new(Vec<Service>)` 接收预构建的 `Service`，校验共享的
+`Registry` 与 `Broker`，提供全有或全无启动、失败回滚和反序停止。各成员保留
+独立 `Server`、`Client` 与端口，开发期单进程运行，生产期可拆分为独立进程。
 
 ---
 
 ## 5. 全量模块与插件对照表
 
-> 下表是**目标**覆盖范围。当前实际可用的是 `micro-core` 的内置驱动；`micro-plugins` 尚无驱动实现，`driver_status()` 会如实报告可用性，逐项原因见 [`STATUS.md`](./STATUS.md)。
+> 下表是**目标**覆盖范围。`micro-core` 内置驱动与 `micro-plugins` 外部驱动
+> 均已实现；`driver_status()` 按 Cargo feature 如实报告可用性，验证状态见
+> [`STATUS.md`](./STATUS.md)。
 
 | 模块分类 | 模块名 | 内置零依赖驱动 (`micro-core`) | Feature-Gated 外部驱动 (`micro-plugins`) |
 | :--- | :--- | :--- | :--- |
@@ -292,9 +299,8 @@ async fn main() -> Result<()> {
 > [!TIP]
 > 每个里程碑均要求 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test` 零警告通过，且从 **M1** 起即跑通与真实 Go 版 `go-micro/v5` 的跨语言自动化互通测试，确保地基完全稳固后再向上叠加外围模块。
 >
-> **当前进度**：M1 完成（含 HTTP/1.1/H2C streaming、HTTP Broker、
-> `service::Group` 和完整 Go 双向互通矩阵）；M2 宏完成、`.proto` 生成阻塞；
-> M3/M4/M5 见 `docs/STATUS.md`。
+> **当前进度**：M1–M4 完成；M5 驱动与 compose 已实现，外部基础设施矩阵
+> 受本机 Docker 镜像拉取限制，逐项状态见 `docs/STATUS.md`。
 
 1. **Milestone 1 — 核心协议地基、工程规范与 Go 双向互通闭环**
    - 建立 6-Crate Workspace 骨架，落地 `rustfmt.toml`、`[workspace.lints]`（Clippy 门禁）与 `tracing` / `tracing-subscriber` 基础观测体系。
@@ -302,7 +308,7 @@ async fn main() -> Result<()> {
    - 建立 `tests/go-interop`：使用本机 `go 1.27` 拉起官方 `go-micro/v5` 服务与客户端，自动化验收 **Go <-> Rust 双向 mDNS 服务发现、JSON/Protobuf RPC 调用、双向流（Streaming）、错误码透传、HTTP Broker 事件收发**。
 2. **Milestone 2 — 双模代码生成与 Tower 中间件生态**
    - 实现 `crates/micro-macros`：`#[micro::handler]` / `#[micro::service]` 过程宏，自动生成路由绑定与 `registry::Endpoint` 参数结构描述。
-   - 实现 `crates/micro-build`：基于 `prost-build` + `protox` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
+   - 实现 `crates/micro-build`：基于 `prost-build` + vendored `protoc` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
    - 完成四类原生 Wrapper 与 `tower::Layer` 双向桥接器。
 3. **Milestone 3 — 状态与治理套件 (`config` / `store` / `cache` / `auth` / `events`)**
    - 完成多源动态合并 `config`（支持 `file` 热更新 Watch、`env`、`flag`、`memory` 及路径读取）。

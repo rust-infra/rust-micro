@@ -66,6 +66,18 @@ where
     Arc::new(move |event| Box::pin(f(event)))
 }
 
+/// Middleware around a subscription handler; the first wrapper is outermost.
+pub type SubscriberWrapper = Arc<dyn Fn(Handler) -> Handler + Send + Sync>;
+
+/// Applies subscriber wrappers so that the first entry is the outermost layer.
+#[must_use]
+pub fn apply_subscriber_wrappers(handler: Handler, wrappers: &[SubscriberWrapper]) -> Handler {
+    wrappers
+        .iter()
+        .rev()
+        .fold(handler, |handler, wrapper| wrapper(handler))
+}
+
 /// A live subscription.
 #[async_trait]
 pub trait Subscriber: Send + Sync {
@@ -90,6 +102,59 @@ pub trait Broker: Send + Sync + 'static {
     fn string(&self) -> String;
 }
 
+/// A broker decorator that applies [`SubscriberWrapper`]s to every subscription.
+pub struct WrappedBroker {
+    inner: Arc<dyn Broker>,
+    wrappers: Vec<SubscriberWrapper>,
+}
+
+impl std::fmt::Debug for WrappedBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrappedBroker")
+            .field("inner", &self.inner.string())
+            .field("wrappers", &self.wrappers.len())
+            .finish()
+    }
+}
+
+impl WrappedBroker {
+    /// Wraps `inner`; the first wrapper is outermost.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Broker>, wrappers: Vec<SubscriberWrapper>) -> Self {
+        Self { inner, wrappers }
+    }
+
+    /// The decorated broker.
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn Broker> {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl Broker for WrappedBroker {
+    async fn connect(&self) -> Result<()> {
+        self.inner.connect().await
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        self.inner.disconnect().await
+    }
+
+    async fn publish(&self, topic: &str, message: Message) -> Result<()> {
+        self.inner.publish(topic, message).await
+    }
+
+    async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        let handler = apply_subscriber_wrappers(handler, &self.wrappers);
+        self.inner.subscribe(topic, handler).await
+    }
+
+    fn string(&self) -> String {
+        self.inner.string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +164,24 @@ mod tests {
         let mut message = Message::default();
         message.header_set("micro-topic", "events");
         assert_eq!(message.header_get("Micro-Topic"), Some("events"));
+    }
+
+    #[tokio::test]
+    async fn subscriber_wrappers_run_outermost_first() {
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let make = |label: &'static str| -> SubscriberWrapper {
+            let order = Arc::clone(&order);
+            Arc::new(move |inner| {
+                let order = Arc::clone(&order);
+                Arc::new(move |event| {
+                    order.lock().push(label);
+                    inner(event)
+                })
+            })
+        };
+        let base = handler(|_event| async move {});
+        let wrapped = apply_subscriber_wrappers(base, &[make("outer"), make("inner")]);
+        wrapped(Event::default()).await;
+        assert_eq!(*order.lock(), vec!["outer", "inner"]);
     }
 }

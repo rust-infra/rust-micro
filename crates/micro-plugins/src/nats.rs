@@ -1,0 +1,188 @@
+//! NATS broker driver.
+//!
+//! Messages use go-micro's JSON codec shape (`header` plus base64 `body`), so a
+//! Go service using the NATS broker can exchange events with this driver.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use futures_util::StreamExt as _;
+use micro_core::{
+    broker::{Broker, Event, Handler, Message, Subscriber},
+    errors::{Error, Result},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::Mutex, task::JoinHandle};
+
+/// NATS broker.
+pub struct NatsBroker {
+    url: String,
+    client: Mutex<Option<async_nats::Client>>,
+}
+
+impl std::fmt::Debug for NatsBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NatsBroker")
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+impl NatsBroker {
+    /// Creates a broker for `url` (default `nats://127.0.0.1:4222`).
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            url: if url.is_empty() {
+                "nats://127.0.0.1:4222".to_owned()
+            } else {
+                url
+            },
+            client: Mutex::new(None),
+        }
+    }
+
+    async fn client(&self) -> Result<async_nats::Client> {
+        let mut client = self.client.lock().await;
+        if let Some(client) = client.as_ref() {
+            return Ok(client.clone());
+        }
+        let connected = async_nats::connect(&self.url)
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        *client = Some(connected.clone());
+        Ok(connected)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireMessage {
+    #[serde(default)]
+    header: BTreeMap<String, String>,
+    body: String,
+}
+
+fn encode_message(message: &Message) -> Result<Vec<u8>> {
+    serde_json::to_vec(&WireMessage {
+        header: message.header.clone(),
+        body: base64::engine::general_purpose::STANDARD.encode(&message.body),
+    })
+    .map_err(|err| Error::internal_server_error("go.micro.broker.nats", err.to_string()))
+}
+
+fn decode_message(raw: &[u8]) -> Message {
+    match serde_json::from_slice::<WireMessage>(raw) {
+        Ok(wire) => Message {
+            header: wire.header,
+            body: base64::engine::general_purpose::STANDARD
+                .decode(wire.body)
+                .map(bytes::Bytes::from)
+                .unwrap_or_else(|_| bytes::Bytes::copy_from_slice(raw)),
+        },
+        Err(_) => Message {
+            header: BTreeMap::new(),
+            body: bytes::Bytes::copy_from_slice(raw),
+        },
+    }
+}
+
+struct NatsSubscriber {
+    topic: String,
+    task: JoinHandle<()>,
+}
+
+#[async_trait]
+impl Subscriber for NatsSubscriber {
+    fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    async fn unsubscribe(&self) -> Result<()> {
+        self.task.abort();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Broker for NatsBroker {
+    async fn connect(&self) -> Result<()> {
+        let _ = self.client().await?;
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        *self.client.lock().await = None;
+        Ok(())
+    }
+
+    async fn publish(&self, topic: &str, message: Message) -> Result<()> {
+        let payload = encode_message(&message)?;
+        self.client()
+            .await?
+            .publish(topic.to_owned(), bytes::Bytes::from(payload))
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
+    }
+
+    async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        let mut subscriber = self
+            .client()
+            .await?
+            .subscribe(topic.to_owned())
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        let topic_owned = topic.to_owned();
+        let task = tokio::spawn(async move {
+            while let Some(message) = subscriber.next().await {
+                let event = Event {
+                    id: micro_core::util::unique_id("nats"),
+                    topic: topic_owned.clone(),
+                    message: decode_message(&message.payload),
+                    timestamp: micro_core::util::unix_seconds(),
+                };
+                handler(event).await;
+            }
+        });
+        Ok(Box::new(NatsSubscriber {
+            topic: topic.to_owned(),
+            task,
+        }))
+    }
+
+    fn string(&self) -> String {
+        "nats".to_owned()
+    }
+}
+
+/// Registers the NATS driver with `micro_core::cmd`.
+pub fn register() {
+    micro_core::cmd::register_broker(
+        "nats",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            let address = config
+                .broker_address
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "nats://127.0.0.1:4222".to_owned());
+            Ok(Arc::new(NatsBroker::new(address)) as Arc<dyn Broker>)
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_roundtrip_keeps_headers_and_body() {
+        let mut message = Message {
+            body: bytes::Bytes::from_static(b"hello"),
+            ..Message::default()
+        };
+        message.header_set("Micro-Topic", "orders");
+        let encoded = encode_message(&message).expect("encode");
+        assert_eq!(decode_message(&encoded), message);
+    }
+}

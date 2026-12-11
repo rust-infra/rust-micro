@@ -1,0 +1,443 @@
+//! API gateway modes.
+//!
+//! The gateway exposes four path families:
+//!
+//! | path | mode |
+//! | :--- | :--- |
+//! | `POST /rpc/{service}/{endpoint}` | call an RPC endpoint |
+//! | `POST /api/{service}/{endpoint}` | API/RPC forwarding with an `X-Micro-Mode` marker |
+//! | `POST /event/{topic}` | publish a broker event |
+//! | `ANY /proxy/{service}/{*path}` | HTTP proxy to a discovered node |
+//!
+//! Service names are resolved through the same [`Registry`] used by the client,
+//! so gateway routes follow discovery updates without a static config.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    response::Response,
+    routing::{any, post},
+};
+
+use crate::{
+    broker::{Broker, Message},
+    client::Client,
+    codec::CONTENT_TYPE_JSON,
+    context::Context,
+    errors::Error,
+    registry::Registry,
+};
+
+/// API gateway configuration and dependencies.
+#[derive(Clone)]
+pub struct Gateway {
+    name: String,
+    registry: Arc<dyn Registry>,
+    client: Client,
+    broker: Arc<dyn Broker>,
+    http: reqwest::Client,
+}
+
+impl std::fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("api::Gateway")
+            .field("name", &self.name)
+            .field("registry", &self.registry.string())
+            .field("broker", &self.broker.string())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gateway {
+    /// Creates a gateway.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        registry: Arc<dyn Registry>,
+        client: Client,
+        broker: Arc<dyn Broker>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            registry,
+            client,
+            broker,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Gateway name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Builds the axum router.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/rpc/{service}/{endpoint}", post(rpc))
+            .route("/api/{service}/{endpoint}", post(api))
+            .route("/event/{topic}", post(event))
+            .route("/proxy/{service}/{*path}", any(proxy))
+            .with_state(self.clone())
+    }
+}
+
+async fn rpc(
+    State(gateway): State<Gateway>,
+    Path((service, endpoint)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward_rpc(&gateway, &service, &endpoint, &headers, body, false).await
+}
+
+async fn api(
+    State(gateway): State<Gateway>,
+    Path((service, endpoint)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward_rpc(&gateway, &service, &endpoint, &headers, body, true).await
+}
+
+async fn forward_rpc(
+    gateway: &Gateway,
+    service: &str,
+    endpoint: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    api_mode: bool,
+) -> Response {
+    let ctx = context_from_headers(headers);
+    let content_type = headers
+        .get("Content-Type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(CONTENT_TYPE_JSON);
+    match gateway
+        .client
+        .call_raw(&ctx, service, endpoint, body, content_type)
+        .await
+    {
+        Ok(body) => {
+            let mut response = response(StatusCode::OK, body);
+            if api_mode {
+                response
+                    .headers_mut()
+                    .insert("X-Micro-Mode", HeaderValue::from_static("api"));
+            }
+            response
+        }
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn event(
+    State(gateway): State<Gateway>,
+    Path(topic): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut message = Message {
+        body,
+        ..Message::default()
+    };
+    for (name, value) in &headers {
+        if let Ok(value) = value.to_str() {
+            message.header_set(name.as_str(), value);
+        }
+    }
+    match gateway.broker.publish(&topic, message).await {
+        Ok(()) => response(StatusCode::ACCEPTED, Bytes::new()),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn proxy(
+    State(gateway): State<Gateway>,
+    Path((service, path)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let record = match gateway.registry.get_service(&service).await {
+        Ok(record) => record,
+        Err(err) => return error_response(&err),
+    };
+    let Some(address) = record.address() else {
+        return error_response(&Error::not_found(
+            "go.micro.api",
+            format!("service {service} has no address"),
+        ));
+    };
+    let base = if address.starts_with("http://") || address.starts_with("https://") {
+        address.to_owned()
+    } else {
+        format!("http://{address}")
+    };
+    let url = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(err) => return error_response(&Error::bad_request("go.micro.api", err.to_string())),
+    };
+    let mut request = gateway.http.request(method, url).body(body);
+    for (name, value) in &headers {
+        if name == "host" || name == "content-length" {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            request = request.header(name.as_str(), value);
+        }
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status();
+            let headers = response.headers().clone();
+            match response.bytes().await {
+                Ok(body) => {
+                    let mut reply = response_with_status(status, body);
+                    *reply.headers_mut() = headers;
+                    reply
+                }
+                Err(err) => {
+                    error_response(&Error::service_unavailable("go.micro.api", err.to_string()))
+                }
+            }
+        }
+        Err(err) => error_response(&Error::service_unavailable("go.micro.api", err.to_string())),
+    }
+}
+
+fn context_from_headers(headers: &HeaderMap) -> Context {
+    let id = headers
+        .get("Micro-Id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+    let mut ctx = Context::new(id);
+    for (name, value) in headers {
+        if let Ok(value) = value.to_str() {
+            ctx.set_value(name.as_str(), value);
+        }
+    }
+    ctx
+}
+
+fn response(status: StatusCode, body: Bytes) -> Response {
+    response_with_status(status, body)
+}
+
+fn response_with_status(status: StatusCode, body: Bytes) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response
+}
+
+fn error_response(error: &Error) -> Response {
+    let status = u16::try_from(error.code)
+        .ok()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = response(status, Bytes::from(error.to_json()));
+    response
+        .headers_mut()
+        .insert("Content-Type", HeaderValue::from_static("application/json"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::to_bytes, http::Request};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::{
+        broker::memory::MemoryBroker,
+        registry::{Node, Service as ServiceRecord, memory::MemoryRegistry},
+        selector::RandomSelector,
+        server::{HandlerFunc, Options as ServerOptions, Server},
+        transport::memory::MemoryTransport,
+    };
+
+    fn gateway() -> Gateway {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let client = Client::new(
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport,
+        );
+        Gateway::new(
+            "api",
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            client,
+            Arc::new(MemoryBroker::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn rpc_mode_forwards_to_the_client() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("echo")
+        });
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+        );
+        let gateway = Gateway::new(
+            "api",
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            client,
+            Arc::new(MemoryBroker::new()),
+        );
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/rpc/echo/Echo.Call")
+                    .body(Body::from("hello"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+            Bytes::from("hello")
+        );
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn event_mode_publishes() {
+        let gateway = gateway();
+        let app = gateway.router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/event/orders")
+                    .body(Body::from("hello"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn proxy_reports_a_missing_service() {
+        let gateway = gateway();
+        let app = gateway.router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/proxy/missing/path")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_forwards_http() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let target = Router::new().route("/hello", axum::routing::get(|| async { "proxied" }));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, target).await;
+        });
+
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register(
+                ServiceRecord {
+                    name: "web-target".to_owned(),
+                    nodes: vec![Node {
+                        id: "web-target-1".to_owned(),
+                        address: address.to_string(),
+                        ..Node::default()
+                    }],
+                    ..ServiceRecord::default()
+                },
+                micro_core::registry::RegisterOptions::default(),
+            )
+            .await
+            .expect("register");
+        let transport = Arc::new(MemoryTransport::new());
+        let client = Client::new(
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport,
+        );
+        let gateway = Gateway::new(
+            "api",
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            client,
+            Arc::new(MemoryBroker::new()),
+        );
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/proxy/web-target/hello")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+            Bytes::from("proxied")
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn service_record_helper_is_available() {
+        let record = ServiceRecord {
+            name: "echo".to_owned(),
+            nodes: vec![Node {
+                address: "127.0.0.1:1".to_owned(),
+                ..Node::default()
+            }],
+            ..ServiceRecord::default()
+        };
+        assert_eq!(record.address(), Some("127.0.0.1:1"));
+    }
+}

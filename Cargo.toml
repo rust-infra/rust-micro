@@ -20,22 +20,36 @@ micro-macros = { path = "crates/micro-macros", version = "0.1.0" }
 micro-plugins = { path = "crates/micro-plugins", version = "0.1.0" }
 
 async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 bytes = "1.12"
+chrono = "0.4"
+etcd-client = "0.21"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 h2 = "0.4"
+hmac = "0.12"
 http = "1"
+lapin = "4"
 parking_lot = "0.12"
 prost = "0.14"
 quote = "1"
 proc-macro2 = "1"
 rand = "0.9"
+redis = { version = "1.8", features = ["aio", "tokio-comp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+rskafka = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "postgres", "mysql", "sqlite"] }
 syn = { version = "2", features = ["full"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
 uuid = { version = "1", features = ["v4"] }
@@ -80,6 +94,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+micro-build = { path = "crates/micro-build", version = "0.1.0" }
 
 [features]
 default = ["macros"]

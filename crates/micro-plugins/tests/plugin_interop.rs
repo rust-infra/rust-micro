@@ -1,0 +1,316 @@
+//! M5 infrastructure interoperability tests.
+//!
+//! Tests that need an external service are enabled by
+//! `MICRO_PLUGIN_INTEROP=1` and the URLs documented in
+//! `tests/plugin-interop/run.sh`. SQLite and the in-process gRPC transport run
+//! without infrastructure.
+
+#![cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "grpc",
+    feature = "kafka",
+    feature = "nats",
+    feature = "rabbitmq",
+    feature = "redis",
+    feature = "sql"
+))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+#[allow(dead_code)]
+fn enabled() -> bool {
+    std::env::var("MICRO_PLUGIN_INTEROP").is_ok()
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+#[allow(dead_code)]
+async fn receive<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .expect("timed out waiting for message")
+        .expect("subscription closed")
+}
+
+#[cfg(feature = "consul")]
+#[tokio::test]
+async fn consul_registry_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::{Endpoint, Node, RegisterOptions, Registry, Service};
+    use micro_plugins::consul::ConsulRegistry;
+
+    let registry = ConsulRegistry::new(&[env_or("MICRO_CONSUL_URL", "http://127.0.0.1:8500")]);
+    let service = Service {
+        name: "plugin-consul".to_owned(),
+        version: "v1".to_owned(),
+        endpoints: vec![Endpoint {
+            name: "Plugin.Check".to_owned(),
+            ..Endpoint::default()
+        }],
+        nodes: vec![Node {
+            id: format!("plugin-consul-{}", std::process::id()),
+            address: "127.0.0.1:19001".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    registry
+        .register(service.clone(), RegisterOptions::default())
+        .await
+        .expect("register");
+    let found = registry.get_service("plugin-consul").await.expect("get");
+    assert_eq!(found.nodes[0].address, "127.0.0.1:19001");
+    registry.deregister(service).await.expect("deregister");
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+async fn etcd_registry_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::{Node, RegisterOptions, Registry, Service};
+    use micro_plugins::etcd::EtcdRegistry;
+
+    let registry = EtcdRegistry::new(&[env_or("MICRO_ETCD_URL", "http://127.0.0.1:2379")]);
+    let service = Service {
+        name: "plugin-etcd".to_owned(),
+        version: "v1".to_owned(),
+        nodes: vec![Node {
+            id: format!("plugin-etcd-{}", std::process::id()),
+            address: "127.0.0.1:19002".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    registry
+        .register(service.clone(), RegisterOptions::default())
+        .await
+        .expect("register");
+    let found = registry.get_service("plugin-etcd").await.expect("get");
+    assert_eq!(found.nodes[0].address, "127.0.0.1:19002");
+    registry.deregister(service).await.expect("deregister");
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_broker_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::redis::RedisBroker;
+
+    let broker = RedisBroker::new(env_or("MICRO_REDIS_URL", "redis://127.0.0.1:6379"));
+    broker.connect().await.expect("connect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = broker
+        .subscribe(
+            "plugin-redis",
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    broker
+        .publish(
+            "plugin-redis",
+            Message {
+                body: bytes::Bytes::from_static(b"redis"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish");
+    assert_eq!(receive(&mut rx).await.body, "redis");
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_broker_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::nats::NatsBroker;
+
+    let broker = NatsBroker::new(env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222"));
+    broker.connect().await.expect("connect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = broker
+        .subscribe(
+            "plugin-nats",
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    broker
+        .publish(
+            "plugin-nats",
+            Message {
+                body: bytes::Bytes::from_static(b"nats"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish");
+    assert_eq!(receive(&mut rx).await.body, "nats");
+}
+
+#[cfg(feature = "rabbitmq")]
+#[tokio::test]
+async fn rabbitmq_broker_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::rabbitmq::RabbitBroker;
+
+    let broker = RabbitBroker::new(env_or(
+        "MICRO_RABBIT_URL",
+        "amqp://guest:guest@127.0.0.1:5672/%2f",
+    ));
+    broker.connect().await.expect("connect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = broker
+        .subscribe(
+            "plugin-rabbit",
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    broker
+        .publish(
+            "plugin-rabbit",
+            Message {
+                body: bytes::Bytes::from_static(b"rabbit"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish");
+    assert_eq!(receive(&mut rx).await.body, "rabbit");
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn kafka_broker_roundtrip() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::kafka::KafkaBroker;
+
+    let broker = KafkaBroker::new(&[env_or("MICRO_KAFKA_URL", "127.0.0.1:9092")]);
+    broker.connect().await.expect("connect");
+    let topic = format!("plugin-kafka-{}", std::process::id());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = broker
+        .subscribe(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"kafka"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish");
+    assert_eq!(receive(&mut rx).await.body, "kafka");
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn sql_store_roundtrip() {
+    use micro_core::store::{Record, Store, WriteOptions};
+    use micro_plugins::sql::SqlStore;
+
+    let urls = vec![
+        "sqlite::memory:".to_owned(),
+        env_or("MICRO_POSTGRES_URL", ""),
+        env_or("MICRO_MYSQL_URL", ""),
+    ];
+    for url in urls.into_iter().filter(|url| !url.is_empty()) {
+        let store = SqlStore::new(&url);
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "plugin/sql".to_owned(),
+                    value: b"sql".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+        assert_eq!(
+            store
+                .read("plugin/sql")
+                .await
+                .expect("read")
+                .expect("record")
+                .value,
+            b"sql"
+        );
+        store.delete("plugin/sql").await.expect("delete");
+    }
+}
+
+#[cfg(feature = "grpc")]
+#[tokio::test]
+async fn grpc_transport_roundtrip() {
+    use micro_core::transport::{Message, Transport};
+    use micro_plugins::grpc::GrpcTransport;
+
+    let transport = GrpcTransport::new();
+    let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
+    let address = listener.addr().to_string();
+    let mut client = transport.dial(&address).await.expect("dial");
+    let mut request = Message {
+        body: bytes::Bytes::from_static(b"grpc"),
+        ..Message::default()
+    };
+    request.header_set("X-Test", "1");
+    client.send(request.clone()).await.expect("send");
+
+    let mut server = listener.accept().await.expect("accept");
+    let received = server.recv().await.expect("recv");
+    assert_eq!(received, request);
+    server.send(received).await.expect("send back");
+    assert_eq!(client.recv().await.expect("client recv"), request);
+    client.close().await.expect("close");
+    listener.close().await.expect("listener close");
+}

@@ -1,0 +1,146 @@
+//! Redis pub/sub broker driver.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::StreamExt as _;
+use micro_core::{
+    broker::{Broker, Event, Handler, Message, Subscriber},
+    errors::{Error, Result},
+};
+use redis::AsyncCommands as _;
+use tokio::{sync::Mutex, task::JoinHandle};
+
+/// Redis broker.
+pub struct RedisBroker {
+    url: String,
+    connection: Mutex<Option<redis::aio::MultiplexedConnection>>,
+}
+
+impl std::fmt::Debug for RedisBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisBroker")
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+impl RedisBroker {
+    /// Creates a broker for a Redis URL (default `redis://127.0.0.1:6379`).
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            url: if url.is_empty() {
+                "redis://127.0.0.1:6379".to_owned()
+            } else {
+                url
+            },
+            connection: Mutex::new(None),
+        }
+    }
+
+    async fn connection(&self) -> Result<redis::aio::MultiplexedConnection> {
+        let mut connection = self.connection.lock().await;
+        if let Some(connection) = connection.as_ref() {
+            return Ok(connection.clone());
+        }
+        let client = redis::Client::open(self.url.as_str())
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        let connected = client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        *connection = Some(connected.clone());
+        Ok(connected)
+    }
+}
+
+struct RedisSubscriber {
+    topic: String,
+    task: JoinHandle<()>,
+}
+
+#[async_trait]
+impl Subscriber for RedisSubscriber {
+    fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    async fn unsubscribe(&self) -> Result<()> {
+        self.task.abort();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Broker for RedisBroker {
+    async fn connect(&self) -> Result<()> {
+        let _ = self.connection().await?;
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        *self.connection.lock().await = None;
+        Ok(())
+    }
+
+    async fn publish(&self, topic: &str, message: Message) -> Result<()> {
+        let payload = crate::wire::encode(&message)?;
+        let mut connection = self.connection().await?;
+        let _: i64 = connection
+            .publish(topic, payload)
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        Ok(())
+    }
+
+    async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        let client = redis::Client::open(self.url.as_str())
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        let mut pubsub = client
+            .get_async_pubsub()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        pubsub
+            .subscribe(topic)
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+        let topic_owned = topic.to_owned();
+        let mut stream = pubsub.into_on_message();
+        let task = tokio::spawn(async move {
+            while let Some(message) = stream.next().await {
+                let event = Event {
+                    id: micro_core::util::unique_id("redis"),
+                    topic: topic_owned.clone(),
+                    message: crate::wire::decode(message.get_payload_bytes()),
+                    timestamp: micro_core::util::unix_seconds(),
+                };
+                handler(event).await;
+            }
+        });
+        Ok(Box::new(RedisSubscriber {
+            topic: topic.to_owned(),
+            task,
+        }))
+    }
+
+    fn string(&self) -> String {
+        "redis".to_owned()
+    }
+}
+
+/// Registers the Redis driver with `micro_core::cmd`.
+pub fn register() {
+    micro_core::cmd::register_broker(
+        "redis",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            let address = config
+                .broker_address
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "redis://127.0.0.1:6379".to_owned());
+            Ok(Arc::new(RedisBroker::new(address)) as Arc<dyn Broker>)
+        }),
+    );
+}

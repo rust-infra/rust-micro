@@ -59,6 +59,19 @@ impl Greeter {
     }
 }
 
+#[derive(Default)]
+struct ServiceGreeter;
+
+#[rust_micro::service(name = "service-greeter")]
+impl ServiceGreeter {
+    pub async fn hello(&self, _ctx: Context, req: HelloRequest) -> Result<HelloResponse> {
+        Ok(HelloResponse {
+            greeting: format!("service {}", req.name),
+            trace_id: String::new(),
+        })
+    }
+}
+
 fn wire() -> (Arc<MemoryRegistry>, Arc<MemoryTransport>) {
     (
         Arc::new(MemoryRegistry::new()),
@@ -231,4 +244,32 @@ async fn unknown_endpoint_is_a_404() {
     assert_eq!(error.code, 404);
 
     service.stop().await.expect("stop");
+}
+
+#[test]
+fn macro_exposes_endpoint_schemas() {
+    let schemas = Greeter::endpoint_schemas();
+    assert_eq!(schemas.len(), 3);
+    let hello = schemas
+        .iter()
+        .find(|endpoint| endpoint.name == "Greeter.Hello")
+        .expect("hello schema");
+    assert!(hello.request.is_some());
+    assert!(hello.response.is_some());
+}
+
+#[test]
+fn service_macro_builds_a_service() {
+    let service = ServiceGreeter::service_builder()
+        .registry(Arc::new(MemoryRegistry::new()))
+        .transport(Arc::new(MemoryTransport::new()))
+        .build()
+        .expect("service");
+    assert_eq!(service.name(), "service-greeter");
+    assert!(
+        service
+            .server()
+            .endpoints()
+            .contains(&"ServiceGreeter.Hello".to_owned())
+    );
 }

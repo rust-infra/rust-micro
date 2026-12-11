@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     broker::Broker,
-    client::{Client, Options as ClientOptions},
+    client::{CallWrapper, Client, Options as ClientOptions, StreamWrapper},
     cmd::Config,
     errors::{Error, Result},
     registry::Registry,
@@ -348,6 +348,8 @@ pub struct Builder {
     wrappers: Vec<HandlerWrapper>,
     config: Option<Config>,
     client_options: ClientOptions,
+    call_wrappers: Vec<CallWrapper>,
+    stream_wrappers: Vec<StreamWrapper>,
 }
 
 impl Default for Builder {
@@ -366,6 +368,8 @@ impl Default for Builder {
             wrappers: Vec::new(),
             config: None,
             client_options: ClientOptions::default(),
+            call_wrappers: Vec::new(),
+            stream_wrappers: Vec::new(),
         }
     }
 }
@@ -473,6 +477,20 @@ impl Builder {
         self
     }
 
+    /// Adds a unary-call middleware.
+    #[must_use]
+    pub fn wrap_call(mut self, wrapper: CallWrapper) -> Self {
+        self.call_wrappers.push(wrapper);
+        self
+    }
+
+    /// Adds a stream-open middleware.
+    #[must_use]
+    pub fn wrap_stream(mut self, wrapper: StreamWrapper) -> Self {
+        self.stream_wrappers.push(wrapper);
+        self
+    }
+
     /// Builds the service.
     ///
     /// # Errors
@@ -532,8 +550,14 @@ impl Builder {
         }
 
         let selector: Arc<dyn Selector> = self.selector.unwrap_or_else(|| Arc::new(RandomSelector));
-        let client = Client::new(Arc::clone(&registry), selector, Arc::clone(&transport))
+        let mut client = Client::new(Arc::clone(&registry), selector, Arc::clone(&transport))
             .with_options(self.client_options);
+        for wrapper in self.call_wrappers {
+            client = client.with_call_wrapper(wrapper);
+        }
+        for wrapper in self.stream_wrappers {
+            client = client.with_stream_wrapper(wrapper);
+        }
 
         Ok(Service {
             id,

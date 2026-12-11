@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "build.rs helper that generates rust-micro service bindings from .proto files"
+description = "build.rs helper that generates rust-micro service bindings from .proto files (prost + vendored protoc)"
 
 [dependencies]
 micro-core.workspace = true
+prost.workspace = true
+prost-types = "0.14"
+protoc-bin-vendored = "3.3"
+prost-build = { version = "0.14", default-features = false }
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,243 @@
+//! etcd registry driver.
+//!
+//! Keys live under `/micro/registry/<service>/<node>` and values are the same
+//! `registry.Service` JSON used by the Go plugin.
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use etcd_client::{Client, GetOptions, PutOptions};
+use micro_core::{
+    errors::{Error, Result},
+    registry::{Event, EventType, RegisterOptions, Registry, Service, WatchOptions, Watcher},
+};
+use tokio::sync::Mutex;
+
+const PREFIX: &str = "/micro/registry/";
+
+/// etcd registry.
+pub struct EtcdRegistry {
+    endpoints: Vec<String>,
+    client: Mutex<Option<Client>>,
+}
+
+impl std::fmt::Debug for EtcdRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EtcdRegistry")
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
+}
+
+impl EtcdRegistry {
+    /// Creates a registry from etcd endpoints (default `127.0.0.1:2379`).
+    #[must_use]
+    pub fn new(endpoints: &[String]) -> Self {
+        Self {
+            endpoints: if endpoints.is_empty() {
+                vec!["127.0.0.1:2379".to_owned()]
+            } else {
+                endpoints
+                    .iter()
+                    .map(|endpoint| {
+                        endpoint
+                            .trim_start_matches("http://")
+                            .trim_start_matches("https://")
+                            .to_owned()
+                    })
+                    .collect()
+            },
+            client: Mutex::new(None),
+        }
+    }
+
+    async fn client(&self) -> Result<Client> {
+        let mut client = self.client.lock().await;
+        if let Some(client) = client.as_ref() {
+            return Ok(client.clone());
+        }
+        let connected = Client::connect(self.endpoints.clone(), None)
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
+        *client = Some(connected.clone());
+        Ok(connected)
+    }
+}
+
+fn node_path(service: &str, id: &str) -> String {
+    format!(
+        "{PREFIX}{}/{}",
+        service.replace('/', "-"),
+        id.replace('/', "-")
+    )
+}
+
+fn service_path(service: &str) -> String {
+    format!("{PREFIX}{}/", service.replace('/', "-"))
+}
+
+#[async_trait]
+impl Registry for EtcdRegistry {
+    async fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
+        let mut client = self.client().await?;
+        let encoded = serde_json::to_vec(&service).map_err(|err| {
+            Error::internal_server_error("go.micro.registry.etcd", err.to_string())
+        })?;
+        for node in &service.nodes {
+            let mut put = PutOptions::new();
+            if opts.ttl > 0 {
+                let lease = client
+                    .lease_grant(i64::try_from(opts.ttl).unwrap_or(i64::MAX), None)
+                    .await
+                    .map_err(|err| {
+                        Error::service_unavailable("go.micro.registry.etcd", err.to_string())
+                    })?;
+                put = put.with_lease(lease.id());
+            }
+            client
+                .put(
+                    node_path(&service.name, &node.id),
+                    encoded.clone(),
+                    Some(put),
+                )
+                .await
+                .map_err(|err| {
+                    Error::service_unavailable("go.micro.registry.etcd", err.to_string())
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn deregister(&self, service: Service) -> Result<()> {
+        let mut client = self.client().await?;
+        for node in &service.nodes {
+            client
+                .delete(node_path(&service.name, &node.id), None)
+                .await
+                .map_err(|err| {
+                    Error::service_unavailable("go.micro.registry.etcd", err.to_string())
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn get_service(&self, name: &str) -> Result<Service> {
+        let mut client = self.client().await?;
+        let response = client
+            .get(service_path(name), Some(GetOptions::new().with_prefix()))
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
+        let mut services: BTreeMap<String, Service> = BTreeMap::new();
+        for value in response.kvs() {
+            if let Ok(service) = serde_json::from_slice::<Service>(value.value()) {
+                let entry = services
+                    .entry(service.version.clone())
+                    .or_insert_with(|| Service {
+                        name: service.name.clone(),
+                        version: service.version.clone(),
+                        metadata: service.metadata.clone(),
+                        endpoints: service.endpoints.clone(),
+                        nodes: Vec::new(),
+                    });
+                entry.nodes.extend(service.nodes);
+            }
+        }
+        services.into_values().next().ok_or_else(|| {
+            Error::not_found(
+                "go.micro.registry.etcd",
+                format!("service {name} not found"),
+            )
+        })
+    }
+
+    async fn list_services(&self) -> Result<Vec<Service>> {
+        let mut client = self.client().await?;
+        let response = client
+            .get(PREFIX, Some(GetOptions::new().with_prefix()))
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
+        let mut services: BTreeMap<String, Service> = BTreeMap::new();
+        for value in response.kvs() {
+            if let Ok(service) = serde_json::from_slice::<Service>(value.value()) {
+                services
+                    .entry(format!("{}@{}", service.name, service.version))
+                    .or_insert(service);
+            }
+        }
+        Ok(services.into_values().collect())
+    }
+
+    async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
+        Ok(Box::new(EtcdWatcher {
+            registry: Arc::new(Self::new(&self.endpoints)),
+            service: opts.service,
+            last: Mutex::new(None),
+        }))
+    }
+
+    fn string(&self) -> String {
+        "etcd".to_owned()
+    }
+}
+
+struct EtcdWatcher {
+    registry: Arc<EtcdRegistry>,
+    service: String,
+    last: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl Watcher for EtcdWatcher {
+    async fn next(&mut self) -> Result<Option<Event>> {
+        loop {
+            let current = self.registry.get_service(&self.service).await?;
+            let encoded = serde_json::to_string(&current).map_err(|err| {
+                Error::internal_server_error("go.micro.registry.etcd", err.to_string())
+            })?;
+            let mut last = self.last.lock().await;
+            if last.as_deref() != Some(encoded.as_str()) {
+                *last = Some(encoded);
+                return Ok(Some(Event {
+                    id: micro_core::util::unique_id("etcd"),
+                    kind: EventType::Update,
+                    timestamp: micro_core::util::unix_seconds(),
+                    service: Some(current),
+                }));
+            }
+            drop(last);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Registers the etcd driver with `micro_core::cmd`.
+pub fn register() {
+    micro_core::cmd::register_registry(
+        "etcd",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            Ok(Arc::new(EtcdRegistry::new(&config.registry_address)) as Arc<dyn Registry>)
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_stable() {
+        assert_eq!(
+            node_path("greeter", "node-1"),
+            "/micro/registry/greeter/node-1"
+        );
+        assert_eq!(service_path("greeter"), "/micro/registry/greeter/");
+    }
+}

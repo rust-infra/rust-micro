@@ -13,8 +13,10 @@ use parking_lot::RwLock;
 
 use crate::{
     broker::Broker,
+    cache::{Cache, MemoryCache},
     errors::{Error, Result},
     registry::Registry,
+    store::{MemoryStore, Store},
     transport::Transport,
 };
 
@@ -24,6 +26,10 @@ pub type RegistryFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Registry>> + Se
 pub type BrokerFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Broker>> + Send + Sync>;
 /// Factory for a named transport driver.
 pub type TransportFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Transport>> + Send + Sync>;
+/// Factory for a named store driver.
+pub type StoreFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Store>> + Send + Sync>;
+/// Factory for a named cache driver.
+pub type CacheFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Cache>> + Send + Sync>;
 
 fn registry_factories() -> &'static RwLock<BTreeMap<String, RegistryFactory>> {
     static FACTORIES: OnceLock<RwLock<BTreeMap<String, RegistryFactory>>> = OnceLock::new();
@@ -37,6 +43,16 @@ fn broker_factories() -> &'static RwLock<BTreeMap<String, BrokerFactory>> {
 
 fn transport_factories() -> &'static RwLock<BTreeMap<String, TransportFactory>> {
     static FACTORIES: OnceLock<RwLock<BTreeMap<String, TransportFactory>>> = OnceLock::new();
+    FACTORIES.get_or_init(RwLock::default)
+}
+
+fn store_factories() -> &'static RwLock<BTreeMap<String, StoreFactory>> {
+    static FACTORIES: OnceLock<RwLock<BTreeMap<String, StoreFactory>>> = OnceLock::new();
+    FACTORIES.get_or_init(RwLock::default)
+}
+
+fn cache_factories() -> &'static RwLock<BTreeMap<String, CacheFactory>> {
+    static FACTORIES: OnceLock<RwLock<BTreeMap<String, CacheFactory>>> = OnceLock::new();
     FACTORIES.get_or_init(RwLock::default)
 }
 
@@ -59,10 +75,32 @@ pub fn register_transport(name: &str, factory: TransportFactory) {
         .insert(name.to_owned(), factory);
 }
 
+/// Registers an external store driver.
+pub fn register_store(name: &str, factory: StoreFactory) {
+    store_factories().write().insert(name.to_owned(), factory);
+}
+
+/// Registers an external cache driver.
+pub fn register_cache(name: &str, factory: CacheFactory) {
+    cache_factories().write().insert(name.to_owned(), factory);
+}
+
 /// Names of every registered driver, for `micro` CLI help output.
 #[must_use]
 pub fn registered_registries() -> Vec<String> {
     registry_factories().read().keys().cloned().collect()
+}
+
+/// Names of every registered store driver.
+#[must_use]
+pub fn registered_stores() -> Vec<String> {
+    store_factories().read().keys().cloned().collect()
+}
+
+/// Names of every registered cache driver.
+#[must_use]
+pub fn registered_caches() -> Vec<String> {
+    cache_factories().read().keys().cloned().collect()
 }
 
 /// Resolved configuration.
@@ -88,6 +126,14 @@ pub struct Config {
     pub server_advertise: String,
     /// Log filter.
     pub log_level: String,
+    /// Store driver name.
+    pub store: String,
+    /// Store addresses/paths.
+    pub store_address: Vec<String>,
+    /// Cache driver name.
+    pub cache: String,
+    /// Cache addresses/paths.
+    pub cache_address: Vec<String>,
     /// Service metadata from `--metadata` / `MICRO_METADATA`.
     pub metadata: BTreeMap<String, String>,
 }
@@ -105,6 +151,10 @@ impl Default for Config {
             server_address: ":0".to_owned(),
             server_advertise: String::new(),
             log_level: "info".to_owned(),
+            store: "memory".to_owned(),
+            store_address: Vec::new(),
+            cache: "memory".to_owned(),
+            cache_address: Vec::new(),
             metadata: BTreeMap::new(),
         }
     }
@@ -199,6 +249,10 @@ impl Config {
             "server_address" => self.server_address = value.to_owned(),
             "server_advertise" => self.server_advertise = value.to_owned(),
             "log_level" => self.log_level = value.to_owned(),
+            "store" => self.store = value.to_owned(),
+            "store_address" => self.store_address = split_addresses(value),
+            "cache" => self.cache = value.to_owned(),
+            "cache_address" => self.cache_address = split_addresses(value),
             "metadata" => {
                 for pair in value.split(',') {
                     if let Some((key, value)) = pair.split_once('=') {
@@ -285,6 +339,52 @@ impl Config {
             other => Err(Error::bad_request(
                 "go.micro.cmd",
                 format!("unknown transport {other}"),
+            )),
+        }
+    }
+
+    /// Builds the configured store.
+    ///
+    /// # Errors
+    /// Fails for an unknown driver name.
+    pub fn build_store(&self) -> Result<Arc<dyn Store>> {
+        if let Some(factory) = store_factories().read().get(&self.store).cloned() {
+            return factory(self);
+        }
+        match self.store.as_str() {
+            "memory" => Ok(Arc::new(MemoryStore::new())),
+            "file" => Ok(Arc::new(crate::store::FileStore::new(
+                self.store_address
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "micro-store.json".to_owned()),
+            ))),
+            other => Err(Error::bad_request(
+                "go.micro.cmd",
+                format!("unknown store {other}"),
+            )),
+        }
+    }
+
+    /// Builds the configured cache.
+    ///
+    /// # Errors
+    /// Fails for an unknown driver name.
+    pub fn build_cache(&self) -> Result<Arc<dyn Cache>> {
+        if let Some(factory) = cache_factories().read().get(&self.cache).cloned() {
+            return factory(self);
+        }
+        match self.cache.as_str() {
+            "memory" => Ok(Arc::new(MemoryCache::new())),
+            "file" => Ok(Arc::new(crate::cache::FileCache::new(
+                self.cache_address
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "micro-cache.json".to_owned()),
+            ))),
+            other => Err(Error::bad_request(
+                "go.micro.cmd",
+                format!("unknown cache {other}"),
             )),
         }
     }

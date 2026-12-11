@@ -32,15 +32,66 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
-use syn::{FnArg, ImplItem, ImplItemFn, ItemImpl, ReturnType, Type, parse_macro_input};
+use syn::{
+    Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, Lit, Meta, ReturnType, Type, parse_macro_input,
+};
 
 /// See the crate documentation.
 #[proc_macro_attribute]
 pub fn handler(_attributes: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemImpl);
-    match expand(item) {
+    match expand(item, None) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Like [`handler`], and additionally generates a `service_builder()` helper.
+///
+/// The optional attribute is a service name literal:
+///
+/// ```ignore
+/// #[micro::service(name = "greeter")]
+/// impl Greeter { ... }
+/// ```
+///
+/// Without a name, the Rust type name is used.
+#[proc_macro_attribute]
+pub fn service(attributes: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemImpl);
+    let name = match parse_service_name(attributes) {
+        Ok(name) => name,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    match expand(item, name) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+fn parse_service_name(attributes: TokenStream) -> syn::Result<Option<String>> {
+    if attributes.is_empty() {
+        return Ok(None);
+    }
+    let meta: Meta = syn::parse(attributes)?;
+    match meta {
+        Meta::NameValue(value) if value.path.is_ident("name") => match value.value {
+            Expr::Lit(lit) => match lit.lit {
+                Lit::Str(name) => Ok(Some(name.value())),
+                _ => Err(syn::Error::new_spanned(
+                    lit,
+                    "#[service(name = ...)] requires a string literal",
+                )),
+            },
+            other => Err(syn::Error::new_spanned(
+                other,
+                "#[service(name = ...)] requires a string literal",
+            )),
+        },
+        other => Err(syn::Error::new_spanned(
+            other,
+            "#[service] accepts only `name = \"...\"`",
+        )),
     }
 }
 
@@ -79,6 +130,7 @@ struct Method {
     endpoint: String,
     handler_type: syn::Ident,
     request: Type,
+    response: Option<Type>,
     takes_context: bool,
 }
 
@@ -120,15 +172,15 @@ fn parse_method(config_type: &syn::Ident, item: &ImplItemFn) -> syn::Result<Opti
         syn::Error::new_spanned(&item.sig, "#[handler] methods need a request argument")
     })?;
 
-    match &item.sig.output {
+    let response = match &item.sig.output {
         ReturnType::Default => {
             return Err(syn::Error::new_spanned(
                 &item.sig.output,
                 "#[handler] methods must return `Result<T>`",
             ));
         }
-        ReturnType::Type(_, _) => {}
-    }
+        ReturnType::Type(_, ty) => result_type(ty),
+    };
 
     let method_name = item.sig.ident.to_string();
     let endpoint = format!("{config_type}.{}", camel_case(&method_name));
@@ -139,11 +191,29 @@ fn parse_method(config_type: &syn::Ident, item: &ImplItemFn) -> syn::Result<Opti
         endpoint,
         handler_type,
         request,
+        response,
         takes_context,
     }))
 }
 
-fn expand(item: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
+fn result_type(ty: &Type) -> Option<Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Result" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    arguments.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty.clone()),
+        _ => None,
+    })
+}
+
+fn expand(item: ItemImpl, service_name: Option<String>) -> syn::Result<proc_macro2::TokenStream> {
     if item.trait_.is_some() {
         return Err(syn::Error::new_spanned(
             &item,
@@ -186,6 +256,32 @@ fn expand(item: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
 
     let handler_types: Vec<_> = methods.iter().map(|method| &method.handler_type).collect();
     let endpoints: Vec<_> = methods.iter().map(|method| &method.endpoint).collect();
+    let endpoint_schemas = methods.iter().map(|method| {
+        let endpoint = &method.endpoint;
+        let request = &method.request;
+        let response = method.response.as_ref().map_or_else(
+            || quote! { ::core::option::Option::None },
+            |response| {
+                quote! {
+                    ::core::option::Option::Some(::rust_micro::registry::Value::new(
+                        ::core::any::type_name::<#response>(),
+                        ::core::any::type_name::<#response>(),
+                    ))
+                }
+            },
+        );
+        quote! {
+            ::rust_micro::registry::Endpoint {
+                name: #endpoint.to_owned(),
+                request: ::core::option::Option::Some(::rust_micro::registry::Value::new(
+                    ::core::any::type_name::<#request>(),
+                    ::core::any::type_name::<#request>(),
+                )),
+                response: #response,
+                metadata: ::std::collections::BTreeMap::new(),
+            }
+        }
+    });
 
     let definitions = methods.iter().map(|method| {
         let handler_type = &method.handler_type;
@@ -231,6 +327,26 @@ fn expand(item: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
 
+    let service_builder = service_name.map(|name| {
+        let handlers = methods.iter().map(|method| {
+            let handler_type = &method.handler_type;
+            quote! {
+                .handle(::std::sync::Arc::new(#handler_type))
+            }
+        });
+        quote! {
+            impl #self_ty {
+                /// Builds a service with every generated handler installed.
+                #[must_use]
+                pub fn service_builder() -> ::rust_micro::service::Builder {
+                    ::rust_micro::service::Service::builder()
+                        .name(#name)
+                        #(#handlers)*
+                }
+            }
+        }
+    });
+
     Ok(quote! {
         #item
 
@@ -251,6 +367,12 @@ fn expand(item: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
                 ::std::vec![#(#endpoints),*]
             }
 
+            /// Registry endpoint schemas generated for this type.
+            #[must_use]
+            pub fn endpoint_schemas() -> ::std::vec::Vec<::rust_micro::registry::Endpoint> {
+                ::std::vec![#(#endpoint_schemas),*]
+            }
+
             /// Installs every handler on `server`.
             ///
             /// # Errors
@@ -264,5 +386,7 @@ fn expand(item: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
                 Ok(())
             }
         }
+
+        #service_builder
     })
 }

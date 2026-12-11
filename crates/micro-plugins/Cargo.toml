@@ -7,19 +7,46 @@ license.workspace = true
 description = "External infrastructure drivers for rust-micro (gRPC, etcd, consul, NATS, Redis, MQ, SQL)"
 
 [dependencies]
+async-nats = { version = "0.53", optional = true }
+async-trait.workspace = true
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+etcd-client = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+lapin = { workspace = true, optional = true }
 micro-core.workspace = true
+prost = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rskafka = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tokio-util = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
+
+[build-dependencies]
+prost-build = { version = "0.14", default-features = false }
+protoc-bin-vendored = "3.3"
+tonic-prost-build = "0.14"
 
 [lints]
 workspace = true
 
 [features]
 default = []
-grpc = []
-etcd = []
-consul = []
-nats = []
-redis = []
-rabbitmq = []
-kafka = []
-sql = []
+grpc = ["dep:prost", "dep:tokio", "dep:tokio-stream", "dep:tokio-util", "dep:tonic", "dep:tonic-prost"]
+etcd = ["dep:etcd-client", "dep:tokio"]
+consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
+nats = ["dep:async-nats", "dep:base64", "dep:bytes", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio"]
+redis = ["dep:base64", "dep:bytes", "dep:futures-util", "dep:redis", "dep:serde", "dep:serde_json", "dep:tokio"]
+rabbitmq = ["dep:base64", "dep:bytes", "dep:futures-util", "dep:lapin", "dep:serde", "dep:serde_json", "dep:tokio"]
+kafka = ["dep:base64", "dep:bytes", "dep:chrono", "dep:futures-util", "dep:rskafka", "dep:serde", "dep:serde_json", "dep:tokio"]
+sql = ["dep:base64", "dep:sqlx", "dep:tokio"]

@@ -27,16 +27,21 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+extern crate self as rust_micro;
+
 /// The kernel, for code that wants to be explicit about the split.
 pub use micro_core as core;
 pub use micro_core::{
-    Context, Error, Result, async_trait, auth, broker, bytes, cache, cmd, codec, config, context,
-    debug, errors, events, logger, metadata, registry, selector, server, service, store, transport,
-    util,
+    Context, Error, Result, api, async_trait, auth, broker, bytes, cache, cmd, codec, config,
+    context, debug, errors, events, logger, metadata, registry, selector, server, service, store,
+    transport, util, web,
 };
 /// `#[micro::handler]`; use as `#[rust_micro::handler]`.
 #[cfg(feature = "macros")]
 pub use micro_macros::handler;
+/// `#[micro::service]`; generates handlers plus `service_builder()`.
+#[cfg(feature = "macros")]
+pub use micro_macros::service;
 
 /// Everything a service needs in scope.
 pub mod prelude {
@@ -56,3 +61,42 @@ pub mod prelude {
 // `client` lives inside `server`'s sibling module in the kernel; re-export it at
 // the facade so `rust_micro::client::Client` matches the Go import path.
 pub use micro_core::client;
+
+#[cfg(test)]
+#[allow(missing_docs, dead_code, clippy::all)]
+mod generated_proto {
+    include!(concat!(env!("OUT_DIR"), "/rust_micro.rs"));
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod generated_proto_tests {
+    use super::{
+        Context, Result, async_trait,
+        generated_proto::services::{GreeterService, register_greeter},
+    };
+    use crate::server::{Options, Server};
+
+    #[derive(Default)]
+    struct TestGreeter;
+
+    #[async_trait::async_trait]
+    impl GreeterService for TestGreeter {
+        async fn hello(
+            &self,
+            _ctx: Context,
+            request: super::generated_proto::rust_micro::fixture::HelloRequest,
+        ) -> Result<super::generated_proto::rust_micro::fixture::HelloResponse> {
+            Ok(super::generated_proto::rust_micro::fixture::HelloResponse {
+                greeting: format!("hello {}", request.name),
+            })
+        }
+    }
+
+    #[test]
+    fn generated_handlers_register_on_a_server() {
+        let server = Server::new(Options::new("generated"));
+        register_greeter(&server, std::sync::Arc::new(TestGreeter)).expect("register");
+        assert!(server.endpoints().contains(&"Greeter.Hello".to_owned()));
+    }
+}

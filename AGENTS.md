@@ -26,11 +26,12 @@ update the affected docs in the same change.
 | --- | --- |
 | `src/` | `rust-micro` facade; keep module paths aligned with `go-micro` |
 | `crates/micro-core/` | kernel: registry, transport, broker, client, server, service |
-| `crates/micro-macros/` | `#[handler]` macro |
+| `crates/micro-macros/` | `#[handler]` / `#[service]` macros |
 | `crates/micro-build/` | `.proto` codegen |
 | `crates/micro-plugins/` | external drivers |
 | `crates/micro-cli/` | `micro` binary |
 | `tests/go-interop/` | strict Go/Rust interoperability matrix |
+| `tests/plugin-interop/` | Docker-backed M5 driver matrix |
 
 ## Commands
 
@@ -41,6 +42,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./tests/go-interop/run.sh
+./tests/plugin-interop/run.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
@@ -48,6 +50,11 @@ The interop gate needs Go and a multicast-capable IPv4 interface. It defaults to
 `en0`; override with `INTEROP_MDNS_INTERFACE`. The gate is fail-closed: skips,
 timeouts, and missing multicast support are failures, not acceptable results.
 It writes the git-ignored `tests/go-interop/interop-report.json`.
+
+The plugin matrix starts `docker-compose.yml` and runs the M5 backends. Some
+drivers compile protobuf definitions (notably `etcd-client`); set `PROTOC` to
+the vendored `protoc-bin-vendored` binary when building with `--all-features`.
+`tests/plugin-interop/run.sh` does this automatically.
 
 This checkout may use a local, git-ignored `.cargo/config.toml` and `.vendor/`
 for offline builds. Never commit those paths or edit `.vendor/`; reproduce the

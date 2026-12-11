@@ -1,0 +1,432 @@
+//! Consul registry driver.
+//!
+//! Tags use the same `v-`, `e-`, and `t-` zlib/hex encoding as
+//! `go-micro`'s Consul plugin, so Go and Rust nodes read each other's records.
+
+use std::{collections::BTreeMap, io::Write as _, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use flate2::{Compression, write::ZlibEncoder};
+use micro_core::{
+    errors::{Error, Result},
+    registry::{
+        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+    },
+};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+/// Consul registry.
+pub struct ConsulRegistry {
+    base: String,
+    client: reqwest::Client,
+}
+
+impl std::fmt::Debug for ConsulRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsulRegistry")
+            .field("base", &self.base)
+            .finish()
+    }
+}
+
+impl ConsulRegistry {
+    /// Creates a registry from `addresses` (default `http://127.0.0.1:8500`).
+    #[must_use]
+    pub fn new(addresses: &[String]) -> Self {
+        let base = addresses.first().map_or_else(
+            || "http://127.0.0.1:8500".to_owned(),
+            |address| {
+                if address.starts_with("http://") || address.starts_with("https://") {
+                    address.clone()
+                } else {
+                    format!("http://{address}")
+                }
+            },
+        );
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Base HTTP URL.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    async fn get_health(&self, name: &str) -> Result<Vec<HealthEntry>> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/v1/health/service/{name}?passing=true",
+                self.base
+            ))
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if !response.status().is_success() {
+            return Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("consul returned {}", response.status()),
+            ));
+        }
+        response
+            .json()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.registry.consul", err.to_string()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthEntry {
+    #[serde(rename = "Service")]
+    service: ConsulService,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsulService {
+    #[serde(rename = "ID", default)]
+    id: String,
+    #[serde(rename = "Service", default)]
+    name: String,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
+    #[serde(rename = "Address", default)]
+    address: String,
+    #[serde(rename = "Port", default)]
+    port: u16,
+    #[serde(rename = "Meta", default)]
+    meta: BTreeMap<String, String>,
+}
+
+#[async_trait]
+impl Registry for ConsulRegistry {
+    async fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
+        let node = service.nodes.first().ok_or_else(|| {
+            Error::bad_request("go.micro.registry.consul", "service has no nodes")
+        })?;
+        let (host, port) = split_host_port(&node.address);
+        let mut tags = encode_metadata(&node.metadata);
+        tags.extend(encode_endpoints(&service.endpoints));
+        tags.extend(encode_version(&service.version));
+        let check = (opts.ttl > 0).then(|| {
+            serde_json::json!({
+                "TTL": format!("{}s", opts.ttl),
+                "DeregisterCriticalServiceAfter": format!("{}s", opts.ttl.saturating_mul(3)),
+            })
+        });
+        let body = serde_json::json!({
+            "ID": node.id,
+            "Name": service.name,
+            "Tags": tags,
+            "Address": host,
+            "Port": port,
+            "Meta": node.metadata,
+            "Check": check,
+        });
+        let response = self
+            .client
+            .put(format!("{}/v1/agent/service/register", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if response.status().is_success() {
+            if opts.ttl > 0 {
+                let _ = self
+                    .client
+                    .put(format!(
+                        "{}/v1/agent/check/pass/service:{}",
+                        self.base, node.id
+                    ))
+                    .send()
+                    .await;
+            }
+            Ok(())
+        } else {
+            Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("register returned {}", response.status()),
+            ))
+        }
+    }
+
+    async fn deregister(&self, service: Service) -> Result<()> {
+        let Some(node) = service.nodes.first() else {
+            return Ok(());
+        };
+        let response = self
+            .client
+            .put(format!(
+                "{}/v1/agent/service/deregister/{}",
+                self.base, node.id
+            ))
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("deregister returned {}", response.status()),
+            ))
+        }
+    }
+
+    async fn get_service(&self, name: &str) -> Result<Service> {
+        let entries = self.get_health(name).await?;
+        let mut service = Service {
+            name: name.to_owned(),
+            version: "latest".to_owned(),
+            ..Service::default()
+        };
+        for entry in entries {
+            let entry = entry.service;
+            if !entry.name.is_empty() {
+                service.name = entry.name;
+            }
+            let (version, _) = decode_version(&entry.tags);
+            if version.is_empty() {
+                service.version = "latest".to_owned();
+            } else {
+                service.version = version;
+            }
+            service.endpoints = decode_endpoints(&entry.tags);
+            let metadata = decode_metadata(&entry.tags);
+            service.metadata.extend(metadata);
+            service.nodes.push(Node {
+                id: entry.id,
+                address: format!("{}:{}", entry.address, entry.port),
+                metadata: entry.meta,
+            });
+        }
+        if service.nodes.is_empty() {
+            return Err(Error::not_found(
+                "go.micro.registry.consul",
+                format!("service {name} not found"),
+            ));
+        }
+        Ok(service)
+    }
+
+    async fn list_services(&self) -> Result<Vec<Service>> {
+        let response = self
+            .client
+            .get(format!("{}/v1/catalog/services", self.base))
+            .send()
+            .await
+            .map_err(|err| {
+                Error::service_unavailable("go.micro.registry.consul", err.to_string())
+            })?;
+        if !response.status().is_success() {
+            return Err(Error::service_unavailable(
+                "go.micro.registry.consul",
+                format!("list returned {}", response.status()),
+            ));
+        }
+        let names: BTreeMap<String, Vec<String>> = response.json().await.map_err(|err| {
+            Error::service_unavailable("go.micro.registry.consul", err.to_string())
+        })?;
+        let mut services = Vec::new();
+        for name in names.keys() {
+            if let Ok(service) = self.get_service(name).await {
+                services.push(service);
+            }
+        }
+        Ok(services)
+    }
+
+    async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
+        Ok(Box::new(ConsulWatcher {
+            registry: Arc::new(Self {
+                base: self.base.clone(),
+                client: self.client.clone(),
+            }),
+            service: opts.service,
+            last: Mutex::new(None),
+        }))
+    }
+
+    fn string(&self) -> String {
+        "consul".to_owned()
+    }
+}
+
+struct ConsulWatcher {
+    registry: Arc<ConsulRegistry>,
+    service: String,
+    last: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl Watcher for ConsulWatcher {
+    async fn next(&mut self) -> Result<Option<Event>> {
+        loop {
+            let current = self.registry.get_service(&self.service).await?;
+            let encoded = serde_json::to_string(&current).map_err(|err| {
+                Error::internal_server_error("go.micro.registry.consul", err.to_string())
+            })?;
+            let mut last = self.last.lock().await;
+            if last.as_deref() != Some(encoded.as_str()) {
+                *last = Some(encoded);
+                return Ok(Some(Event {
+                    id: micro_core::util::unique_id("consul"),
+                    kind: EventType::Update,
+                    timestamp: micro_core::util::unix_seconds(),
+                    service: Some(current),
+                }));
+            }
+            drop(last);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn split_host_port(address: &str) -> (String, u16) {
+    match address.rsplit_once(':') {
+        Some((host, port)) => (host.to_owned(), port.parse().unwrap_or_default()),
+        None => (address.to_owned(), 0),
+    }
+}
+
+fn encode(value: &[u8]) -> String {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    if encoder.write_all(value).is_err() {
+        return String::new();
+    }
+    match encoder.finish() {
+        Ok(bytes) => hex::encode(bytes),
+        Err(_) => String::new(),
+    }
+}
+
+fn decode(value: &str) -> Vec<u8> {
+    let Ok(bytes) = hex::decode(value) else {
+        return Vec::new();
+    };
+    let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
+    let mut out = Vec::new();
+    if std::io::Read::read_to_end(&mut decoder, &mut out).is_err() {
+        return Vec::new();
+    }
+    out
+}
+
+fn encode_version(version: &str) -> Vec<String> {
+    vec![format!("v-{}", encode(version.as_bytes()))]
+}
+
+fn decode_version(tags: &[String]) -> (String, bool) {
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("v-") {
+            return (String::from_utf8_lossy(&decode(rest)).into_owned(), true);
+        }
+        if let Some(rest) = tag.strip_prefix("v=") {
+            return (rest.to_owned(), true);
+        }
+    }
+    (String::new(), false)
+}
+
+fn encode_metadata(metadata: &BTreeMap<String, String>) -> Vec<String> {
+    metadata
+        .iter()
+        .filter_map(|(key, value)| {
+            serde_json::to_vec(&BTreeMap::from([(key.clone(), value.clone())]))
+                .ok()
+                .map(|bytes| format!("t-{}", encode(&bytes)))
+        })
+        .collect()
+}
+
+fn decode_metadata(tags: &[String]) -> BTreeMap<String, String> {
+    let mut metadata = BTreeMap::new();
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("t-")
+            && let Ok(values) = serde_json::from_slice::<BTreeMap<String, String>>(&decode(rest))
+        {
+            metadata.extend(values);
+        }
+    }
+    metadata
+}
+
+fn encode_endpoints(endpoints: &[Endpoint]) -> Vec<String> {
+    endpoints
+        .iter()
+        .filter_map(|endpoint| {
+            serde_json::to_vec(endpoint)
+                .ok()
+                .map(|bytes| format!("e-{}", encode(&bytes)))
+        })
+        .collect()
+}
+
+fn decode_endpoints(tags: &[String]) -> Vec<Endpoint> {
+    tags.iter()
+        .filter_map(|tag| tag.strip_prefix("e-"))
+        .filter_map(|rest| serde_json::from_slice(&decode(rest)).ok())
+        .collect()
+}
+
+/// Registers the Consul driver with `micro_core::cmd`.
+pub fn register() {
+    micro_core::cmd::register_registry(
+        "consul",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            Ok(Arc::new(ConsulRegistry::new(&config.registry_address)) as Arc<dyn Registry>)
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use micro_core::registry::Value;
+
+    use super::*;
+
+    #[test]
+    fn tag_encoding_roundtrips() {
+        let endpoints = vec![Endpoint {
+            name: "Greeter.Hello".to_owned(),
+            request: Some(Value::new("HelloRequest", "HelloRequest")),
+            response: Some(Value::new("HelloResponse", "HelloResponse")),
+            metadata: BTreeMap::new(),
+        }];
+        let mut metadata = BTreeMap::new();
+        metadata.insert("region".to_owned(), "eu".to_owned());
+        let tags = encode_metadata(&metadata)
+            .into_iter()
+            .chain(encode_endpoints(&endpoints))
+            .chain(encode_version("v1"))
+            .collect::<Vec<_>>();
+        assert_eq!(decode_metadata(&tags), metadata);
+        assert_eq!(decode_endpoints(&tags), endpoints);
+        assert_eq!(decode_version(&tags), ("v1".to_owned(), true));
+    }
+
+    #[test]
+    fn splits_host_port() {
+        assert_eq!(
+            split_host_port("127.0.0.1:8080"),
+            ("127.0.0.1".to_owned(), 8080)
+        );
+    }
+}

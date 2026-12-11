@@ -3,7 +3,11 @@
 //! Mirrors `go-micro.dev/v5/store`: string keys, byte values, optional expiry,
 //! prefix/suffix listing.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -166,6 +170,164 @@ impl Store for MemoryStore {
     }
 }
 
+/// A JSON-file-backed store.
+///
+/// The file is rewritten atomically after every mutation. It is intended for
+/// local development and small state; a database driver belongs in
+/// `micro-plugins`.
+#[derive(Clone, Debug)]
+pub struct FileStore {
+    path: PathBuf,
+    records: std::sync::Arc<RwLock<BTreeMap<String, Record>>>,
+}
+
+impl FileStore {
+    /// Opens (or creates) a store at `path`.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            records: std::sync::Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    /// Backing file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn persist(&self) -> Result<()> {
+        let snapshot = self.records.read().clone();
+        let encoded = serde_json::to_vec_pretty(&snapshot).map_err(|err| {
+            crate::errors::Error::internal_server_error(
+                "go.micro.store.file",
+                format!("encode {}: {err}", self.path.display()),
+            )
+        })?;
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                crate::errors::Error::internal_server_error(
+                    "go.micro.store.file",
+                    format!("create {}: {err}", parent.display()),
+                )
+            })?;
+        }
+        let temporary = self.path.with_extension("tmp");
+        tokio::fs::write(&temporary, encoded)
+            .await
+            .map_err(|err| file_error("write", &temporary, err))?;
+        tokio::fs::rename(&temporary, &self.path)
+            .await
+            .map_err(|err| file_error("replace", &self.path, err))?;
+        Ok(())
+    }
+}
+
+fn file_error(action: &str, path: &Path, error: std::io::Error) -> crate::errors::Error {
+    crate::errors::Error::internal_server_error(
+        "go.micro.store.file",
+        format!("{action} {}: {error}", path.display()),
+    )
+}
+
+#[async_trait]
+impl Store for FileStore {
+    async fn init(&self) -> Result<()> {
+        let raw = match tokio::fs::read(&self.path).await {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.persist().await;
+            }
+            Err(err) => return Err(file_error("read", &self.path, err)),
+        };
+        let records: BTreeMap<String, Record> = serde_json::from_slice(&raw).map_err(|err| {
+            crate::errors::Error::bad_request(
+                "go.micro.store.file",
+                format!("decode {}: {err}", self.path.display()),
+            )
+        })?;
+        *self.records.write() = records;
+        Ok(())
+    }
+
+    async fn read(&self, key: &str) -> Result<Option<Record>> {
+        let now = crate::util::unix_seconds();
+        enum State {
+            Found(Record),
+            Expired,
+            Missing,
+        }
+        let state = {
+            let mut records = self.records.write();
+            match records.get(key) {
+                Some(record) if expired(record, now) => {
+                    records.remove(key);
+                    State::Expired
+                }
+                Some(record) => State::Found(record.clone()),
+                None => State::Missing,
+            }
+        };
+        match state {
+            State::Found(record) => Ok(Some(record)),
+            State::Expired => {
+                self.persist().await?;
+                Ok(None)
+            }
+            State::Missing => Ok(None),
+        }
+    }
+
+    async fn read_many(&self, keys: &[String]) -> Result<Vec<Record>> {
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(record) = self.read(key).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    async fn write(&self, record: Record, opts: WriteOptions) -> Result<()> {
+        let mut record = record;
+        if opts.ttl > 0 {
+            record.expiry = crate::util::unix_seconds() + i64::try_from(opts.ttl).unwrap_or(0);
+        }
+        self.records.write().insert(record.key.clone(), record);
+        self.persist().await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.records.write().remove(key);
+        self.persist().await
+    }
+
+    async fn list(&self, opts: ListOptions) -> Result<Vec<String>> {
+        let now = crate::util::unix_seconds();
+        let mut keys: Vec<String> = self
+            .records
+            .read()
+            .values()
+            .filter(|record| !expired(record, now))
+            .map(|record| record.key.clone())
+            .filter(|key| key.starts_with(&opts.prefix) && key.ends_with(&opts.suffix))
+            .collect();
+        keys.sort_by(|a, b| a.cmp(b).then(Ordering::Equal));
+        let skip = opts.offset;
+        let take = if opts.limit == 0 {
+            usize::MAX
+        } else {
+            opts.limit
+        };
+        Ok(keys.into_iter().skip(skip).take(take).collect())
+    }
+
+    fn string(&self) -> String {
+        "file".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +394,40 @@ mod tests {
             .expect("write");
         store.delete("k").await.expect("delete");
         assert!(store.read("k").await.expect("read").is_none());
+    }
+
+    #[tokio::test]
+    async fn file_store_persists_across_instances() {
+        let path =
+            std::env::temp_dir().join(format!("rust-micro-store-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = FileStore::new(&path);
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "a/1".to_owned(),
+                    value: b"one".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+
+        let reopened = FileStore::new(&path);
+        reopened.init().await.expect("reopen");
+        assert_eq!(
+            reopened
+                .read("a/1")
+                .await
+                .expect("read")
+                .expect("record")
+                .value,
+            b"one"
+        );
+        reopened.delete("a/1").await.expect("delete");
+        assert!(reopened.read("a/1").await.expect("read").is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

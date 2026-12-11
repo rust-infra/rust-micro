@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -35,6 +36,40 @@ impl Default for Options {
     }
 }
 
+/// One unary call as seen by a [`CallWrapper`].
+#[async_trait]
+pub trait CallHandler: Send + Sync {
+    /// Performs the call.
+    async fn call(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes>;
+}
+
+/// Middleware around a unary call; the first wrapper is outermost.
+pub type CallWrapper = Arc<dyn Fn(Arc<dyn CallHandler>) -> Arc<dyn CallHandler> + Send + Sync>;
+
+/// One stream open as seen by a [`StreamWrapper`].
+#[async_trait]
+pub trait StreamOpener: Send + Sync {
+    /// Opens the stream.
+    async fn open(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Stream>;
+}
+
+/// Middleware around stream creation; the first wrapper is outermost.
+pub type StreamWrapper = Arc<dyn Fn(Arc<dyn StreamOpener>) -> Arc<dyn StreamOpener> + Send + Sync>;
+
 /// RPC client: resolves a service through the registry, picks a node with the
 /// selector, and exchanges one frame over the transport.
 #[derive(Clone)]
@@ -44,6 +79,8 @@ pub struct Client {
     transport: Arc<dyn Transport>,
     codecs: Codecs,
     options: Options,
+    call_wrappers: Vec<CallWrapper>,
+    stream_wrappers: Vec<StreamWrapper>,
 }
 
 /// A bidirectional client stream.
@@ -225,6 +262,8 @@ impl Client {
             transport,
             codecs: Codecs::new(),
             options: Options::default(),
+            call_wrappers: Vec::new(),
+            stream_wrappers: Vec::new(),
         }
     }
 
@@ -232,6 +271,20 @@ impl Client {
     #[must_use]
     pub fn with_options(mut self, options: Options) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Adds a unary-call middleware.
+    #[must_use]
+    pub fn with_call_wrapper(mut self, wrapper: CallWrapper) -> Self {
+        self.call_wrappers.push(wrapper);
+        self
+    }
+
+    /// Adds a stream-open middleware.
+    #[must_use]
+    pub fn with_stream_wrapper(mut self, wrapper: StreamWrapper) -> Self {
+        self.stream_wrappers.push(wrapper);
         self
     }
 
@@ -306,6 +359,32 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Bytes> {
+        let base: Arc<dyn CallHandler> = Arc::new(BaseCall {
+            client: self.clone(),
+        });
+        let handler = self
+            .call_wrappers
+            .iter()
+            .rev()
+            .fold(base, |handler, wrapper| {
+                Arc::new(WrappedCall {
+                    inner: handler,
+                    wrapper: Arc::clone(wrapper),
+                }) as Arc<dyn CallHandler>
+            });
+        handler
+            .call(ctx, service, endpoint, body, content_type)
+            .await
+    }
+
+    async fn call_raw_inner(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes> {
         let mut attempt = 0;
         loop {
             let result = self
@@ -351,6 +430,32 @@ impl Client {
     /// # Errors
     /// Fails when discovery, dialing, or the initial send fails.
     pub async fn stream_raw(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Stream> {
+        let base: Arc<dyn StreamOpener> = Arc::new(BaseStreamOpener {
+            client: self.clone(),
+        });
+        let opener = self
+            .stream_wrappers
+            .iter()
+            .rev()
+            .fold(base, |opener, wrapper| {
+                Arc::new(WrappedStreamOpener {
+                    inner: opener,
+                    wrapper: Arc::clone(wrapper),
+                }) as Arc<dyn StreamOpener>
+            });
+        opener
+            .open(ctx, service, endpoint, body, content_type)
+            .await
+    }
+
+    async fn stream_raw_inner(
         &self,
         ctx: &Context,
         service: &str,
@@ -438,6 +543,88 @@ impl Client {
     }
 }
 
+struct BaseCall {
+    client: Client,
+}
+
+#[async_trait]
+impl CallHandler for BaseCall {
+    async fn call(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes> {
+        self.client
+            .call_raw_inner(ctx, service, endpoint, body, content_type)
+            .await
+    }
+}
+
+struct WrappedCall {
+    inner: Arc<dyn CallHandler>,
+    wrapper: CallWrapper,
+}
+
+#[async_trait]
+impl CallHandler for WrappedCall {
+    async fn call(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes> {
+        (self.wrapper)(Arc::clone(&self.inner))
+            .call(ctx, service, endpoint, body, content_type)
+            .await
+    }
+}
+
+struct BaseStreamOpener {
+    client: Client,
+}
+
+#[async_trait]
+impl StreamOpener for BaseStreamOpener {
+    async fn open(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Stream> {
+        self.client
+            .stream_raw_inner(ctx, service, endpoint, body, content_type)
+            .await
+    }
+}
+
+struct WrappedStreamOpener {
+    inner: Arc<dyn StreamOpener>,
+    wrapper: StreamWrapper,
+}
+
+#[async_trait]
+impl StreamOpener for WrappedStreamOpener {
+    async fn open(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Stream> {
+        (self.wrapper)(Arc::clone(&self.inner))
+            .open(ctx, service, endpoint, body, content_type)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +639,28 @@ mod tests {
     };
 
     struct EchoStream;
+
+    struct CountingCall {
+        inner: Arc<dyn CallHandler>,
+        count: Arc<parking_lot::Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl CallHandler for CountingCall {
+        async fn call(
+            &self,
+            ctx: &Context,
+            service: &str,
+            endpoint: &str,
+            body: Bytes,
+            content_type: &str,
+        ) -> Result<Bytes> {
+            *self.count.lock() += 1;
+            self.inner
+                .call(ctx, service, endpoint, body, content_type)
+                .await
+        }
+    }
 
     #[async_trait::async_trait]
     impl StreamHandler for EchoStream {
@@ -499,6 +708,51 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(echoed["name"], "rust");
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn call_wrappers_wrap_the_client() {
+        let registry = MemoryRegistry::new();
+        let transport = MemoryTransport::new();
+
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::new(transport.clone()),
+            registry: Arc::new(registry.clone()),
+            ..ServerOptions::new("echo")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handle");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let count = Arc::new(parking_lot::Mutex::new(0));
+        let count_by_wrapper = Arc::clone(&count);
+        let wrapper: CallWrapper = Arc::new(move |inner| {
+            Arc::new(CountingCall {
+                inner,
+                count: Arc::clone(&count_by_wrapper),
+            })
+        });
+        let client = Client::new(
+            Arc::new(registry),
+            Arc::new(RandomSelector),
+            Arc::new(transport),
+        )
+        .with_call_wrapper(wrapper);
+
+        let echoed: serde_json::Value = client
+            .call("echo", "Echo.Call", &serde_json::json!({"name": "rust"}))
+            .await
+            .expect("call");
+        assert_eq!(echoed["name"], "rust");
+        assert_eq!(*count.lock(), 1);
 
         server.stop().await.expect("stop");
     }
