@@ -18,31 +18,31 @@ gateway or adapter.
 ## Running
 
 ```bash
-# terminal 1
-cargo run --example greeter            # Rust service, mdns, http://:8080
-# terminal 2
-cd tests/go-interop && go run ./client greeter Greeter.Hello '{"name":"go"}'
-
-# terminal 1 (stop the Rust one first: both bind :8080)
-cd tests/go-interop && go run ./server
-# terminal 2
-cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
+./tests/go-interop/run.sh
 ```
 
-The harness needs network access once, to fetch `go-micro.dev/v5` into the Go
-module cache. It cannot run in this offline environment; the Rust half of every
-scenario is covered by `crates/micro-core` integration tests instead (identical
-header layout, error envelope, registry JSON, and mDNS TXT encoding).
+The runner builds the Rust peer, executes the Go test suite, writes
+`tests/go-interop/interop-report.json`, and fails on any test failure, timeout,
+or skipped scenario. Override the multicast interface with
+`INTEROP_MDNS_INTERFACE` and the report path with `INTEROP_REPORT`.
+
+The first run fetches the pinned Go modules. The matrix requires a multicast
+IPv4 interface; on this Mac the default is `en0`.
 
 ## What "compatible" means here
 
 * `Micro-Service`, `Micro-Endpoint`, `Micro-Method`, `Micro-Id`, `Micro-Error`
   headers survive the HTTP round trip verbatim.
-* `Content-Type` selects the codec: `application/json` for the examples,
-  `application/protobuf` once `micro-build` generates prost types.
+* `Content-Type` selects the codec for JSON and protobuf calls.
 * Errors are the JSON envelope `{"id","code","detail","status"}` in the
   `Micro-Error` header, never a bare string.
 * mDNS: `mdnsTxt` JSON -> zlib -> lowercase hex -> <=255-byte TXT chunks, so
   both registries decode each other's records.
 * Registry records keep Go's field names (`name`, `version`, `metadata`,
   `endpoints`, `nodes`, `address`).
+* HTTP/1.1 and H2C both support bidirectional streams. The H2C path uses a
+  test-only `transport.Transport` adapter around the official go-micro client;
+  it negotiates length-prefixed H2C frames with `Micro-H2-Framing: length`.
+  Rust-to-Go H2C keeps go-micro's raw DATA-chunk convention.
+* HTTP broker events cross in both directions through `micro.http.broker`
+  service discovery.

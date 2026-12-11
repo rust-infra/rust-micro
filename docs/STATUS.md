@@ -6,17 +6,16 @@ this file tracks what of them is actually built.
 Verified on this machine (macOS, `rustc 1.102.0-nightly`, offline cargo vendor):
 
 ```text
-cargo fmt --all -- --check                      clean
-cargo clippy --workspace --all-targets          clean (no warnings)
-cargo test --workspace                          72 pass, 4 ignored
-cargo build --examples --bins                   ok
-micro services / micro plugins (memory)         ok
+cargo fmt --all -- --check                         clean
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                             pass
+cargo build --examples --bins                      ok
+./tests/go-interop/run.sh                          pass, 0 skipped
 ```
 
-`cargo test -p micro-core --lib transport::http -- --ignored` passes outside the
-agent sandbox (hyper round-trip over loopback TCP), so the HTTP transport is
-verified. The mDNS discovery test cannot pass on this machine: it has no active
-multicast route (`No route to host`), independent of sandboxing.
+The interoperability gate runs against Go 1.27.4 and `go-micro.dev/v5` v5.0.0
+on `en0`, writes `tests/go-interop/interop-report.json`, and covers both call
+directions. A failed, timed-out, or skipped test fails the gate.
 
 ## M1 — kernel and protocol foundation
 
@@ -29,20 +28,18 @@ multicast route (`No route to host`), independent of sandboxing.
 | `context` | request id, metadata, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, `net/rpc` framing (`jsonrpc`/`protorpc`) |
-| `transport` | `Transport`/`Socket`/`Listener` traits, `memory`, `http` (hyper 1, persistent HTTP/1.1 frames carrying `Micro-*` headers) |
-| `registry` | Go JSON schema types, `Registry`/`Watcher` traits, `memory`, `mdns` (DNS wire codec, `mdnsTxt` -> zlib -> hex -> <=255-byte TXT chunks) |
+| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), and persistent streaming frames |
+| `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node aggregation, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
-| `broker` | `Broker`/`Subscriber`, `memory` |
-| `server` | routing table, `Micro-*` header <-> context mirroring, error frames, `Debug.Health`/`Debug.Stats`, graceful stop |
-| `client` | discovery -> select -> dial -> frame, timeouts, one retry on 5xx, error parsing |
-| `service` | builder, `MICRO_*`/flag wiring, start/stop/run with signal handling |
+| `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
+| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`, graceful stop, and public bidirectional `server::Stream` |
+| `client` | discovery -> select -> dial, unary calls, retries/timeouts, and public bidirectional `Client::Stream` |
+| `service` | builder, `MICRO_*`/flag wiring, lifecycle, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
 | `cmd` | env+flag parsing, driver factories with a plugin registration hook |
 | `debug` | `Debug.Health`, `Debug.Stats` |
 
-Tests cover: canonical keys, error envelope bytes, codec lookup, framing
-round-trip, registry schema JSON, deregistration semantics, watcher events,
-selector behaviour, server routing/404/envelope, client call/error/discovery,
-service lifecycle, wrapper ordering, store/cache/events/config.
+Tests cover the kernel and both HTTP versions, streams, broker delivery, common
+registry semantics, service groups, and the full Go/Rust matrix.
 
 ## M2 — code generation and middleware
 
@@ -102,7 +99,14 @@ there is nothing to run them against yet.
 
 ## Go interop
 
-`tests/go-interop` contains a Go service and client plus a run script. They
-cannot execute here: the Go module cache is empty and there is no network to fetch
-`go-micro.dev/v5`. The Rust side asserts the same invariants offline (header
-layout, error envelope, registry JSON, mDNS TXT bytes).
+Run `./tests/go-interop/run.sh`. The strict matrix verifies:
+
+* two-node mDNS discovery on the configured multicast interface;
+* JSON and protobuf calls in both directions;
+* bidirectional streaming over HTTP/1.1 and H2C in both directions;
+* structured 403/404 errors and stream errors;
+* HTTP broker events in both directions.
+
+The Go test is the orchestrator. It starts and tears down isolated Rust peers,
+uses the official Go client/server APIs, and treats skips, timeouts, or missing
+multicast support as failures.

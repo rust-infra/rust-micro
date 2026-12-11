@@ -11,6 +11,7 @@ import (
 	"log"
 
 	micro "go-micro.dev/v5"
+	"go-micro.dev/v5/metadata"
 	"go-micro.dev/v5/registry"
 )
 
@@ -27,7 +28,7 @@ type Greeter struct{}
 
 func (g *Greeter) Hello(ctx context.Context, req *HelloRequest, rsp *HelloResponse) error {
 	rsp.Greeting = fmt.Sprintf("hello %s from go", req.Name)
-	rsp.TraceID = micro.FromContext(ctx, "Micro-Id")
+	rsp.TraceID, _ = metadata.Get(ctx, "Micro-Id")
 	return nil
 }
 

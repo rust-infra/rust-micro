@@ -35,7 +35,8 @@ func main() {
 
 	client := micro.NewService(micro.Name("go-interop-client")).Client()
 	response := &HelloResponse{}
-	if err := client.Call(context.Background(), service, endpoint, request, response); err != nil {
+	callRequest := client.NewRequest(service, endpoint, request)
+	if err := client.Call(context.Background(), callRequest, response); err != nil {
 		log.Fatalf("call failed: %v", err)
 	}
 

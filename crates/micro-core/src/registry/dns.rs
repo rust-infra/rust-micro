@@ -85,6 +85,8 @@ pub struct Question {
     pub name: String,
     /// Record type.
     pub qtype: u16,
+    /// Whether the querier prefers a unicast response (the QU bit).
+    pub unicast_response: bool,
 }
 
 /// A DNS message.
@@ -189,7 +191,12 @@ impl Message {
         for question in &self.questions {
             write_name(&mut out, &question.name);
             out.extend_from_slice(&question.qtype.to_be_bytes());
-            out.extend_from_slice(&CLASS_IN.to_be_bytes());
+            let qclass = if question.unicast_response {
+                CLASS_IN | 0x8000
+            } else {
+                CLASS_IN
+            };
+            out.extend_from_slice(&qclass.to_be_bytes());
         }
 
         for record in self.answers.iter().chain(self.additionals.iter()) {
@@ -263,8 +270,13 @@ impl Message {
                 ));
             }
             let qtype = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
+            let qclass = u16::from_be_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
             cursor += 4;
-            questions.push(Question { name, qtype });
+            questions.push(Question {
+                name,
+                qtype,
+                unicast_response: qclass & 0x8000 != 0,
+            });
         }
 
         let total = an + ns + ar;
@@ -370,6 +382,7 @@ mod tests {
             questions: vec![Question {
                 name: "_services._dns-sd._udp.local".to_owned(),
                 qtype: TYPE_PTR,
+                unicast_response: false,
             }],
             ..Message::default()
         };

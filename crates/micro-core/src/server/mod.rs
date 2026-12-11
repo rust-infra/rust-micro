@@ -22,6 +22,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +42,8 @@ pub use wrapper::{HandlerWrapper, WrappedHandler};
 
 /// Result of a handler invocation.
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Bytes>> + Send>>;
+/// End-of-stream marker used by go-micro streaming codecs.
+pub const EOS: &str = "EOS";
 
 /// A routable endpoint.
 #[async_trait]
@@ -49,6 +52,191 @@ pub trait Handler: Send + Sync + 'static {
     fn endpoint(&self) -> &str;
     /// Invokes the handler with the already-routed request body.
     async fn handle(&self, ctx: Context, request: Bytes) -> Result<Bytes>;
+}
+
+/// A bidirectional server stream.
+pub struct Stream {
+    socket: Box<dyn Socket>,
+    request: Option<Frame>,
+    context: Context,
+    service: String,
+    endpoint: String,
+    id: String,
+    content_type: String,
+    closed: bool,
+    peer_closed: bool,
+}
+
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream")
+            .field("service", &self.service)
+            .field("endpoint", &self.endpoint)
+            .field("id", &self.id)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stream {
+    /// Request context, including metadata from the first frame.
+    #[must_use]
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Endpoint being served.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Stream identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Receives the next raw message. `Ok(None)` is the peer's clean EOS.
+    ///
+    /// # Errors
+    /// Fails on transport errors or a structured peer error.
+    pub async fn recv_raw(&mut self) -> Result<Option<Bytes>> {
+        let frame = self.socket.recv().await?;
+        if let Some(raw) = frame.header_get("Micro-Error") {
+            if raw == EOS {
+                self.peer_closed = true;
+                return Ok(None);
+            }
+            return Err(Error::parse(raw));
+        }
+        Ok(Some(frame.body))
+    }
+
+    /// Takes the initial stream request body sent when the stream opened.
+    ///
+    /// # Errors
+    /// Fails when the request body cannot be decoded.
+    pub fn request_raw(&mut self) -> Option<Bytes> {
+        self.request.take().map(|frame| frame.body)
+    }
+
+    /// Takes and decodes the initial JSON stream request.
+    ///
+    /// # Errors
+    /// Fails when the request body is not valid JSON for `T`.
+    pub fn request<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        self.request
+            .take()
+            .map(|frame| codec::json::decode(&frame.body))
+            .transpose()
+    }
+
+    /// Receives and decodes one JSON message.
+    ///
+    /// # Errors
+    /// Fails on transport, peer, or decoding errors.
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        self.recv_raw()
+            .await?
+            .map(|body| codec::json::decode(&body))
+            .transpose()
+    }
+
+    /// Receives and decodes one protobuf message.
+    ///
+    /// # Errors
+    /// Fails on transport, peer, or decoding errors.
+    pub async fn recv_proto<T: prost::Message + Default>(&mut self) -> Result<Option<T>> {
+        self.recv_raw()
+            .await?
+            .map(|body| codec::proto::decode(&body))
+            .transpose()
+    }
+
+    /// Sends one raw message.
+    ///
+    /// # Errors
+    /// Fails after close or when the transport write fails.
+    pub async fn send_raw(&mut self, body: Bytes) -> Result<()> {
+        if self.closed || self.peer_closed {
+            return Err(Error::conflict("go.micro.server", "stream is closed"));
+        }
+        let frame = self.response_frame(body, None);
+        self.socket.send(frame).await
+    }
+
+    /// Encodes and sends one JSON message.
+    ///
+    /// # Errors
+    /// Fails on encoding, close, or transport errors.
+    pub async fn send<T: Serialize + Sync>(&mut self, message: &T) -> Result<()> {
+        self.send_raw(codec::json::encode(message)?).await
+    }
+
+    /// Encodes and sends one protobuf message.
+    ///
+    /// # Errors
+    /// Fails on encoding, close, or transport errors.
+    pub async fn send_proto<T: prost::Message>(&mut self, message: &T) -> Result<()> {
+        self.send_raw(codec::proto::encode(message)?).await
+    }
+
+    /// Sends EOS and closes the transport socket.
+    ///
+    /// # Errors
+    /// Fails when the terminal frame cannot be written.
+    pub async fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let frame = self.response_frame(Bytes::new(), Some(EOS));
+        self.socket.send(frame).await?;
+        self.socket.close().await
+    }
+
+    fn response_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Id", &self.id);
+        frame.header_set("Micro-Service", &self.service);
+        frame.header_set("Micro-Endpoint", &self.endpoint);
+        frame.header_set("Micro-Stream", &self.id);
+        frame.header_set("Content-Type", &self.content_type);
+        if let Some(error) = error {
+            frame.header_set("Micro-Error", error);
+        }
+        frame.body = body;
+        frame
+    }
+
+    async fn finish(&mut self, error: Option<Error>) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        match error {
+            Some(error) => {
+                let raw = error.to_json();
+                let frame = self.response_frame(Bytes::from(raw.clone()), Some(&raw));
+                self.socket.send(frame).await?;
+            }
+            None => {
+                let frame = self.response_frame(Bytes::new(), Some(EOS));
+                self.socket.send(frame).await?;
+            }
+        }
+        self.socket.close().await
+    }
+}
+
+/// Handler for one bidirectional endpoint.
+#[async_trait]
+pub trait StreamHandler: Send + Sync + 'static {
+    /// Endpoint name, `Struct.Method`.
+    fn endpoint(&self) -> &str;
+    /// Serves the stream until either side closes or a business error occurs.
+    async fn handle(&self, stream: &mut Stream) -> Result<()>;
 }
 
 /// Closure-backed handler, used by built-ins and tests.
@@ -150,6 +338,7 @@ impl Options {
 pub struct Server {
     options: Arc<Options>,
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
+    stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     listener: Mutex<Option<Box<dyn Listener>>>,
     bound: RwLock<Option<SocketAddr>>,
     running: AtomicBool,
@@ -172,6 +361,7 @@ impl Server {
         let server = Self {
             options: Arc::new(options),
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
+            stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
             listener: Mutex::new(None),
             bound: RwLock::new(None),
             running: AtomicBool::new(false),
@@ -236,10 +426,37 @@ impl Server {
         Ok(())
     }
 
+    /// Adds a bidirectional stream handler.
+    ///
+    /// # Errors
+    /// Fails when the endpoint name is empty or already registered.
+    pub fn handle_stream(&self, handler: Arc<dyn StreamHandler>) -> Result<()> {
+        let endpoint = handler.endpoint().to_owned();
+        if endpoint.is_empty() {
+            return Err(Error::bad_request(
+                "go.micro.server",
+                "stream endpoint is required",
+            ));
+        }
+        let mut handlers = self.stream_handlers.write();
+        if handlers.contains_key(&endpoint) || self.handlers.read().contains_key(&endpoint) {
+            return Err(Error::conflict(
+                "go.micro.server",
+                format!("endpoint {endpoint} already registered"),
+            ));
+        }
+        handlers.insert(endpoint.clone(), handler);
+        tracing::debug!(micro.endpoint = %endpoint, "stream handler registered");
+        Ok(())
+    }
+
     /// Registered endpoints.
     #[must_use]
     pub fn endpoints(&self) -> Vec<String> {
-        self.handlers.read().keys().cloned().collect()
+        let mut endpoints = self.handlers.read().keys().cloned().collect::<Vec<_>>();
+        endpoints.extend(self.stream_handlers.read().keys().cloned());
+        endpoints.sort();
+        endpoints
     }
 
     /// A live snapshot function for the endpoint list, used by `Debug.Stats` so
@@ -247,13 +464,25 @@ impl Server {
     #[must_use]
     pub fn endpoints_source(&self) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
         let handlers = Arc::clone(&self.handlers);
-        Arc::new(move || handlers.read().keys().cloned().collect())
+        let stream_handlers = Arc::clone(&self.stream_handlers);
+        Arc::new(move || {
+            let mut endpoints = handlers.read().keys().cloned().collect::<Vec<_>>();
+            endpoints.extend(stream_handlers.read().keys().cloned());
+            endpoints.sort();
+            endpoints
+        })
     }
 
     /// Looks up a handler by endpoint, for in-process invocations (`Debug`).
     #[must_use]
     pub fn handler(&self, endpoint: &str) -> Option<Arc<dyn Handler>> {
         self.handlers.read().get(endpoint).cloned()
+    }
+
+    /// Looks up a stream handler by endpoint.
+    #[must_use]
+    pub fn stream_handler(&self, endpoint: &str) -> Option<Arc<dyn StreamHandler>> {
+        self.stream_handlers.read().get(endpoint).cloned()
     }
 
     /// Binds the listener and starts accepting.
@@ -284,6 +513,7 @@ impl Server {
 
         let cancel = self.cancel.lock().clone();
         let handlers = Arc::clone(&self.handlers);
+        let stream_handlers = Arc::clone(&self.stream_handlers);
         let name = self.options.name.clone();
         let options = Arc::clone(&self.options);
         let mut listener = self.listener.lock().take();
@@ -300,11 +530,20 @@ impl Server {
                         match accepted {
                             Ok(socket) => {
                                 let handlers = Arc::clone(&handlers);
+                                let stream_handlers = Arc::clone(&stream_handlers);
                                 let name = name.clone();
                                 let options = Arc::clone(&options);
                                 let token = cancel.clone();
                                 tasks.spawn(async move {
-                                    serve_socket(socket, handlers, name, options, token).await;
+                                    serve_socket(
+                                        socket,
+                                        handlers,
+                                        stream_handlers,
+                                        name,
+                                        options,
+                                        token,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(err) => {
@@ -412,14 +651,20 @@ impl Server {
 async fn serve_socket(
     mut socket: Box<dyn Socket>,
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
+    stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     service: String,
     options: Arc<Options>,
     cancel: CancellationToken,
 ) {
+    let mut first = None;
     loop {
-        let frame = tokio::select! {
-            _ = cancel.cancelled() => break,
-            frame = socket.recv() => frame,
+        let frame = if let Some(frame) = first.take() {
+            frame
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                frame = socket.recv() => frame,
+            }
         };
         let frame = match frame {
             Ok(frame) => frame,
@@ -429,6 +674,11 @@ async fn serve_socket(
             }
         };
 
+        if frame.header_get("Micro-Stream").is_some() {
+            serve_stream(socket, stream_handlers, service, frame).await;
+            return;
+        }
+
         let response = dispatch(&handlers, &service, &options, frame).await;
         if let Err(err) = socket.send(response).await {
             tracing::debug!(error = %err, "failed to write response");
@@ -436,6 +686,83 @@ async fn serve_socket(
         }
     }
     let _ = socket.close().await;
+}
+
+async fn serve_stream(
+    mut socket: Box<dyn Socket>,
+    stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
+    service: String,
+    frame: Frame,
+) {
+    let endpoint = frame
+        .header_get("Micro-Endpoint")
+        .or_else(|| frame.header_get("Micro-Method"))
+        .unwrap_or_default()
+        .to_owned();
+    let request_id = frame
+        .header_get("Micro-Id")
+        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+    let stream_id = frame
+        .header_get("Micro-Stream")
+        .unwrap_or(&request_id)
+        .to_owned();
+    let context = context_from_frame(&frame, &request_id);
+    let content_type = frame
+        .header_get("Content-Type")
+        .unwrap_or(CONTENT_TYPE_JSON)
+        .to_owned();
+
+    let handler = stream_handlers.read().get(&endpoint).cloned();
+    let Some(handler) = handler else {
+        let error = Error::not_found("go.micro.server", format!("endpoint {endpoint} not found"));
+        let mut response = error_frame(&request_id, error);
+        response.header_set("Micro-Service", &service);
+        response.header_set("Micro-Endpoint", &endpoint);
+        response.header_set("Micro-Stream", stream_id);
+        let _ = socket.send(response).await;
+        let _ = socket.close().await;
+        return;
+    };
+
+    let mut stream = Stream {
+        socket,
+        request: Some(frame),
+        context,
+        service,
+        endpoint,
+        id: stream_id,
+        content_type,
+        closed: false,
+        peer_closed: false,
+    };
+    let result = handler.handle(&mut stream).await;
+    if let Err(err) = result {
+        tracing::warn!(
+            micro.service = %stream.service,
+            micro.endpoint = %stream.endpoint,
+            micro.id = %stream.id,
+            code = err.code,
+            detail = %err.detail,
+            "stream handler failed"
+        );
+        if stream.finish(Some(err)).await.is_err() {
+            tracing::debug!("failed to write terminal stream error");
+        }
+    } else if stream.finish(None).await.is_err() {
+        tracing::debug!("failed to write stream EOS");
+    }
+}
+
+fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
+    let mut metadata = Metadata::new();
+    for (key, value) in &frame.header {
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("micro-") || lower == "content-type" || lower == "host" {
+            continue;
+        }
+        metadata.set(key, value);
+    }
+    Context::new(request_id.to_owned()).with_metadata(metadata)
 }
 
 async fn dispatch(
@@ -459,15 +786,7 @@ async fn dispatch(
         return error_frame(&request_id, err);
     };
 
-    let mut metadata = Metadata::new();
-    for (key, value) in &frame.header {
-        let lower = key.to_ascii_lowercase();
-        if lower.starts_with("micro-") || lower == "content-type" || lower == "host" {
-            continue;
-        }
-        metadata.set(key, value);
-    }
-    let ctx = Context::new(request_id.clone()).with_metadata(metadata);
+    let ctx = context_from_frame(&frame, &request_id);
 
     let span = tracing::info_span!(
         "rpc.call",

@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use crate::errors::Result;
 
+pub mod http;
 pub mod memory;
 
 /// One published message.

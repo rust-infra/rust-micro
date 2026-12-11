@@ -190,7 +190,7 @@ impl Greeter {
 #[tokio::main]
 async fn main() -> Result<()> {
     rust_micro::logger::init_from_env()?;
-    let config = rust_micro::cmd::Config::from_env_and_args(); // CLI 参数与 MICRO_*
+    let config = rust_micro::cmd::Config::from_env_and_args()?; // CLI 参数与 MICRO_*
 
     let service = Service::builder()
         .name("greeter")
@@ -292,7 +292,9 @@ async fn main() -> Result<()> {
 > [!TIP]
 > 每个里程碑均要求 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test` 零警告通过，且从 **M1** 起即跑通与真实 Go 版 `go-micro/v5` 的跨语言自动化互通测试，确保地基完全稳固后再向上叠加外围模块。
 >
-> **当前进度**：M1 完成；M2 宏完成、`.proto` 生成阻塞；M3/M4/M5 见 `docs/STATUS.md`。
+> **当前进度**：M1 完成（含 HTTP/1.1/H2C streaming、HTTP Broker、
+> `service::Group` 和完整 Go 双向互通矩阵）；M2 宏完成、`.proto` 生成阻塞；
+> M3/M4/M5 见 `docs/STATUS.md`。
 
 1. **Milestone 1 — 核心协议地基、工程规范与 Go 双向互通闭环**
    - 建立 6-Crate Workspace 骨架，落地 `rustfmt.toml`、`[workspace.lints]`（Clippy 门禁）与 `tracing` / `tracing-subscriber` 基础观测体系。

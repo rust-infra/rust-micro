@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
         .get(2)
         .map_or_else(|| "{}".to_owned(), |json| json.clone());
 
-    let config = Config::from_env_and_args();
+    let config = Config::from_env_and_args()?;
     let client = Client::new(
         config.build_registry()?,
         Arc::new(RandomSelector),

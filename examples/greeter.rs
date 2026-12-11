@@ -55,7 +55,7 @@ impl Greeter {
 async fn main() -> Result<()> {
     rust_micro::logger::init_from_env()?;
 
-    let config = rust_micro::cmd::Config::from_env_and_args();
+    let config = rust_micro::cmd::Config::from_env_and_args()?;
     let service = Service::builder()
         .name("greeter")
         .version("1.0.0")

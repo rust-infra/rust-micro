@@ -95,7 +95,7 @@ async fn run(arguments: &[String]) -> Result<()> {
     }
 }
 
-fn config_from(arguments: &[String]) -> Config {
+fn config_from(arguments: &[String]) -> Result<Config> {
     let env: Vec<(String, String)> = std::env::vars().collect();
     let flags: Vec<String> = arguments
         .iter()
@@ -112,7 +112,7 @@ fn client_for(config: &Config) -> Result<Client> {
 }
 
 async fn services(arguments: &[String]) -> Result<()> {
-    let config = config_from(arguments);
+    let config = config_from(arguments)?;
     let registry = config.build_registry()?;
     let found = registry.list_services().await?;
     let json = serde_json::to_string_pretty(&found)
@@ -141,7 +141,7 @@ async fn call(arguments: &[String]) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(&body)
         .map_err(|err| Error::bad_request("go.micro.cli", format!("invalid JSON: {err}")))?;
 
-    let config = config_from(arguments);
+    let config = config_from(arguments)?;
     let client = client_for(&config)?;
     let ctx = Context::new(micro_core::util::unique_id(""));
     let response = client
@@ -179,7 +179,7 @@ async fn health(arguments: &[String]) -> Result<()> {
         ));
     };
 
-    let config = config_from(arguments);
+    let config = config_from(arguments)?;
     let client = client_for(&config)?;
     let ctx = Context::new(micro_core::util::unique_id(""));
     let response = client

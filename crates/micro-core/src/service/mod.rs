@@ -27,7 +27,7 @@ use crate::{
     errors::{Error, Result},
     registry::Registry,
     selector::{RandomSelector, Selector},
-    server::{Handler, HandlerWrapper, Options as ServerOptions, Server},
+    server::{Handler, HandlerWrapper, Options as ServerOptions, Server, StreamHandler},
     transport::Transport,
 };
 
@@ -42,6 +42,142 @@ pub struct Service {
     registry: Arc<dyn Registry>,
     broker: Option<Arc<dyn Broker>>,
     transport: Arc<dyn Transport>,
+}
+
+/// A modular-monolith group of services sharing one registry and broker.
+pub struct Group {
+    services: Vec<Service>,
+    registry: Arc<dyn Registry>,
+    broker: Option<Arc<dyn Broker>>,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group")
+            .field(
+                "services",
+                &self.services.iter().map(Service::name).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Group {
+    /// Creates a group from pre-built services.
+    ///
+    /// # Errors
+    /// Fails for an empty group, duplicate names, or services that do not share
+    /// the same registry and broker.
+    pub fn new(services: Vec<Service>) -> Result<Self> {
+        let Some(first) = services.first() else {
+            return Err(Error::bad_request(
+                "go.micro.service",
+                "group requires at least one service",
+            ));
+        };
+        let registry = Arc::clone(&first.registry);
+        let broker = first.broker.clone();
+        let mut names = BTreeMap::new();
+        for service in &services {
+            if names.insert(service.name.clone(), ()).is_some() {
+                return Err(Error::conflict(
+                    "go.micro.service",
+                    format!("duplicate service name {}", service.name),
+                ));
+            }
+            if !Arc::ptr_eq(&registry, &service.registry) {
+                return Err(Error::bad_request(
+                    "go.micro.service",
+                    format!("service {} uses a different registry", service.name),
+                ));
+            }
+            let shares_broker = match (&broker, &service.broker) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            };
+            if !shares_broker {
+                return Err(Error::bad_request(
+                    "go.micro.service",
+                    format!("service {} uses a different broker", service.name),
+                ));
+            }
+        }
+        Ok(Self {
+            services,
+            registry,
+            broker,
+        })
+    }
+
+    /// Services in start/stop declaration order.
+    #[must_use]
+    pub fn services(&self) -> &[Service] {
+        &self.services
+    }
+
+    /// Shared registry.
+    #[must_use]
+    pub fn registry(&self) -> &Arc<dyn Registry> {
+        &self.registry
+    }
+
+    /// Shared broker.
+    #[must_use]
+    pub fn broker(&self) -> Option<&Arc<dyn Broker>> {
+        self.broker.as_ref()
+    }
+
+    /// Starts every service or rolls back the ones already started.
+    ///
+    /// # Errors
+    /// Returns the first startup failure after rolling back prior services.
+    pub async fn start(&self) -> Result<()> {
+        let mut started: Vec<&Service> = Vec::new();
+        for service in &self.services {
+            if let Err(err) = service.start().await {
+                let _ = service.stop().await;
+                for started_service in started.into_iter().rev() {
+                    if let Err(rollback) = started_service.stop().await {
+                        tracing::warn!(
+                            micro.service = %started_service.name,
+                            error = %rollback,
+                            "group startup rollback failed"
+                        );
+                    }
+                }
+                return Err(err);
+            }
+            started.push(service);
+        }
+        Ok(())
+    }
+
+    /// Stops every service in reverse declaration order.
+    ///
+    /// # Errors
+    /// Returns the first shutdown failure after attempting every service.
+    pub async fn stop(&self) -> Result<()> {
+        let mut first_error = None;
+        for service in self.services.iter().rev() {
+            if let Err(err) = service.stop().await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Runs until shutdown, then stops every service in reverse order.
+    ///
+    /// # Errors
+    /// Propagates startup or shutdown failures.
+    pub async fn run(&self) -> Result<()> {
+        self.start().await?;
+        wait_for_shutdown().await;
+        self.stop().await
+    }
 }
 
 impl std::fmt::Debug for Service {
@@ -123,6 +259,14 @@ impl Service {
         self.server.handle(handler)
     }
 
+    /// Adds a bidirectional stream handler.
+    ///
+    /// # Errors
+    /// Fails when the endpoint is empty or duplicated.
+    pub fn handle_stream(&self, handler: Arc<dyn StreamHandler>) -> Result<()> {
+        self.server.handle_stream(handler)
+    }
+
     /// Starts the server and registers with the registry.
     ///
     /// # Errors
@@ -200,6 +344,7 @@ pub struct Builder {
     transport: Option<Arc<dyn Transport>>,
     selector: Option<Arc<dyn Selector>>,
     handlers: Vec<Arc<dyn Handler>>,
+    stream_handlers: Vec<Arc<dyn StreamHandler>>,
     wrappers: Vec<HandlerWrapper>,
     config: Option<Config>,
     client_options: ClientOptions,
@@ -217,6 +362,7 @@ impl Default for Builder {
             transport: None,
             selector: None,
             handlers: Vec::new(),
+            stream_handlers: Vec::new(),
             wrappers: Vec::new(),
             config: None,
             client_options: ClientOptions::default(),
@@ -289,11 +435,6 @@ impl Builder {
         {
             self.registry = Some(registry);
         }
-        if self.broker.is_none()
-            && let Ok(broker) = config.build_broker()
-        {
-            self.broker = Some(broker);
-        }
         if self.transport.is_none()
             && let Ok(transport) = config.build_transport()
         {
@@ -308,6 +449,13 @@ impl Builder {
     #[must_use]
     pub fn handle(mut self, handler: Arc<dyn Handler>) -> Self {
         self.handlers.push(handler);
+        self
+    }
+
+    /// Adds a bidirectional stream handler.
+    #[must_use]
+    pub fn handle_stream(mut self, handler: Arc<dyn StreamHandler>) -> Self {
+        self.stream_handlers.push(handler);
         self
     }
 
@@ -338,7 +486,10 @@ impl Builder {
             ));
         }
 
-        let config = self.config.unwrap_or_else(Config::from_env_and_args);
+        let config = match self.config {
+            Some(config) => config,
+            None => Config::from_env_and_args()?,
+        };
         let registry = match self.registry {
             Some(registry) => registry,
             None => config.build_registry()?,
@@ -349,7 +500,9 @@ impl Builder {
         };
         let broker = match self.broker {
             Some(broker) => Some(broker),
-            None => config.build_broker().ok(),
+            None => config
+                .build_broker_with_registry(Arc::clone(&registry))
+                .ok(),
         };
 
         let id = if self.id.is_empty() {
@@ -373,6 +526,9 @@ impl Builder {
 
         for handler in self.handlers {
             server.handle(handler)?;
+        }
+        for handler in self.stream_handlers {
+            server.handle_stream(handler)?;
         }
 
         let selector: Arc<dyn Selector> = self.selector.unwrap_or_else(|| Arc::new(RandomSelector));
@@ -441,5 +597,109 @@ mod tests {
     fn requires_a_name() {
         let err = Service::builder().build().expect_err("name required");
         assert_eq!(err.code, 400);
+    }
+
+    fn grouped_service(
+        name: &str,
+        registry: Arc<MemoryRegistry>,
+        transport: Arc<dyn Transport>,
+        address: &str,
+        broker: Arc<dyn Broker>,
+    ) -> Service {
+        let config = crate::cmd::Config {
+            server_address: address.to_owned(),
+            ..crate::cmd::Config::default()
+        };
+        Service::builder()
+            .name(name)
+            .registry(registry)
+            .transport(transport)
+            .broker(broker)
+            .from_config(config)
+            .build()
+            .expect("grouped service")
+    }
+
+    #[tokio::test]
+    async fn group_starts_and_stops_shared_services() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport: Arc<dyn Transport> = Arc::new(MemoryTransport::new());
+        let broker: Arc<dyn Broker> = Arc::new(crate::broker::memory::MemoryBroker::new());
+        let left = grouped_service(
+            "left",
+            Arc::clone(&registry),
+            Arc::clone(&transport),
+            "127.0.0.1:0",
+            Arc::clone(&broker),
+        );
+        let right = grouped_service(
+            "right",
+            Arc::clone(&registry),
+            Arc::clone(&transport),
+            "127.0.0.1:0",
+            broker,
+        );
+        let group = Group::new(vec![left, right]).expect("group");
+        group.start().await.expect("start");
+        assert!(registry.get_service("left").await.is_ok());
+        assert!(registry.get_service("right").await.is_ok());
+        assert!(
+            group
+                .services()
+                .iter()
+                .all(|service| service.server.is_running())
+        );
+        group.stop().await.expect("stop");
+        assert!(
+            group
+                .services()
+                .iter()
+                .all(|service| !service.server.is_running())
+        );
+    }
+
+    #[test]
+    fn group_rejects_different_registries() {
+        let transport: Arc<dyn Transport> = Arc::new(MemoryTransport::new());
+        let broker: Arc<dyn Broker> = Arc::new(crate::broker::memory::MemoryBroker::new());
+        let left = grouped_service(
+            "left",
+            Arc::new(MemoryRegistry::new()),
+            Arc::clone(&transport),
+            "127.0.0.1:0",
+            Arc::clone(&broker),
+        );
+        let right = grouped_service(
+            "right",
+            Arc::new(MemoryRegistry::new()),
+            transport,
+            "127.0.0.1:0",
+            broker,
+        );
+        let err = Group::new(vec![left, right]).expect_err("different registries");
+        assert_eq!(err.code, 400);
+    }
+
+    #[tokio::test]
+    async fn group_rolls_back_after_start_failure() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport: Arc<dyn Transport> = Arc::new(crate::transport::http::HttpTransport::new());
+        let broker: Arc<dyn Broker> = Arc::new(crate::broker::memory::MemoryBroker::new());
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy");
+        let occupied_address = occupied.local_addr().expect("address").to_string();
+        let first = grouped_service(
+            "first",
+            Arc::clone(&registry),
+            Arc::clone(&transport),
+            "127.0.0.1:0",
+            Arc::clone(&broker),
+        );
+        let second = grouped_service("second", registry, transport, &occupied_address, broker);
+        let group = Group::new(vec![first, second]).expect("group");
+        assert!(group.start().await.is_err());
+        assert!(!group.services()[0].server.is_running());
+        drop(occupied);
     }
 }

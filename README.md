@@ -63,8 +63,15 @@ environment).
 | [`tests/go-interop`](tests/go-interop) | Go <-> Rust conformance harness |
 
 Built-in drivers need no external process: `mdns` / `memory` registry,
-`http` / `memory` transport, `memory` broker, `file` / `memory` config, `memory`
-store and cache, `noop` auth.
+`http` (HTTP/1.1 + H2C, with optional length-framed H2C) / `memory` transport,
+`http` / `memory` broker,
+`file` / `memory` config, `memory` store and cache, `noop` auth. The client and
+server expose bidirectional streams, and `service::Group` manages services that
+share a registry and broker.
+
+Raw H2C follows go-micro's DATA-chunk convention. Use
+`MICRO_HTTP_VERSION=h2c-framed` between Rust peers (or the interop adapter) for
+length-prefixed messages, empty bodies, structured stream errors, and EOS.
 
 ## Building offline
 
@@ -94,5 +101,6 @@ local, **git-ignored** `.cargo/config.toml` that replaces crates.io with `.vendo
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+./tests/go-interop/run.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

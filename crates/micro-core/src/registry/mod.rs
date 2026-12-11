@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::Result;
 
+pub(crate) fn deserialize_null_default<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub mod memory;
 
 #[cfg(feature = "mdns")]
@@ -29,7 +39,7 @@ pub struct Value {
     #[serde(rename = "type", default)]
     pub kind: String,
     /// Nested values for structs/slices.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub values: Vec<Value>,
 }
 
