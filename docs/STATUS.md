@@ -15,7 +15,7 @@ cargo test --workspace                             pass (1 multicast test ignore
 cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
-./tests/proto-interop/run.sh                       pass, 2 unary + 1 streaming
+./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
 ./tests/plugin-interop/run.sh                      pass, Rust 8/8 + Go cross-language
 ```
 

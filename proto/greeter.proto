@@ -6,8 +6,21 @@ option go_package = "example.com/rust_micro_fixture;fixture";
 
 import "shared.proto";
 
+enum Mood {
+  MOOD_UNSPECIFIED = 0;
+  MOOD_HAPPY = 1;
+  MOOD_CALM = 2;
+}
+
 message HelloRequest {
   string name = 1;
+  map<string, string> labels = 2;
+  Mood mood = 3;
+  optional string nickname = 4;
+  oneof source {
+    string rust = 5;
+    string go = 6;
+  }
 }
 
 message HelloResponse {
@@ -18,4 +31,6 @@ service Greeter {
   rpc Hello(HelloRequest) returns (HelloResponse);
   rpc Ping(rust_micro.shared.SharedRequest) returns (rust_micro.shared.SharedResponse);
   rpc Watch(HelloRequest) returns (stream HelloResponse);
+  rpc Upload(stream HelloRequest) returns (HelloResponse);
+  rpc Chat(stream HelloRequest) returns (stream HelloResponse);
 }

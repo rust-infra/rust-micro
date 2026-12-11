@@ -139,6 +139,20 @@ mod generated_proto_tests {
         ) -> Result<()> {
             stream.close().await
         }
+
+        async fn upload(
+            &self,
+            _ctx: Context,
+            _stream: &mut crate::server::Stream,
+        ) -> Result<super::generated_proto::rust_micro::fixture::HelloResponse> {
+            Ok(super::generated_proto::rust_micro::fixture::HelloResponse {
+                greeting: "upload".to_owned(),
+            })
+        }
+
+        async fn chat(&self, _ctx: Context, stream: &mut crate::server::Stream) -> Result<()> {
+            stream.close().await
+        }
     }
 
     #[test]
