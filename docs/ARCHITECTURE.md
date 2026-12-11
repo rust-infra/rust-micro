@@ -50,6 +50,9 @@
 3. Lowercase hexadecimal encoding
 4. Chunking into <= 255-byte DNS TXT strings
 
+PTR names use go-micro's `<service>.<domain>` shape, not the DNS-SD
+`_<service>._tcp.<domain>` convention.
+
 ## 3. Code Style & `tracing` Standards
 
 Full specification: [`docs/CODE_STYLE.md`](./CODE_STYLE.md). Summary of the enforced rules:

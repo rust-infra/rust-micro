@@ -26,6 +26,11 @@ Go `transport.Transport` adapter with `Micro-H2-Framing: length`; Rust→Go H2C
 uses go-micro's raw DATA-chunk convention. Those adapter cases prove the stated
 frame exchange, not every official transport implementation combination.
 
+The mDNS adapter uses go-micro's PTR naming shape, `<service>.<domain>`, rather
+than the DNS-SD `_service._tcp.<domain>` convention. The official Go mDNS
+registry has no interface-selection option, so the adapter remains the
+deterministic test peer for the selected multicast interface.
+
 This matrix uses `go-micro.dev/v5` v5.30.1. The Docker-backed plugin matrix uses
 a separate Go baseline and is documented in `tests/plugin-interop/README.md`.
 

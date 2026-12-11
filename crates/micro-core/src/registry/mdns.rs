@@ -101,12 +101,8 @@ fn parse_txt(chunks: &[Vec<u8>]) -> Result<MdnsTxt> {
     })
 }
 
-fn sanitize(name: &str) -> String {
-    name.replace('.', "-")
-}
-
 fn service_type(name: &str, domain: &str) -> String {
-    format!("_{}._tcp.{domain}", sanitize(name))
+    format!("{name}.{domain}")
 }
 
 /// mDNS registry.
@@ -402,7 +398,7 @@ fn records_for(
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .unwrap_or(8080);
     let service_type = service_type(&service.name, domain);
-    let instance = format!("{}.{}", sanitize(&node.id), service_type);
+    let instance = format!("{}.{}", node.id, service_type);
     Ok(vec![
         Record::new(service_type, TYPE_PTR, ttl, RData::Ptr(instance.clone())),
         Record::new(
@@ -791,10 +787,10 @@ mod tests {
     }
 
     #[test]
-    fn service_type_sanitises_dots() {
+    fn service_type_preserves_dots() {
         assert_eq!(
             service_type("com.example.greeter", "local."),
-            "_com-example-greeter._tcp.local."
+            "com.example.greeter.local."
         );
     }
 

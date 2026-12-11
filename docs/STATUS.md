@@ -31,9 +31,10 @@ not blanket go-micro parity:
 - Core wire matrix: `go-micro.dev/v5` v5.30.1.
 - External plugin matrix: `go-micro.dev/v5` v5.2.0 with the pinned go-micro
   plugin modules (`v1.0.2`). This is a separate baseline from the core matrix.
-- The mDNS test uses a test-local Go registry adapter, not the official Go mDNS
-  plugin. Go→Rust H2C uses a test-only Go transport adapter; Rust→Go H2C uses
-  the raw go-micro DATA-chunk convention.
+- The mDNS test uses a test-local Go registry adapter with go-micro's
+  `<service>.<domain>` PTR naming, not the official Go mDNS plugin (which has no
+  interface-selection option). Go→Rust H2C uses a test-only Go transport
+  adapter; Rust→Go H2C uses the raw go-micro DATA-chunk convention.
 - SQL, the HTTP gateway, the CLI, and several Rust-native modules have Rust
   tests but no Go cross-language counterpart.
 - Runtime discovery uses `Registry::get_services` and aggregates nodes from all

@@ -320,7 +320,7 @@ func (r *interfaceRegistry) responseFor(query *dns.Msg) *dns.Msg {
 	var answers []dns.RR
 	for _, question := range query.Question {
 		for _, service := range r.records {
-			serviceType := "_" + strings.ReplaceAll(service.Name, ".", "-") + "._tcp." + r.domain + "."
+			serviceType := service.Name + "." + r.domain + "."
 			if question.Qtype != dns.TypePTR || strings.TrimSuffix(question.Name, ".") != strings.TrimSuffix(serviceType, ".") {
 				continue
 			}
@@ -390,7 +390,7 @@ func (r *interfaceRegistry) GetService(name string, _ ...registry.GetOption) ([]
 		return nil, err
 	}
 	query := new(dns.Msg)
-	serviceType := "_" + strings.ReplaceAll(strings.TrimSuffix(name, "."), ".", "-") + "._tcp." + r.domain
+	serviceType := strings.TrimSuffix(name, ".") + "." + r.domain
 	query.SetQuestion(serviceType+".", dns.TypePTR)
 	query.RecursionDesired = false
 	query.Question[0].Qclass |= 1 << 15
