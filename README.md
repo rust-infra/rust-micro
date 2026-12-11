@@ -59,6 +59,8 @@ environment).
 | [`micro-plugins`](crates/micro-plugins) | gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka, sqlx |
 | [`micro-cli`](crates/micro-cli) | the `micro` binary |
 | [`tests/go-interop`](tests/go-interop) | Go <-> Rust conformance harness |
+| [`tests/plugin-interop`](tests/plugin-interop) | M5 infrastructure and Go <-> Rust plugin matrix |
+| [`tests/proto-interop`](tests/proto-interop) | `micro-build` vs `protoc-gen-micro` comparison |
 
 Built-in drivers need no external process: `mdns` / `memory` registry,
 `http` (HTTP/1.1 + H2C, with optional length-framed H2C) / `memory` transport,
@@ -67,7 +69,8 @@ Built-in drivers need no external process: `mdns` / `memory` registry,
 JWT auth. The client and server expose bidirectional streams, `service::Group`
 manages services that share a registry and broker, `web::Service` hosts an axum
 router (including WebSocket routes), and `api::Gateway` provides `rpc`, `api`,
-`event`, and `proxy` modes.
+`event`, and `proxy` modes. The `api` mode returns a JSON envelope with
+`service`, `endpoint`, and `body`/`error`, while `rpc` keeps the raw payload.
 
 Raw H2C follows go-micro's DATA-chunk convention. Use
 `MICRO_HTTP_VERSION=h2c-framed` between Rust peers (or the interop adapter) for
@@ -102,6 +105,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./tests/go-interop/run.sh
+./tests/proto-interop/run.sh
 ./tests/plugin-interop/run.sh   # Docker-backed M5 matrix
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

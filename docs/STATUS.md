@@ -8,9 +8,10 @@ Verified on this machine (macOS, `rustc 1.102.0-nightly`, offline cargo vendor):
 ```text
 cargo fmt --all -- --check                         clean
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                             pass (106 tests, 1 multicast test ignored)
+cargo test --workspace                             pass (1 multicast test ignored)
 cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
 ./tests/go-interop/run.sh                          pass, 0 skipped
+./tests/proto-interop/run.sh                       pass, 1 endpoint matched
 ```
 
 The interoperability gate runs against Go 1.27.4 and `go-micro.dev/v5` v5.0.0
@@ -54,8 +55,12 @@ registry semantics, service groups, and the full Go/Rust matrix.
   types, a server trait, typed client stubs, streaming stubs, and an optional
   `rust_micro.json` service descriptor. The facade includes a generated fixture
   in its test build, so the generator is compile-tested end to end.
+  `tests/proto-interop` compares its descriptor against the real Go
+  `protoc-gen-micro`.
 * Native wrappers: handler, unary call, stream-open, and subscriber. `tower::Layer`
   bridges both directions (`wrapper::tower_layer` and `wrapper::HandlerLayer`).
+  `Service::builder().wrap_subscriber(...)` wraps the broker used by the
+  server, client, and lifecycle.
 
 ## M3 — state and governance
 
@@ -63,8 +68,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 * `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset.
 * `cache`: `MemoryCache` and `FileCache`.
-* `config`: dotted-path merge, JSON file loading, and `FileWatcher` hot reload
-  via `notify`.
+* `config`: dotted-path merge, JSON file loading, `FileWatcher` hot reload via
+  `notify`, and a unified `Source::{File, Env, Args, Memory}` interface merged
+  in declaration order by `Config::from_sources`.
 * `auth`: `NoopAuth`, HS256 `JwtAuth` (issue/verify/rules), and an
   `auth::handler_wrapper` that enforces `Rule` and attaches the account.
 * `events`: memory event store with replay and live streams.
@@ -78,13 +84,16 @@ registry semantics, service groups, and the full Go/Rust matrix.
   axum's `ws` feature), registers the node, renews its TTL, and deregisters on
   shutdown.
 * `api::Gateway` supports `rpc`, `api`, `event`, and `proxy` path families,
-  resolving service names through the registry.
+  resolving service names through the registry. `/api` is a JSON gateway
+  envelope (`service`, `endpoint`, `body`/`error`) with JSON input validation,
+  not a renamed `/rpc` call.
 * `micro` CLI: `services`, `call`, `stream`, `health`, `plugins`, `new`, `help`.
   `micro new` scaffolds a `#[service]` project using `service_builder()`.
+  Global flags accept both `--flag=value` and `--flag value`.
 
 ## M5 — external drivers
 
-**Implemented; infrastructure matrix pending.**
+**Implemented and verified against real services on this machine.**
 
 | driver | implementation |
 | :--- | :--- |
@@ -98,11 +107,15 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
-matrix. On this machine the following were exercised against real services:
-Consul, NATS, Redis, RabbitMQ, Kafka, SQLite, and the in-process gRPC transport.
-etcd, PostgreSQL, and MySQL remain unverified here because the etcd image could
-not be pulled and the local PostgreSQL credentials are unknown; the compose
-matrix stays fail-closed when those services are required.
+matrix. On this machine every external driver was exercised against a real
+service: gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka,
+PostgreSQL, MySQL, and SQLite. The Go module additionally proves cross-language
+broker traffic in both directions for NATS, Redis, RabbitMQ, and Kafka, and
+cross-language registry discovery in both directions for Consul and etcd. The
+full compose wrapper was not run end to end
+because unrelated local services already occupied several default ports; each
+driver was pointed at an equivalent local service instead. The runner remains
+fail-closed when an expected service is absent.
 
 ## Go interop
 

@@ -10,7 +10,7 @@
 > * **M2 已完成**：`#[handler]` / `#[service]`、`prost-build` + vendored `protoc` 的 `.proto` 生成器、四类原生 Wrapper 与 `tower::Layer` 双向桥接。
 > * **M3 已完成**：file store/cache、config 热更新、HS256 JWT + Rule 鉴权 Wrapper、`Debug.Trace`。
 > * **M4 已完成**：`web::Service`（axum Router/WebSocket + TTL 续约）、`api` 四种网关模式、`micro stream` 与脚手架。
-> * **M5 已实现，基础设施矩阵部分验证**：gRPC/etcd/Consul/NATS/Redis/RabbitMQ/Kafka/sqlx 驱动与 `docker-compose.yml` 已落地；Consul/NATS/Redis/RabbitMQ/Kafka/SQLite/gRPC 已对真实服务跑通，etcd/PostgreSQL/MySQL 因本机镜像与凭据限制待补跑。
+> * **M5 已实现并对真实服务验证**：gRPC/etcd/Consul/NATS/Redis/RabbitMQ/Kafka/sqlx 驱动与 `docker-compose.yml` 已落地；etcd/Consul/NATS/Redis/RabbitMQ/Kafka/PostgreSQL/MySQL/SQLite/gRPC 均已跑通，Go↔Rust Broker 与 Registry 联调用例见 `tests/plugin-interop/go`。
 > * **Go 对拍**：`./tests/go-interop/run.sh` 当前 22 项全部通过，0 skip。
 
 构建说明：本机无网络，`.cargo/config.toml`（**已 gitignore**，模板见 [`.cargo/config.toml.example`](../.cargo/config.toml.example)）把 crates.io 替换为 `.vendor` 目录源，`scripts/vendor.sh` 可重建。联网机器克隆后不带该配置，cargo 正常走 crates.io；各驱动与里程碑的完成度以 [`STATUS.md`](./STATUS.md) 为准。
@@ -299,8 +299,8 @@ async fn main() -> Result<()> {
 > [!TIP]
 > 每个里程碑均要求 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test` 零警告通过，且从 **M1** 起即跑通与真实 Go 版 `go-micro/v5` 的跨语言自动化互通测试，确保地基完全稳固后再向上叠加外围模块。
 >
-> **当前进度**：M1–M4 完成；M5 驱动与 compose 已实现，外部基础设施矩阵
-> 受本机 Docker 镜像拉取限制，逐项状态见 `docs/STATUS.md`。
+> **当前进度**：M1–M5 完成；外部基础设施矩阵已逐项对真实服务验证，
+> 验证命令与剩余环境差异见 `docs/STATUS.md`。
 
 1. **Milestone 1 — 核心协议地基、工程规范与 Go 双向互通闭环**
    - 建立 6-Crate Workspace 骨架，落地 `rustfmt.toml`、`[workspace.lints]`（Clippy 门禁）与 `tracing` / `tracing-subscriber` 基础观测体系。
@@ -311,7 +311,7 @@ async fn main() -> Result<()> {
    - 实现 `crates/micro-build`：基于 `prost-build` + vendored `protoc` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
    - 完成四类原生 Wrapper 与 `tower::Layer` 双向桥接器。
 3. **Milestone 3 — 状态与治理套件 (`config` / `store` / `cache` / `auth` / `events`)**
-   - 完成多源动态合并 `config`（支持 `file` 热更新 Watch、`env`、`flag`、`memory` 及路径读取）。
+   - 完成多源动态合并 `config`（`Source::{File, Env, Args, Memory}` 统一接口、`file` 热更新 Watch、路径读取与按声明顺序覆盖）。
    - 完成 `store` 与 `cache`（`memory` + `file` 本地持久化，支持前缀查询、分页、TTL 过期）。
    - 完成 `auth`（`noop` + `jwt` 签发/验签与基于 `Rule` 的 Handler 鉴权 Wrapper）及 `events` 事件流。
 4. **Milestone 4 — `web`、`api` 网关与 `micro-cli` 工具**

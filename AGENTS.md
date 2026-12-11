@@ -32,6 +32,7 @@ update the affected docs in the same change.
 | `crates/micro-cli/` | `micro` binary |
 | `tests/go-interop/` | strict Go/Rust interoperability matrix |
 | `tests/plugin-interop/` | Docker-backed M5 driver matrix |
+| `tests/proto-interop/` | `micro-build` vs Go `protoc-gen-micro` comparison |
 
 ## Commands
 
@@ -42,6 +43,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./tests/go-interop/run.sh
+./tests/proto-interop/run.sh
 ./tests/plugin-interop/run.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
