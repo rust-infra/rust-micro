@@ -3,13 +3,20 @@
 //! Uses the same `micro` topic exchange and raw body/header layout as the Go
 //! RabbitMQ plugin.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
 use lapin::{
-    BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind, message::Delivery,
-    options::*, types::FieldTable,
+    BasicProperties, Channel, Connection, ConnectionProperties, Consumer, ExchangeKind,
+    message::Delivery, options::*, types::FieldTable,
 };
 use micro_core::{
     broker::{Broker, Event, Handler, Message, Subscriber},
@@ -24,6 +31,7 @@ pub struct RabbitBroker {
     url: String,
     connection: Mutex<Option<Connection>>,
     channel: Mutex<Option<Channel>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for RabbitBroker {
@@ -47,6 +55,7 @@ impl RabbitBroker {
             },
             connection: Mutex::new(None),
             channel: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -77,6 +86,11 @@ impl RabbitBroker {
         *self.connection.lock().await = Some(connection);
         *channel = Some(connected.clone());
         Ok(connected)
+    }
+
+    async fn reset(&self) {
+        *self.channel.lock().await = None;
+        *self.connection.lock().await = None;
     }
 }
 
@@ -131,14 +145,15 @@ fn headers_from_delivery(delivery: &Delivery) -> BTreeMap<String, String> {
 impl Broker for RabbitBroker {
     #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "rabbitmq"), err)]
     async fn connect(&self) -> Result<()> {
+        self.closed.store(false, Ordering::Relaxed);
         let _ = self.channel().await?;
         Ok(())
     }
 
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "rabbitmq"), err)]
     async fn disconnect(&self) -> Result<()> {
-        *self.channel.lock().await = None;
-        *self.connection.lock().await = None;
+        self.closed.store(true, Ordering::Relaxed);
+        self.reset().await;
         Ok(())
     }
 
@@ -172,66 +187,41 @@ impl Broker for RabbitBroker {
         err
     )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
-        let channel = self.channel().await?;
-        let queue = channel
-            .queue_declare(
-                "".into(),
-                QueueDeclareOptions {
-                    exclusive: true,
-                    auto_delete: true,
-                    ..QueueDeclareOptions::default()
-                },
-                FieldTable::default(),
-            )
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
-            })?;
-        channel
-            .queue_bind(
-                queue.name().as_str().into(),
-                EXCHANGE.into(),
-                topic.into(),
-                QueueBindOptions::default(),
-                FieldTable::default(),
-            )
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
-            })?;
-        let mut consumer = channel
-            .basic_consume(
-                queue.name().as_str().into(),
-                "".into(),
-                BasicConsumeOptions::default(),
-                FieldTable::default(),
-            )
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
-            })?;
+        let closed = Arc::clone(&self.closed);
+        let broker = RabbitBroker {
+            url: self.url.clone(),
+            connection: Mutex::new(None),
+            channel: Mutex::new(None),
+            closed: Arc::clone(&closed),
+        };
+        let (channel, consumer) = open_consumer(&broker, topic).await?;
         let topic_owned = topic.to_owned();
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
-                while let Some(delivery) = consumer.next().await {
-                    let Ok(delivery) = delivery else {
+                let mut current = Some((channel, consumer));
+                loop {
+                    if closed.load(Ordering::Relaxed) {
                         break;
-                    };
-                    let mut message = Message {
-                        header: headers_from_delivery(&delivery),
-                        body: bytes::Bytes::from(delivery.data.clone()),
-                    };
-                    if message.header_get("Micro-Topic").is_none() {
-                        message.header_set("Micro-Topic", topic_owned.clone());
                     }
-                    let event = Event {
-                        id: micro_core::util::unique_id("rabbitmq"),
-                        topic: topic_owned.clone(),
-                        message,
-                        timestamp: micro_core::util::unix_seconds(),
+                    let (channel, mut consumer) = match current.take() {
+                        Some(pair) => pair,
+                        None => match open_consumer(&broker, &topic_owned).await {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err.detail,
+                                    "rabbitmq subscription failed; reconnecting"
+                                );
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                        },
                     };
-                    handler(event).await;
-                    let _ = delivery.acker.ack(BasicAckOptions::default()).await;
+                    run_consumer(&mut consumer, &topic_owned, handler.clone()).await;
+                    drop(consumer);
+                    drop(channel);
+                    broker.reset().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             },
             tracing::Span::current(),
@@ -244,6 +234,65 @@ impl Broker for RabbitBroker {
 
     fn string(&self) -> String {
         "rabbitmq".to_owned()
+    }
+}
+
+async fn open_consumer(broker: &RabbitBroker, topic: &str) -> Result<(Channel, Consumer)> {
+    let channel = broker.channel().await?;
+    let queue = channel
+        .queue_declare(
+            "".into(),
+            QueueDeclareOptions {
+                exclusive: false,
+                auto_delete: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string()))?;
+    channel
+        .queue_bind(
+            queue.name().as_str().into(),
+            EXCHANGE.into(),
+            topic.into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string()))?;
+    let consumer = channel
+        .basic_consume(
+            queue.name().as_str().into(),
+            "".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string()))?;
+    Ok((channel, consumer))
+}
+
+async fn run_consumer(consumer: &mut Consumer, topic: &str, handler: Handler) {
+    while let Some(delivery) = consumer.next().await {
+        let Ok(delivery) = delivery else {
+            break;
+        };
+        let mut message = Message {
+            header: headers_from_delivery(&delivery),
+            body: bytes::Bytes::from(delivery.data.clone()),
+        };
+        if message.header_get("Micro-Topic").is_none() {
+            message.header_set("Micro-Topic", topic.to_owned());
+        }
+        let event = Event {
+            id: micro_core::util::unique_id("rabbitmq"),
+            topic: topic.to_owned(),
+            message,
+            timestamp: micro_core::util::unix_seconds(),
+        };
+        handler(event).await;
+        let _ = delivery.acker.ack(BasicAckOptions::default()).await;
     }
 }
 

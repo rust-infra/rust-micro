@@ -134,7 +134,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `consul` | agent registration with hash/PassTTL reuse, blocking health queries, zlib/hex `v-`/`e-`/`t-` tags |
 | `nats` | JSON broker envelope publish/subscribe |
 | `redis` | Redis pub/sub broker |
-| `rabbitmq` | `micro` topic exchange, raw body/headers, ack |
+| `rabbitmq` | `micro` topic exchange, raw body/headers, ack, reconnect/resubscribe |
 | `kafka` | rskafka record producer and latest-offset consumer |
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 

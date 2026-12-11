@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
 | **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；tonic gRPC transport | `transport(nats)`；跨驱动 TLS 和连接池 |
 | **编解码** | JSON、Protobuf、JSON-RPC/ProtoRPC 帧、bytes、text | 增补 codec 组合和未覆盖协议的 Go 对拍 |
 | **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
-| **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；events memory | `events(file)`；RabbitMQ durable subscriber/reconnect；Kafka partition assignment 与 consumer groups |
+| **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；events memory | `events(file)`；RabbitMQ durable subscriber；Kafka partition assignment 与 consumer groups |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
 | **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace 基础端点 | 各协议 TLS、OpenTelemetry propagator、历史 trace store、完整请求/连接指标 |
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
