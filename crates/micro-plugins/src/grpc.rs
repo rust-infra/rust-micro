@@ -176,7 +176,7 @@ fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Resu
     let config = ClientTlsConfig::new().domain_name(domain);
     let config = match &options.trusted_ca_pem {
         Some(pem) => config.ca_certificate(Certificate::from_pem(pem)),
-        None => config.with_webpki_roots(),
+        None => config.with_native_roots(),
     };
     endpoint.tls_config(config).map_err(|err| {
         Error::bad_request(

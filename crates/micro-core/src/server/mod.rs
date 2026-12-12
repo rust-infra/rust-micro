@@ -988,7 +988,8 @@ async fn serve_stream(
         .unwrap_or_default()
         .to_owned();
     let request_id = request_header(&frame, "Micro-Id")
-        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+        .unwrap_or_default()
+        .to_owned();
     let stream_id = request_header(&frame, "Micro-Stream")
         .unwrap_or(&request_id)
         .to_owned();
@@ -1049,6 +1050,9 @@ fn request_header<'a>(frame: &'a Frame, name: &str) -> Option<&'a str> {
 }
 
 fn set_response_header(frame: &mut Frame, name: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
     frame.header_set(name, value);
     frame.header_set(format!("X-{name}"), value);
 }
@@ -1112,7 +1116,8 @@ async fn dispatch(
         .unwrap_or_default()
         .to_owned();
     let request_id = request_header(&frame, "Micro-Id")
-        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+        .unwrap_or_default()
+        .to_owned();
     state.request();
 
     let handler = handlers.read().get(&endpoint).cloned();

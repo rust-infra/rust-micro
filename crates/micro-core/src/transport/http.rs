@@ -633,7 +633,13 @@ fn client_tls_config(options: &TlsOptions, version: HttpVersion) -> Result<Clien
                 })?;
             }
         } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let native = rustls_native_certs::load_native_certs();
+            for certificate in native.certs {
+                let _ = roots.add(certificate);
+            }
+            if roots.is_empty() {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
         }
         ClientConfig::builder()
             .with_root_certificates(roots)
@@ -790,6 +796,9 @@ fn no_proxy_matches(host: &str, address: &str, list: &str) -> bool {
         if entry == "*" {
             return true;
         }
+        if entry.contains('/') {
+            return cidr_matches(host, entry);
+        }
         let entry = entry.trim_start_matches('.');
         let (entry_host, entry_port) = match entry.rsplit_once(':') {
             Some((candidate, port_text)) if !candidate.contains(':') => {
@@ -814,6 +823,31 @@ fn host_matches(host: &str, entry: &str) -> bool {
         || host
             .to_ascii_lowercase()
             .ends_with(&format!(".{}", entry.to_ascii_lowercase()))
+}
+
+/// Matches `NO_PROXY` CIDR entries such as `10.0.0.0/8`.
+fn cidr_matches(host: &str, entry: &str) -> bool {
+    let Some((network, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let (Ok(network), Ok(prefix), Ok(host)) = (
+        network.parse::<IpAddr>(),
+        prefix.parse::<u8>(),
+        host.parse::<IpAddr>(),
+    ) else {
+        return false;
+    };
+    match (host, network) {
+        (IpAddr::V4(host), IpAddr::V4(network)) if prefix <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            (u32::from(host) & mask) == (u32::from(network) & mask)
+        }
+        (IpAddr::V6(host), IpAddr::V6(network)) if prefix <= 128 => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            (u128::from(host) & mask) == (u128::from(network) & mask)
+        }
+        _ => false,
+    }
 }
 
 async fn proxy_connect(mut stream: Stream, target: &str, proxy: &ProxyTarget) -> Result<Stream> {
@@ -1907,6 +1941,9 @@ mod tests {
             "api.example.com:8080",
             "example.com:9090"
         ));
+        assert!(no_proxy_matches("10.1.2.3", "10.1.2.3:80", "10.0.0.0/8"));
+        assert!(!no_proxy_matches("11.1.2.3", "11.1.2.3:80", "10.0.0.0/8"));
+        assert!(no_proxy_matches("::1", "[::1]:80", "::1/128"));
     }
 
     #[tokio::test]

@@ -338,12 +338,9 @@ fn apply_request_headers(
     include_stream: bool,
 ) {
     for (key, value) in context.metadata().iter() {
-        // Go drops the pub/sub topic for unary calls only. A unary call must
-        // not inherit Micro-Stream from a stream handler's context, or the peer
-        // treats it as a stream. Stream opens copy the full metadata.
-        if !include_stream
-            && (key.eq_ignore_ascii_case("Micro-Topic") || key.eq_ignore_ascii_case("Micro-Stream"))
-        {
+        // Go drops the pub/sub topic for unary calls only; all other metadata,
+        // including Micro-Stream, is copied. Stream opens copy everything.
+        if !include_stream && key.eq_ignore_ascii_case("Micro-Topic") {
             continue;
         }
         frame.header_set(key, value);
@@ -1745,7 +1742,7 @@ mod tests {
         assert_eq!(unary.header_get("Accept"), Some(CONTENT_TYPE_JSON));
         assert_eq!(unary.header_get("Timeout"), Some("5000000000"));
         assert_eq!(unary.header_get("Micro-Topic"), None);
-        assert_eq!(unary.header_get("Micro-Stream"), None);
+        assert_eq!(unary.header_get("Micro-Stream"), Some("stream-1"));
         assert_eq!(unary.header_get("X-Custom"), Some("yes"));
 
         let stream = request_frame_for(

@@ -37,7 +37,7 @@ tokio = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tokio-util = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-webpki-roots"] }
+tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-native-roots"] }
 tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
 webpki-roots = { workspace = true, optional = true }
