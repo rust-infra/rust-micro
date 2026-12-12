@@ -17,7 +17,7 @@ async-trait.workspace = true
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
-etcd-client = { workspace = true, optional = true }
+etcd-client = { workspace = true, optional = true, features = ["tls-ring", "tls-webpki-roots"] }
 flate2 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
@@ -28,6 +28,7 @@ rcgen = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
 krafka = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -39,6 +40,7 @@ tokio-util = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-webpki-roots"] }
 tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
+webpki-roots = { workspace = true, optional = true }
 
 [build-dependencies]
 prost-build = { version = "0.14", default-features = false }
@@ -63,9 +65,20 @@ grpc = [
     "dep:tonic",
     "dep:tonic-prost",
 ]
-etcd = ["dep:etcd-client", "dep:serde_json", "dep:tokio"]
+etcd = ["dep:etcd-client", "dep:rustls", "dep:serde_json", "dep:tokio"]
 consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
-nats = ["dep:async-nats", "dep:base64", "dep:bytes", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio"]
+nats = [
+    "dep:async-nats",
+    "dep:base64",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:webpki-roots",
+]
 redis = ["dep:base64", "dep:bytes", "dep:futures-util", "dep:redis", "dep:serde", "dep:serde_json", "dep:tokio"]
 rabbitmq = ["dep:base64", "dep:bytes", "dep:chrono", "dep:futures-util", "dep:lapin", "dep:serde", "dep:serde_json", "dep:tokio"]
 kafka = ["dep:base64", "dep:bytes", "dep:krafka", "dep:serde", "dep:serde_json", "dep:tokio"]

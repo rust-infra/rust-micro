@@ -69,6 +69,38 @@ impl ConsulRegistry {
         &self.base
     }
 
+    /// Switches to HTTPS with the given certificate settings.
+    ///
+    /// # Errors
+    /// Fails when the CA certificate or HTTP client cannot be built.
+    pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Result<Self> {
+        let mut builder = reqwest::Client::builder();
+        if tls.insecure_skip_verify {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(pem) = &tls.trusted_ca_pem {
+            let certificate = reqwest::Certificate::from_pem(pem).map_err(|err| {
+                Error::bad_request(
+                    "go.micro.registry.consul",
+                    format!("TLS trust certificate: {err}"),
+                )
+            })?;
+            builder = builder.add_root_certificate(certificate);
+        }
+        self.client = builder.build().map_err(|err| {
+            Error::internal_server_error(
+                "go.micro.registry.consul",
+                format!("TLS HTTP client: {err}"),
+            )
+        })?;
+        if let Some(rest) = self.base.strip_prefix("http://") {
+            self.base = format!("https://{rest}");
+        } else if !self.base.starts_with("https://") {
+            self.base = format!("https://{}", self.base);
+        }
+        Ok(self)
+    }
+
     async fn get_health(&self, name: &str) -> Result<Vec<HealthEntry>> {
         self.get_health_with_index(name, None)
             .await
@@ -747,5 +779,13 @@ mod tests {
         assert_eq!(deregister_after(1), 65);
         assert_eq!(deregister_after(60), 65);
         assert_eq!(deregister_after(120), 125);
+    }
+
+    #[test]
+    fn tls_switches_to_https() {
+        let registry = ConsulRegistry::new(&["127.0.0.1:8500".to_owned()])
+            .with_tls(micro_core::transport::TlsOptions::insecure())
+            .expect("TLS client");
+        assert_eq!(registry.base(), "https://127.0.0.1:8500");
     }
 }

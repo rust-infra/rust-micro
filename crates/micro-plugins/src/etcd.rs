@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use etcd_client::{
-    Client, EventType as EtcdEventType, GetOptions, PutOptions, WatchOptions as EtcdWatchOptions,
-    WatchResponse, WatchStream,
+    Client, ConnectOptions, EventType as EtcdEventType, GetOptions, PutOptions,
+    WatchOptions as EtcdWatchOptions, WatchResponse, WatchStream,
 };
 use micro_core::{
     errors::{Error, Result},
@@ -25,6 +25,7 @@ const PREFIX: &str = "/micro/registry/";
 /// etcd registry.
 pub struct EtcdRegistry {
     endpoints: Vec<String>,
+    tls: Option<Arc<micro_core::transport::TlsOptions>>,
     client: Mutex<Option<Client>>,
     leases: Mutex<BTreeMap<String, i64>>,
     hashes: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -56,10 +57,21 @@ impl EtcdRegistry {
                     })
                     .collect()
             },
+            tls: None,
             client: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
             hashes: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Connects with TLS, using the given certificate settings.
+    ///
+    /// etcd's client does not expose a verifier hook, so
+    /// `insecure_skip_verify` is rejected instead of silently ignored.
+    #[must_use]
+    pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Self {
+        self.tls = Some(Arc::new(tls));
+        self
     }
 
     async fn client(&self) -> Result<Client> {
@@ -67,12 +79,37 @@ impl EtcdRegistry {
         if let Some(client) = client.as_ref() {
             return Ok(client.clone());
         }
-        let connected = Client::connect(self.endpoints.clone(), None)
+        let options = match &self.tls {
+            Some(tls) => {
+                if tls.insecure_skip_verify {
+                    return Err(Error::bad_request(
+                        "go.micro.registry.etcd",
+                        "etcd TLS cannot disable certificate verification",
+                    ));
+                }
+                ensure_crypto_provider();
+                let config = etcd_client::TlsOptions::new();
+                let config = match &tls.trusted_ca_pem {
+                    Some(pem) => config.ca_certificate(etcd_client::Certificate::from_pem(pem)),
+                    None => config.with_webpki_roots(),
+                };
+                Some(ConnectOptions::new().with_tls(config))
+            }
+            None => None,
+        };
+        let connected = Client::connect(self.endpoints.clone(), options)
             .await
             .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
         *client = Some(connected.clone());
         Ok(connected)
     }
+}
+
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn node_path(service: &str, id: &str) -> String {
@@ -562,5 +599,15 @@ mod tests {
             "/micro/registry/greeter/node-1"
         );
         assert_eq!(service_path("greeter"), "/micro/registry/greeter/");
+    }
+
+    #[tokio::test]
+    async fn insecure_tls_is_rejected_before_connecting() {
+        let registry =
+            EtcdRegistry::new(&[]).with_tls(micro_core::transport::TlsOptions::insecure());
+        let Err(error) = registry.client().await else {
+            panic!("insecure TLS should be rejected");
+        };
+        assert_eq!(error.code, 400);
     }
 }

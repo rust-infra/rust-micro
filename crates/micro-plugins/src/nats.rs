@@ -16,6 +16,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 /// NATS broker.
 pub struct NatsBroker {
     url: String,
+    tls: Option<Arc<micro_core::transport::TlsOptions>>,
     client: Mutex<Option<async_nats::Client>>,
 }
 
@@ -38,8 +39,16 @@ impl NatsBroker {
             } else {
                 url
             },
+            tls: None,
             client: Mutex::new(None),
         }
+    }
+
+    /// Requires TLS, using the given certificate settings.
+    #[must_use]
+    pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Self {
+        self.tls = Some(Arc::new(tls));
+        self
     }
 
     async fn client(&self) -> Result<async_nats::Client> {
@@ -47,7 +56,14 @@ impl NatsBroker {
         if let Some(client) = client.as_ref() {
             return Ok(client.clone());
         }
-        let connected = async_nats::connect(&self.url)
+        let mut options = async_nats::ConnectOptions::new();
+        if let Some(tls) = &self.tls {
+            options = options
+                .require_tls(true)
+                .tls_client_config(crate::tls::client_config(tls)?);
+        }
+        let connected = options
+            .connect(self.url.as_str())
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
         *client = Some(connected.clone());
@@ -221,5 +237,13 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn tls_client_configs_build() {
+        crate::tls::client_config(&micro_core::transport::TlsOptions::default())
+            .expect("webpki roots");
+        crate::tls::client_config(&micro_core::transport::TlsOptions::insecure())
+            .expect("insecure");
     }
 }

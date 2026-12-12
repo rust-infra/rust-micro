@@ -29,6 +29,7 @@ const EXCHANGE: &str = "micro";
 /// RabbitMQ broker.
 pub struct RabbitBroker {
     url: String,
+    tls: Option<Arc<micro_core::transport::TlsOptions>>,
     connection: Mutex<Option<Connection>>,
     channel: Mutex<Option<Channel>>,
     closed: Arc<AtomicBool>,
@@ -53,10 +54,21 @@ impl RabbitBroker {
             } else {
                 url
             },
+            tls: None,
             connection: Mutex::new(None),
             channel: Mutex::new(None),
             closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Connects with TLS (`amqps://`), trusting the configured CA.
+    ///
+    /// lapin does not expose a verifier hook, so `insecure_skip_verify` is
+    /// rejected instead of silently ignored.
+    #[must_use]
+    pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Self {
+        self.tls = Some(Arc::new(tls));
+        self
     }
 
     async fn channel(&self) -> Result<Channel> {
@@ -64,11 +76,45 @@ impl RabbitBroker {
         if let Some(channel) = channel.as_ref() {
             return Ok(channel.clone());
         }
-        let connection = Connection::connect(&self.url, ConnectionProperties::default())
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
-            })?;
+        let connection = if let Some(tls) = &self.tls {
+            if tls.insecure_skip_verify {
+                return Err(Error::bad_request(
+                    "go.micro.broker.rabbitmq",
+                    "RabbitMQ TLS cannot disable certificate verification",
+                ));
+            }
+            let cert_chain = tls
+                .trusted_ca_pem
+                .as_ref()
+                .map(|pem| String::from_utf8_lossy(pem).into_owned());
+            let url = if let Some(rest) = self.url.strip_prefix("amqp://") {
+                format!("amqps://{rest}")
+            } else if self.url.starts_with("amqps://") {
+                self.url.clone()
+            } else {
+                format!("amqps://{}", self.url)
+            };
+            lapin::DefaultConnectionBuilder::new()
+                .map_err(|err| {
+                    Error::internal_server_error("go.micro.broker.rabbitmq", err.to_string())
+                })?
+                .with_uri_str(url)
+                .with_tls_config(lapin::tcp::OwnedTLSConfig {
+                    identity: None,
+                    cert_chain,
+                })
+                .connect()
+                .await
+                .map_err(|err| {
+                    Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
+                })?
+        } else {
+            Connection::connect(&self.url, ConnectionProperties::default())
+                .await
+                .map_err(|err| {
+                    Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
+                })?
+        };
         let connected = connection.create_channel().await.map_err(|err| {
             Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
         })?;
@@ -364,6 +410,7 @@ impl Broker for RabbitBroker {
         let closed = Arc::clone(&self.closed);
         let broker = RabbitBroker {
             url: self.url.clone(),
+            tls: self.tls.clone(),
             connection: Mutex::new(None),
             channel: Mutex::new(None),
             closed: Arc::clone(&closed),
@@ -614,5 +661,13 @@ mod tests {
         assert!(!transient.durable);
         assert!(transient.auto_delete);
         assert!(!transient.exclusive);
+    }
+
+    #[tokio::test]
+    async fn insecure_tls_is_rejected_before_connecting() {
+        let broker = RabbitBroker::new("amqp://127.0.0.1:5672")
+            .with_tls(micro_core::transport::TlsOptions::insecure());
+        let error = broker.connect().await.expect_err("insecure TLS");
+        assert_eq!(error.code, 400);
     }
 }
