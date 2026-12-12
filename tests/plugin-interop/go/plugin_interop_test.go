@@ -216,6 +216,10 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 					"--topic", pattern,
 				)
 				process.line(t, "READY")
+				// NATS registers a wildcard subscription asynchronously on the
+				// server; a publish from another connection can otherwise be
+				// matched before the subscription is visible.
+				time.Sleep(100 * time.Millisecond)
 				if err := instance.Publish(published, &broker.Message{
 					Header: map[string]string{"X-Interop": "from-go"},
 					Body:   []byte(goBody),
