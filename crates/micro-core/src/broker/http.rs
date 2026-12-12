@@ -33,11 +33,19 @@ const MAX_HEADER_LINE: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WireMessage {
-    #[serde(default, rename = "Header")]
+    #[serde(default, rename = "Header", deserialize_with = "null_default")]
     header: BTreeMap<String, String>,
-    #[serde(default, rename = "Body")]
+    #[serde(default, rename = "Body", deserialize_with = "null_default")]
     body: String,
 }
 
@@ -630,6 +638,15 @@ mod tests {
                 decode_base64(&encode_base64(value)).expect("decode"),
                 bytes::Bytes::copy_from_slice(value)
             );
+        }
+    }
+
+    #[test]
+    fn wire_message_accepts_missing_or_null_fields() {
+        for raw in [r#"{}"#, r#"{"Header":null,"Body":null}"#] {
+            let wire: WireMessage = serde_json::from_str(raw).expect("wire message");
+            assert!(wire.header.is_empty());
+            assert!(wire.body.is_empty());
         }
     }
 

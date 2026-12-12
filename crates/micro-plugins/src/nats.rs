@@ -3,25 +3,15 @@
 //! Messages use go-micro's JSON codec shape (`header` plus base64 `body`), so a
 //! Go service using the NATS broker can exchange events with this driver.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use futures_util::StreamExt as _;
 use micro_core::{
     broker::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber},
     errors::{Error, Result},
 };
-use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, task::JoinHandle};
-
-fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 /// NATS broker.
 pub struct NatsBroker {
@@ -65,45 +55,13 @@ impl NatsBroker {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct WireMessage {
-    #[serde(default, deserialize_with = "null_default")]
-    header: BTreeMap<String, String>,
-    body: String,
-}
-
-fn encode_message(message: &Message) -> Result<Vec<u8>> {
-    serde_json::to_vec(&WireMessage {
-        header: message.header.clone(),
-        body: base64::engine::general_purpose::STANDARD.encode(&message.body),
-    })
-    .map_err(|err| Error::internal_server_error("go.micro.broker.nats", err.to_string()))
-}
-
-fn decode_message(raw: &[u8]) -> Message {
-    match serde_json::from_slice::<WireMessage>(raw) {
-        Ok(wire) => Message {
-            header: wire.header,
-            body: base64::engine::general_purpose::STANDARD
-                .decode(wire.body)
-                .map(bytes::Bytes::from)
-                .unwrap_or_else(|_| bytes::Bytes::copy_from_slice(raw)),
-        },
-        Err(_) => Message {
-            header: BTreeMap::new(),
-            body: bytes::Bytes::copy_from_slice(raw),
-        },
-    }
-}
-
-fn message_event(message: &async_nats::Message) -> Event {
-    Event {
+fn message_event(message: &async_nats::Message) -> std::result::Result<Event, String> {
+    Ok(Event {
         id: micro_core::util::unique_id("nats"),
         topic: message.subject.to_string(),
-        message: decode_message(&message.payload),
+        message: crate::wire::try_decode(&message.payload)?,
         timestamp: micro_core::util::unix_seconds(),
-    }
+    })
 }
 
 struct NatsSubscriber {
@@ -144,7 +102,7 @@ impl Broker for NatsBroker {
         err
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
-        let payload = encode_message(&message)?;
+        let payload = crate::wire::encode(&message)?;
         let client = self.client().await?;
         client
             .publish(topic.to_owned(), bytes::Bytes::from(payload))
@@ -186,7 +144,12 @@ impl Broker for NatsBroker {
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 while let Some(message) = subscriber.next().await {
-                    handler(message_event(&message)).await;
+                    match message_event(&message) {
+                        Ok(event) => handler(event).await,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "nats broker envelope decode failed");
+                        }
+                    }
                 }
             },
             tracing::Span::current(),
@@ -221,18 +184,16 @@ pub fn register() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn wire_roundtrip_keeps_headers_and_body() {
-        let mut message = Message {
-            body: bytes::Bytes::from_static(b"hello"),
-            ..Message::default()
-        };
-        message.header_set("Micro-Topic", "orders");
-        let encoded = encode_message(&message).expect("encode");
-        let text = String::from_utf8_lossy(&encoded);
-        assert!(text.contains("\"Header\""));
-        assert!(text.contains("\"Body\""));
-        assert_eq!(decode_message(&encoded), message);
+    fn nats_message(subject: &'static str, payload: bytes::Bytes) -> async_nats::Message {
+        async_nats::Message {
+            subject: subject.into(),
+            reply: None,
+            payload,
+            headers: None,
+            status: None,
+            description: None,
+            length: 0,
+        }
     }
 
     #[test]
@@ -242,17 +203,23 @@ mod tests {
             ..Message::default()
         };
         payload_message.header_set("X-Test", "yes");
-        let nats_message = async_nats::Message {
-            subject: "orders.created".into(),
-            reply: None,
-            payload: bytes::Bytes::from(encode_message(&payload_message).expect("encode")),
-            headers: None,
-            status: None,
-            description: None,
-            length: 0,
-        };
-        let event = message_event(&nats_message);
+        let event = message_event(&nats_message(
+            "orders.created",
+            bytes::Bytes::from(crate::wire::encode(&payload_message).expect("encode")),
+        ))
+        .expect("event");
         assert_eq!(event.topic, "orders.created");
         assert_eq!(event.message, payload_message);
+    }
+
+    #[test]
+    fn malformed_payload_is_not_delivered() {
+        assert!(
+            message_event(&nats_message(
+                "orders.created",
+                bytes::Bytes::from_static(b"not-json"),
+            ))
+            .is_err()
+        );
     }
 }

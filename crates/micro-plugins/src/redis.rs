@@ -56,13 +56,13 @@ impl RedisBroker {
     }
 }
 
-fn message_event(message: &redis::Msg) -> Event {
-    Event {
+fn message_event(message: &redis::Msg) -> std::result::Result<Event, String> {
+    Ok(Event {
         id: micro_core::util::unique_id("redis"),
         topic: message.get_channel_name().to_owned(),
-        message: crate::wire::decode(message.get_payload_bytes()),
+        message: crate::wire::try_decode(message.get_payload_bytes())?,
         timestamp: micro_core::util::unix_seconds(),
-    }
+    })
 }
 
 struct RedisSubscriber {
@@ -133,7 +133,12 @@ impl Broker for RedisBroker {
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 while let Some(message) = stream.next().await {
-                    handler(message_event(&message)).await;
+                    match message_event(&message) {
+                        Ok(event) => handler(event).await,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "redis broker envelope decode failed");
+                        }
+                    }
                 }
             },
             tracing::Span::current(),
@@ -168,6 +173,16 @@ pub fn register() {
 mod tests {
     use super::*;
 
+    fn redis_msg(channel: &[u8], payload: Vec<u8>) -> redis::Msg {
+        let raw = redis::Value::Array(vec![
+            redis::Value::BulkString(b"pmessage".to_vec()),
+            redis::Value::BulkString(b"orders.*".to_vec()),
+            redis::Value::BulkString(channel.to_vec()),
+            redis::Value::BulkString(payload),
+        ]);
+        redis::Msg::from_value(&raw).expect("redis message")
+    }
+
     #[test]
     fn event_uses_delivered_channel_name() {
         let mut message = Message {
@@ -176,15 +191,13 @@ mod tests {
         };
         message.header_set("X-Test", "1");
         let payload = crate::wire::encode(&message).expect("encode");
-        let raw = redis::Value::Array(vec![
-            redis::Value::BulkString(b"pmessage".to_vec()),
-            redis::Value::BulkString(b"orders.*".to_vec()),
-            redis::Value::BulkString(b"orders.created".to_vec()),
-            redis::Value::BulkString(payload),
-        ]);
-        let redis_msg = redis::Msg::from_value(&raw).expect("redis message");
-        let event = message_event(&redis_msg);
+        let event = message_event(&redis_msg(b"orders.created", payload)).expect("event");
         assert_eq!(event.topic, "orders.created");
         assert_eq!(event.message, message);
+    }
+
+    #[test]
+    fn malformed_payload_is_not_delivered() {
+        assert!(message_event(&redis_msg(b"orders.created", b"not-json".to_vec())).is_err());
     }
 }

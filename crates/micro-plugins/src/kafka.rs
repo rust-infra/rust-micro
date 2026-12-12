@@ -128,9 +128,11 @@ struct KafkaSubscriber {
     consumer: Arc<Consumer>,
 }
 
-fn record_message(record: &ConsumerRecord) -> Option<Message> {
-    let value = record.value.as_deref()?;
-    let mut message = crate::wire::decode(value);
+fn record_message(record: &ConsumerRecord) -> std::result::Result<Option<Message>, String> {
+    let Some(value) = record.value.as_deref() else {
+        return Ok(None);
+    };
+    let mut message = crate::wire::try_decode(value)?;
     for (key, value) in &record.headers {
         let value = value
             .as_deref()
@@ -142,7 +144,7 @@ fn record_message(record: &ConsumerRecord) -> Option<Message> {
     if message.header_get("Content-Type").is_none() {
         message.header_set("Content-Type", "application/json");
     }
-    Some(message)
+    Ok(Some(message))
 }
 
 #[async_trait]
@@ -315,16 +317,21 @@ impl Broker for KafkaBroker {
                         continue;
                     }
                     for record in records {
-                        let Some(message) = record_message(&record) else {
-                            continue;
-                        };
-                        handler(Event {
-                            id: micro_core::util::unique_id("kafka"),
-                            topic: record.topic.to_string(),
-                            message,
-                            timestamp: micro_core::util::unix_seconds(),
-                        })
-                        .await;
+                        match record_message(&record) {
+                            Ok(Some(message)) => {
+                                handler(Event {
+                                    id: micro_core::util::unique_id("kafka"),
+                                    topic: record.topic.to_string(),
+                                    message,
+                                    timestamp: micro_core::util::unix_seconds(),
+                                })
+                                .await;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "kafka broker envelope decode failed");
+                            }
+                        }
                     }
                     if let Err(err) = task_consumer.commit().await {
                         tracing::warn!(error = %err, "kafka offset commit failed");
@@ -392,6 +399,7 @@ mod tests {
                 ("X-Override", Some(b"record".as_slice())),
             ],
         ))
+        .expect("decode")
         .expect("message");
 
         assert_eq!(message.body, "hello");
@@ -408,6 +416,7 @@ mod tests {
             Some(br#"{"Header":{},"Body":"aGVsbG8="}"#),
             &[("Content-Type", Some(b"application/custom".as_slice()))],
         ))
+        .expect("decode")
         .expect("message");
 
         assert_eq!(
@@ -419,6 +428,15 @@ mod tests {
 
     #[test]
     fn record_without_value_is_skipped() {
-        assert!(record_message(&record(None, &[])).is_none());
+        assert!(
+            record_message(&record(None, &[]))
+                .expect("decode")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_record_is_not_delivered() {
+        assert!(record_message(&record(Some(b"not-json"), &[])).is_err());
     }
 }

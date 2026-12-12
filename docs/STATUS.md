@@ -144,11 +144,16 @@ overridden. The Rust suite passed against real gRPC, etcd, Consul, NATS, Redis,
 RabbitMQ, Kafka, PostgreSQL, MySQL, and SQLite services. NATS queue groups split
 messages across subscriptions, a RabbitMQ durable queue retained a message
 published while no consumer was connected, and Kafka consumers joined a group
-and resumed from committed offsets. The Go module passed both broker directions
-for NATS, Redis, RabbitMQ, and Kafka, asserting body and header propagation,
-plus cross-language queue groups for NATS, RabbitMQ, and Kafka, and both
-registry directions for Consul and etcd with metadata and endpoint assertions.
-SQL and gRPC are covered by the Rust plugin suite, not the Go plugin module.
+and resumed from committed offsets. Broker drivers decode the go-micro JSON
+envelope with Go's `encoding/json` rules: field names are case-insensitive,
+missing or null fields are empty, and malformed payloads are logged and dropped
+instead of delivered raw. The HTTP broker likewise accepts a null `Header` or
+`Body` from a Go publisher with an empty body. The Go module passed both broker
+directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and header
+propagation, plus cross-language queue groups for NATS, RabbitMQ, and Kafka, and
+both registry directions for Consul and etcd with metadata and endpoint
+assertions. SQL and gRPC are covered by the Rust plugin suite, not the Go
+plugin module.
 
 ## Go interop
 

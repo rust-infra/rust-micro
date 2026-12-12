@@ -1,4 +1,8 @@
 //! Shared broker wire envelope: `{header, body(base64)}`.
+//!
+//! Decoding mirrors Go's `encoding/json` unmarshal into `broker.Message`:
+//! field names are case-insensitive, missing or null fields are empty, and a
+//! malformed envelope is an error instead of a raw-body event.
 
 use std::collections::BTreeMap;
 
@@ -7,46 +11,69 @@ use micro_core::{
     broker::Message,
     errors::{Error, Result},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct WireMessage {
-    #[serde(default, deserialize_with = "null_default")]
-    header: BTreeMap<String, String>,
+struct WireMessage<'a> {
+    header: &'a BTreeMap<String, String>,
     body: String,
 }
 
 pub(crate) fn encode(message: &Message) -> Result<Vec<u8>> {
     serde_json::to_vec(&WireMessage {
-        header: message.header.clone(),
+        header: &message.header,
         body: base64::engine::general_purpose::STANDARD.encode(&message.body),
     })
     .map_err(|err| Error::internal_server_error("go.micro.broker", err.to_string()))
 }
 
-pub(crate) fn decode(raw: &[u8]) -> Message {
-    match serde_json::from_slice::<WireMessage>(raw) {
-        Ok(wire) => Message {
-            header: wire.header,
-            body: base64::engine::general_purpose::STANDARD
-                .decode(wire.body)
-                .map(bytes::Bytes::from)
-                .unwrap_or_else(|_| bytes::Bytes::copy_from_slice(raw)),
-        },
-        Err(_) => Message {
-            header: BTreeMap::new(),
-            body: bytes::Bytes::copy_from_slice(raw),
-        },
+pub(crate) fn try_decode(raw: &[u8]) -> std::result::Result<Message, String> {
+    let value: serde_json::Value = serde_json::from_slice(raw).map_err(|err| err.to_string())?;
+    if value.is_null() {
+        return Ok(Message::default());
     }
+    let object = value
+        .as_object()
+        .ok_or_else(|| "broker envelope must be a JSON object".to_owned())?;
+    let field = |name: &str| {
+        object
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    };
+
+    let mut header = BTreeMap::new();
+    match field("Header") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(entries)) => {
+            for (key, value) in entries {
+                match value {
+                    serde_json::Value::String(text) => {
+                        header.insert(key.clone(), text.clone());
+                    }
+                    serde_json::Value::Null => {
+                        header.insert(key.clone(), String::new());
+                    }
+                    _ => return Err(format!("header {key} must be a string")),
+                }
+            }
+        }
+        Some(_) => return Err("header must be an object".to_owned()),
+    }
+
+    let body = match field("Body") {
+        None | Some(serde_json::Value::Null) => bytes::Bytes::new(),
+        Some(serde_json::Value::String(text)) => bytes::Bytes::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|err| err.to_string())?,
+        ),
+        Some(_) => return Err("body must be a base64 string".to_owned()),
+    };
+
+    Ok(Message { header, body })
 }
 
 #[cfg(test)]
@@ -64,6 +91,52 @@ mod tests {
         let text = String::from_utf8_lossy(&encoded);
         assert!(text.contains("\"Header\""));
         assert!(text.contains("\"Body\""));
-        assert_eq!(decode(&encoded), message);
+        assert_eq!(try_decode(&encoded).expect("decode"), message);
+    }
+
+    #[test]
+    fn decodes_lenient_go_envelopes() {
+        let empty = try_decode(br#"{}"#).expect("empty envelope");
+        assert!(empty.header.is_empty());
+        assert!(empty.body.is_empty());
+
+        let null = try_decode(br#"{"Header":null,"Body":null}"#).expect("null fields");
+        assert!(null.header.is_empty());
+        assert!(null.body.is_empty());
+
+        let document = try_decode(b"null").expect("null document");
+        assert!(document.header.is_empty());
+        assert!(document.body.is_empty());
+
+        let lowercase = try_decode(br#"{"header":{"X-Test":"1"},"body":"aGVsbG8="}"#)
+            .expect("lowercase fields");
+        assert_eq!(lowercase.header.get("X-Test"), Some(&"1".to_owned()));
+        assert_eq!(lowercase.body, "hello");
+
+        let uppercase = try_decode(br#"{"HEADER":{"X-Test":"1"},"BODY":"aGVsbG8="}"#)
+            .expect("uppercase fields");
+        assert_eq!(uppercase.body, "hello");
+
+        let null_header =
+            try_decode(br#"{"Header":{"X-Test":null},"Body":""}"#).expect("null header value");
+        assert_eq!(null_header.header.get("X-Test"), Some(&String::new()));
+    }
+
+    #[test]
+    fn rejects_malformed_go_envelopes() {
+        for raw in [
+            &b"not-json"[..],
+            &b"[]"[..],
+            &br#""text""#[..],
+            &br#"{"Body":"!!!"}"#[..],
+            &br#"{"Header":{"X-Test":1},"Body":""}"#[..],
+            &br#"{"Header":[],"Body":""}"#[..],
+        ] {
+            assert!(
+                try_decode(raw).is_err(),
+                "{} must be rejected",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }
