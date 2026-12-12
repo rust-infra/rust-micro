@@ -93,6 +93,18 @@ impl EtcdRegistry {
                     Some(pem) => config.ca_certificate(etcd_client::Certificate::from_pem(pem)),
                     None => config.with_webpki_roots(),
                 };
+                let config = match (&tls.client_certificate_pem, &tls.client_private_key_pem) {
+                    (Some(certificate), Some(key)) => {
+                        config.identity(etcd_client::Identity::from_pem(certificate, key))
+                    }
+                    (None, None) => config,
+                    _ => {
+                        return Err(Error::bad_request(
+                            "go.micro.registry.etcd",
+                            "TLS client certificate and private key must be provided together",
+                        ));
+                    }
+                };
                 Some(ConnectOptions::new().with_tls(config))
             }
             None => None,

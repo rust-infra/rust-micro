@@ -605,46 +605,92 @@ fn ensure_crypto_provider() {
     });
 }
 
+fn client_identity(
+    options: &TlsOptions,
+) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>> {
+    match (
+        &options.client_certificate_pem,
+        &options.client_private_key_pem,
+    ) {
+        (Some(certificate), Some(key)) => {
+            let certificates = parse_certificates(certificate)?;
+            if certificates.is_empty() {
+                return Err(Error::bad_request(
+                    "go.micro.transport.http",
+                    "TLS client certificate chain is empty",
+                ));
+            }
+            Ok(Some((certificates, parse_private_key(key)?)))
+        }
+        (None, None) => Ok(None),
+        _ => Err(Error::bad_request(
+            "go.micro.transport.http",
+            "TLS client certificate and private key must be provided together",
+        )),
+    }
+}
+
 fn client_tls_config(options: &TlsOptions, version: HttpVersion) -> Result<ClientConfig> {
     ensure_crypto_provider();
-    let mut config = if options.insecure_skip_verify {
-        let provider = rustls::crypto::ring::default_provider();
-        let verifier = Arc::new(NoCertificateVerification(Arc::new(provider.clone())));
-        ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|err| {
-                Error::internal_server_error(
-                    "go.micro.transport.http",
-                    format!("TLS provider: {err}"),
-                )
-            })?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
-    } else {
-        let mut roots = RootCertStore::empty();
-        if let Some(pem) = &options.trusted_ca_pem {
-            for cert in parse_certificates(pem)? {
-                roots.add(cert).map_err(|err| {
-                    Error::bad_request(
+    let identity = client_identity(options)?;
+    let mut config =
+        if options.insecure_skip_verify {
+            let provider = rustls::crypto::ring::default_provider();
+            let verifier = Arc::new(NoCertificateVerification(Arc::new(provider.clone())));
+            let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|err| {
+                    Error::internal_server_error(
                         "go.micro.transport.http",
-                        format!("TLS trust certificate: {err}"),
+                        format!("TLS provider: {err}"),
                     )
-                })?;
+                })?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier);
+            match identity {
+                Some((certificates, key)) => builder
+                    .with_client_auth_cert(certificates, key)
+                    .map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.transport.http",
+                            format!("TLS client identity: {err}"),
+                        )
+                    })?,
+                None => builder.with_no_client_auth(),
             }
         } else {
-            let native = rustls_native_certs::load_native_certs();
-            for certificate in native.certs {
-                let _ = roots.add(certificate);
+            let mut roots = RootCertStore::empty();
+            if let Some(pem) = &options.trusted_ca_pem {
+                for cert in parse_certificates(pem)? {
+                    roots.add(cert).map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.transport.http",
+                            format!("TLS trust certificate: {err}"),
+                        )
+                    })?;
+                }
+            } else {
+                let native = rustls_native_certs::load_native_certs();
+                for certificate in native.certs {
+                    let _ = roots.add(certificate);
+                }
+                if roots.is_empty() {
+                    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                }
             }
-            if roots.is_empty() {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let builder = ClientConfig::builder().with_root_certificates(roots);
+            match identity {
+                Some((certificates, key)) => builder
+                    .with_client_auth_cert(certificates, key)
+                    .map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.transport.http",
+                            format!("TLS client identity: {err}"),
+                        )
+                    })?,
+                None => builder.with_no_client_auth(),
             }
-        }
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
+        };
     config.alpn_protocols = match version {
         HttpVersion::Http1 => vec![b"http/1.1".to_vec()],
         HttpVersion::H2c | HttpVersion::H2cFramed => vec![b"h2".to_vec()],
@@ -684,15 +730,40 @@ fn server_tls_config(options: &TlsOptions, address: &str) -> Result<ServerConfig
             "TLS certificate chain is empty",
         ));
     }
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .map_err(|err| {
-            Error::bad_request(
-                "go.micro.transport.http",
-                format!("TLS server certificate: {err}"),
+    let verifier = match &options.client_ca_pem {
+        Some(pem) => {
+            let mut roots = RootCertStore::empty();
+            for certificate in parse_certificates(pem)? {
+                roots.add(certificate).map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.transport.http",
+                        format!("TLS client CA certificate: {err}"),
+                    )
+                })?;
+            }
+            Some(
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
+                    .map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.transport.http",
+                            format!("TLS client verifier: {err}"),
+                        )
+                    })?,
             )
-        })?;
+        }
+        None => None,
+    };
+    let builder = match verifier {
+        Some(verifier) => ServerConfig::builder().with_client_cert_verifier(verifier),
+        None => ServerConfig::builder().with_no_client_auth(),
+    };
+    let mut config = builder.with_single_cert(certificates, key).map_err(|err| {
+        Error::bad_request(
+            "go.micro.transport.http",
+            format!("TLS server certificate: {err}"),
+        )
+    })?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -1803,6 +1874,51 @@ mod tests {
         (generated.cert.pem(), generated.signing_key.serialize_pem())
     }
 
+    struct MtlsPems {
+        ca: String,
+        server_certificate: String,
+        server_key: String,
+        client_certificate: String,
+        client_key: String,
+    }
+
+    fn mtls_pems() -> MtlsPems {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_certificate = ca_params.self_signed(&ca_key).expect("ca certificate");
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let server_key = rcgen::KeyPair::generate().expect("server key");
+        let mut server_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .expect("server params");
+        server_params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let server_certificate = server_params
+            .signed_by(&server_key, &issuer)
+            .expect("server certificate");
+
+        let client_key = rcgen::KeyPair::generate().expect("client key");
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["client".to_owned()]).expect("client params");
+        client_params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+        let client_certificate = client_params
+            .signed_by(&client_key, &issuer)
+            .expect("client certificate");
+
+        MtlsPems {
+            ca: ca_certificate.pem(),
+            server_certificate: server_certificate.pem(),
+            server_key: server_key.serialize_pem(),
+            client_certificate: client_certificate.pem(),
+            client_key: client_key.serialize_pem(),
+        }
+    }
+
     async fn tls_roundtrip(version: HttpVersion) {
         let (certificate, key) = self_signed_pem();
         let server_transport = HttpTransport::with_version_and_tls(
@@ -1902,6 +2018,64 @@ mod tests {
         let address = listener.addr().to_string();
         let client = HttpTransport::with_tls(TlsOptions::default());
         assert!(client.dial(&address).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mtls_requires_a_client_certificate() {
+        let pems = mtls_pems();
+        let server_transport = HttpTransport::with_tls(TlsOptions {
+            certificate_pem: Some(pems.server_certificate.clone().into_bytes()),
+            private_key_pem: Some(pems.server_key.into_bytes()),
+            client_ca_pem: Some(pems.ca.clone().into_bytes()),
+            ..TlsOptions::default()
+        });
+        let mut listener = server_transport
+            .listen("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.addr().to_string();
+
+        let without_identity = HttpTransport::with_tls(TlsOptions {
+            trusted_ca_pem: Some(pems.ca.clone().into_bytes()),
+            ..TlsOptions::default()
+        });
+        let mut socket = without_identity.dial(&address).await.expect("dial");
+        let mut frame = Message::default();
+        frame.body = Bytes::from_static(b"mtls");
+        let result = async {
+            socket.send(frame).await?;
+            socket.recv().await
+        }
+        .await;
+        assert!(
+            result.is_err(),
+            "server must reject a client without a certificate"
+        );
+
+        let with_identity = HttpTransport::with_tls(TlsOptions {
+            trusted_ca_pem: Some(pems.ca.into_bytes()),
+            client_certificate_pem: Some(pems.client_certificate.into_bytes()),
+            client_private_key_pem: Some(pems.client_key.into_bytes()),
+            ..TlsOptions::default()
+        });
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = with_identity.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.body = Bytes::from_static(b"mtls");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
+
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"mtls"));
+        let mut reply = Message::default();
+        reply.body = Bytes::from_static(b"ok");
+        server_socket.send(reply).await.expect("server send");
+        assert_eq!(client.await.expect("join").body, Bytes::from_static(b"ok"));
     }
 
     #[test]

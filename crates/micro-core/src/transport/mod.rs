@@ -123,6 +123,13 @@ pub struct TlsOptions {
     /// PEM CA certificates trusted by outbound dials. When `None`, the
     /// driver's default roots are used.
     pub trusted_ca_pem: Option<Vec<u8>>,
+    /// PEM client certificate chain presented to TLS servers (mTLS).
+    pub client_certificate_pem: Option<Vec<u8>>,
+    /// PEM private key matching [`Self::client_certificate_pem`].
+    pub client_private_key_pem: Option<Vec<u8>>,
+    /// PEM CA certificates trusted for client certificates by listeners
+    /// (mTLS). Setting this requires clients to present a certificate.
+    pub client_ca_pem: Option<Vec<u8>>,
     /// Skip server certificate verification, like Go's `InsecureSkipVerify`.
     pub insecure_skip_verify: bool,
 }

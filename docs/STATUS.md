@@ -70,7 +70,7 @@ interface.
 | `context` | request id, metadata, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
-| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), persistent streaming frames, TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL |
+| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), persistent streaming frames, TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL |
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
@@ -139,7 +139,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 | driver | implementation |
 | :--- | :--- |
-| `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
+| `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate, mTLS identities; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
 | `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, blocking health queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
 | `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups, TLS with CA/webpki roots or verification disabled |

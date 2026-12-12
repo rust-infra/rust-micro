@@ -87,6 +87,25 @@ impl ConsulRegistry {
             })?;
             builder = builder.add_root_certificate(certificate);
         }
+        match (&tls.client_certificate_pem, &tls.client_private_key_pem) {
+            (Some(certificate), Some(key)) => {
+                let mut pem = certificate.clone();
+                pem.extend_from_slice(key);
+                builder = builder.identity(reqwest::Identity::from_pem(&pem).map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.registry.consul",
+                        format!("TLS client identity: {err}"),
+                    )
+                })?);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(Error::bad_request(
+                    "go.micro.registry.consul",
+                    "TLS client certificate and private key must be provided together",
+                ));
+            }
+        }
         self.client = builder.build().map_err(|err| {
             Error::internal_server_error(
                 "go.micro.registry.consul",

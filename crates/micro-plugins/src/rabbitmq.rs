@@ -87,6 +87,19 @@ impl RabbitBroker {
                 .trusted_ca_pem
                 .as_ref()
                 .map(|pem| String::from_utf8_lossy(pem).into_owned());
+            let identity = match (&tls.client_certificate_pem, &tls.client_private_key_pem) {
+                (Some(certificate), Some(key)) => Some(lapin::tcp::OwnedIdentity::PKCS8 {
+                    pem: certificate.clone(),
+                    key: key.clone(),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(Error::bad_request(
+                        "go.micro.broker.rabbitmq",
+                        "TLS client certificate and private key must be provided together",
+                    ));
+                }
+            };
             let url = if let Some(rest) = self.url.strip_prefix("amqp://") {
                 format!("amqps://{rest}")
             } else if self.url.starts_with("amqps://") {
@@ -100,7 +113,7 @@ impl RabbitBroker {
                 })?
                 .with_uri_str(url)
                 .with_tls_config(lapin::tcp::OwnedTLSConfig {
-                    identity: None,
+                    identity,
                     cert_chain,
                 })
                 .connect()

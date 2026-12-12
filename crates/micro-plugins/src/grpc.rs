@@ -161,11 +161,29 @@ fn ensure_crypto_provider() {
 fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Result<Endpoint> {
     ensure_crypto_provider();
     let domain = host_part(address).to_owned();
+    let client_identity = match (
+        &options.client_certificate_pem,
+        &options.client_private_key_pem,
+    ) {
+        (Some(certificate), Some(key)) => Some(Identity::from_pem(certificate, key)),
+        (None, None) => None,
+        _ => {
+            return Err(Error::bad_request(
+                "go.micro.transport.grpc",
+                "TLS client certificate and private key must be provided together",
+            ));
+        }
+    };
+    let config = ClientTlsConfig::new().domain_name(domain);
+    let config = match client_identity {
+        Some(identity) => config.identity(identity),
+        None => config,
+    };
     if options.insecure_skip_verify {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(NoCertificateVerification(provider));
         return endpoint
-            .tls_config_with_verifier(ClientTlsConfig::new().domain_name(domain), verifier)
+            .tls_config_with_verifier(config, verifier)
             .map_err(|err| {
                 Error::bad_request(
                     "go.micro.transport.grpc",
@@ -173,7 +191,6 @@ fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Resu
                 )
             });
     }
-    let config = ClientTlsConfig::new().domain_name(domain);
     let config = match &options.trusted_ca_pem {
         Some(pem) => config.ca_certificate(Certificate::from_pem(pem)),
         None => config.with_native_roots(),
@@ -207,7 +224,11 @@ fn server_tls(options: &TlsOptions, address: &str) -> Result<ServerTlsConfig> {
             ));
         }
     };
-    Ok(ServerTlsConfig::new().identity(identity))
+    let config = ServerTlsConfig::new().identity(identity);
+    Ok(match &options.client_ca_pem {
+        Some(ca) => config.client_ca_root(Certificate::from_pem(ca)),
+        None => config,
+    })
 }
 
 fn wire(message: Message) -> WireMessage {
@@ -459,6 +480,51 @@ mod tests {
         (generated.cert.pem(), generated.signing_key.serialize_pem())
     }
 
+    struct MtlsPems {
+        ca: String,
+        server_certificate: String,
+        server_key: String,
+        client_certificate: String,
+        client_key: String,
+    }
+
+    fn mtls_pems() -> MtlsPems {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_certificate = ca_params.self_signed(&ca_key).expect("ca certificate");
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let server_key = rcgen::KeyPair::generate().expect("server key");
+        let mut server_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .expect("server params");
+        server_params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let server_certificate = server_params
+            .signed_by(&server_key, &issuer)
+            .expect("server certificate");
+
+        let client_key = rcgen::KeyPair::generate().expect("client key");
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["client".to_owned()]).expect("client params");
+        client_params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+        let client_certificate = client_params
+            .signed_by(&client_key, &issuer)
+            .expect("client certificate");
+
+        MtlsPems {
+            ca: ca_certificate.pem(),
+            server_certificate: server_certificate.pem(),
+            server_key: server_key.serialize_pem(),
+            client_certificate: client_certificate.pem(),
+            client_key: client_key.serialize_pem(),
+        }
+    }
+
     async fn roundtrip(server: GrpcTransport, client: GrpcTransport) {
         let mut listener = server.listen("127.0.0.1:0").await.expect("listen");
         let address = listener.addr().to_string();
@@ -510,5 +576,45 @@ mod tests {
             GrpcTransport::with_tls(TlsOptions::insecure()),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn mtls_requires_a_client_certificate() {
+        let pems = mtls_pems();
+        let server = GrpcTransport::with_tls(TlsOptions {
+            certificate_pem: Some(pems.server_certificate.clone().into_bytes()),
+            private_key_pem: Some(pems.server_key.into_bytes()),
+            client_ca_pem: Some(pems.ca.clone().into_bytes()),
+            ..TlsOptions::default()
+        });
+        let mut listener = server.listen("127.0.0.1:0").await.expect("listen");
+        let address = listener.addr().to_string();
+
+        let with_identity = GrpcTransport::with_tls(TlsOptions {
+            trusted_ca_pem: Some(pems.ca.into_bytes()),
+            client_certificate_pem: Some(pems.client_certificate.into_bytes()),
+            client_private_key_pem: Some(pems.client_key.into_bytes()),
+            ..TlsOptions::default()
+        });
+        let client_task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = with_identity.dial(&address).await.expect("dial");
+                let mut message = Message::default();
+                message.body = Bytes::from_static(b"mtls");
+                socket.send(message).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"mtls"));
+        let mut reply = Message::default();
+        reply.body = Bytes::from_static(b"ok");
+        server_socket.send(reply).await.expect("server send");
+        assert_eq!(
+            client_task.await.expect("join").body,
+            Bytes::from_static(b"ok")
+        );
     }
 }
