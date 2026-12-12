@@ -1,7 +1,10 @@
 //! RPC client.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -35,6 +38,17 @@ pub struct Options {
     pub stream_timeout: Duration,
     /// Retries after the first attempt.
     pub retries: usize,
+    /// Fixed peer addresses, matching Go's `WithAddress`.
+    ///
+    /// When non-empty, the client round-robins over these addresses and does
+    /// not consult the registry.
+    pub address: Vec<String>,
+    /// Timeout for establishing a transport connection, matching Go's
+    /// `DialTimeout`. A zero value uses Go's five-second default.
+    pub dial_timeout: Duration,
+    /// Sends `Connection: close` on unary requests, matching Go's
+    /// `WithConnClose`.
+    pub conn_close: bool,
 }
 
 impl Default for Options {
@@ -45,6 +59,9 @@ impl Default for Options {
             connection_timeout: Duration::from_secs(5),
             stream_timeout: Duration::ZERO,
             retries: 5,
+            address: Vec::new(),
+            dial_timeout: Duration::from_secs(5),
+            conn_close: false,
         }
     }
 }
@@ -92,6 +109,7 @@ pub struct Client {
     transport: Arc<dyn Transport>,
     codecs: Codecs,
     options: Options,
+    next_address: Arc<AtomicUsize>,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
 }
@@ -241,6 +259,7 @@ impl Stream {
 }
 
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn apply_request_headers(
     frame: &mut Frame,
@@ -337,6 +356,7 @@ impl Client {
             transport,
             codecs: Codecs::new(),
             options: Options::default(),
+            next_address: Arc::new(AtomicUsize::new(0)),
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
         }
@@ -370,6 +390,18 @@ impl Client {
     }
 
     pub(crate) async fn select_node(&self, service: &str) -> Result<crate::registry::Node> {
+        if !self.options.address.is_empty() {
+            let index = self.next_address.fetch_add(1, Ordering::Relaxed);
+            let address = &self.options.address[index % self.options.address.len()];
+            return Ok(crate::registry::Node {
+                address: address.clone(),
+                metadata: std::collections::BTreeMap::from([(
+                    "protocol".to_owned(),
+                    "mucp".to_owned(),
+                )]),
+                ..Default::default()
+            });
+        }
         let services = self.registry.get_services(service).await?;
         let record = merge_services(service, services);
         self.selector.select(&record).await
@@ -610,7 +642,7 @@ impl Client {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let opened = tokio::time::timeout(remaining.min(connection_timeout), async {
                 let node = self.select_node(service).await?;
-                let mut socket = self.transport.dial(&node.address).await?;
+                let mut socket = self.dial_socket(&node.address).await?;
                 let initial = request_frame_for(
                     ctx,
                     service,
@@ -666,10 +698,13 @@ impl Client {
         timeout: Duration,
     ) -> Result<Bytes> {
         let node = self.select_node(service).await?;
-        let frame = unary_frame(ctx, service, endpoint, content_type, body, timeout);
+        let mut frame = unary_frame(ctx, service, endpoint, content_type, body, timeout);
+        if self.options.conn_close {
+            frame.header_set("Connection", "close");
+        }
 
         let exchange = async {
-            let mut socket = self.transport.dial(&node.address).await?;
+            let mut socket = self.dial_socket(&node.address).await?;
             socket.send(frame).await?;
             socket.recv().await
         };
@@ -692,6 +727,25 @@ impl Client {
             DEFAULT_CONNECTION_TIMEOUT
         } else {
             self.options.connection_timeout
+        }
+    }
+
+    fn dial_timeout(&self) -> Duration {
+        if self.options.dial_timeout.is_zero() {
+            DEFAULT_DIAL_TIMEOUT
+        } else {
+            self.options.dial_timeout
+        }
+    }
+
+    /// Dials `address` with Go's separate `DialTimeout`.
+    async fn dial_socket(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+        match tokio::time::timeout(self.dial_timeout(), self.transport.dial(address)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::timeout(
+                "go.micro.client",
+                format!("dial {address} timed out after {:?}", self.dial_timeout()),
+            )),
         }
     }
 
@@ -1267,7 +1321,10 @@ mod tests {
         let options = Options::default();
         assert_eq!(options.timeout, Duration::from_secs(30));
         assert_eq!(options.connection_timeout, Duration::from_secs(5));
+        assert_eq!(options.dial_timeout, Duration::from_secs(5));
         assert_eq!(options.retries, 5);
+        assert!(options.address.is_empty());
+        assert!(!options.conn_close);
         assert_eq!(go_backoff(1), Duration::from_millis(100));
         assert_eq!(go_backoff(2), Duration::from_millis(600));
         assert_eq!(go_backoff(14), Duration::from_secs(120));
@@ -1524,6 +1581,142 @@ mod tests {
             Bytes::from_static(br#"{"seq":1}"#)
         );
         stream.close().await.expect("close");
+        server.stop().await.expect("stop");
+    }
+
+    struct SlowDialTransport {
+        inner: Arc<MemoryTransport>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Transport for SlowDialTransport {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn dial(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.dial(address).await
+        }
+
+        async fn listen(&self, address: &str) -> Result<Box<dyn crate::transport::Listener>> {
+            self.inner.listen(address).await
+        }
+
+        fn string(&self) -> String {
+            "slow".to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_addresses_bypass_service_discovery() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("fixed")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        let address = server.address().expect("bound address");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            address: vec![address],
+            ..Options::default()
+        });
+        let response: serde_json::Value = client
+            .call(
+                "not-registered",
+                "Echo.Call",
+                &serde_json::json!({"fixed": true}),
+            )
+            .await
+            .expect("call by fixed address");
+        assert_eq!(response["fixed"], true);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn dial_timeout_bounds_the_connection_attempt() {
+        let transport = Arc::new(SlowDialTransport {
+            inner: Arc::new(MemoryTransport::new()),
+            delay: Duration::from_millis(100),
+        });
+        let client = Client::new(
+            Arc::new(MemoryRegistry::new()),
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            address: vec!["127.0.0.1:1".to_owned()],
+            dial_timeout: Duration::from_millis(10),
+            retries: 0,
+            ..Options::default()
+        });
+        let error = client
+            .call_raw(
+                &Context::new("dial-timeout"),
+                "slow",
+                "Slow.Call",
+                Bytes::new(),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect_err("dial timeout");
+        assert_eq!(error.code, 408);
+        assert!(error.detail.contains("dial"));
+    }
+
+    #[tokio::test]
+    async fn conn_close_adds_the_go_connection_header() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("conn-close")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Headers",
+                |ctx, _body| async move {
+                    codec::json::encode(&ctx.value("Connection").unwrap_or_default().to_owned())
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            conn_close: true,
+            ..Options::default()
+        });
+        let header: String = client
+            .call("conn-close", "Test.Headers", &serde_json::json!({}))
+            .await
+            .expect("call");
+        assert_eq!(header, "close");
+
         server.stop().await.expect("stop");
     }
 }
