@@ -41,6 +41,7 @@ tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 
 [lints]
@@ -49,10 +50,12 @@ workspace = true
 [features]
 default = ["http-transport", "mdns"]
 http-transport = [
+    "dep:base64",
     "dep:rcgen",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:tokio-rustls",
+    "dep:url",
     "dep:webpki-roots",
 ]
 mdns = ["dep:flate2", "dep:hex"]

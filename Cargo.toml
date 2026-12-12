@@ -60,6 +60,7 @@ tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 

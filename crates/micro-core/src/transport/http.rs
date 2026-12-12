@@ -8,7 +8,7 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     str::FromStr,
     sync::Arc,
@@ -99,11 +99,24 @@ impl TlsOptions {
     }
 }
 
+/// How outbound dials resolve an HTTP CONNECT proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ProxyMode {
+    /// Go's `http.ProxyFromEnvironment` rules (`HTTPS_PROXY`, `NO_PROXY`).
+    #[default]
+    Environment,
+    /// A fixed proxy URL.
+    Fixed(String),
+    /// Never use a proxy.
+    Disabled,
+}
+
 /// HTTP transport. The listener accepts both versions; `version` controls dials.
 #[derive(Clone, Debug, Default)]
 pub struct HttpTransport {
     version: HttpVersion,
     tls: Option<Arc<TlsOptions>>,
+    proxy: ProxyMode,
 }
 
 impl HttpTransport {
@@ -116,7 +129,11 @@ impl HttpTransport {
     /// Creates a transport with an explicit outbound version.
     #[must_use]
     pub fn with_version(version: HttpVersion) -> Self {
-        Self { version, tls: None }
+        Self {
+            version,
+            tls: None,
+            proxy: ProxyMode::Environment,
+        }
     }
 
     /// Creates an HTTP/1.1 transport with TLS.
@@ -125,6 +142,7 @@ impl HttpTransport {
         Self {
             version: HttpVersion::Http1,
             tls: Some(Arc::new(tls)),
+            proxy: ProxyMode::Environment,
         }
     }
 
@@ -134,7 +152,22 @@ impl HttpTransport {
         Self {
             version,
             tls: Some(Arc::new(tls)),
+            proxy: ProxyMode::Environment,
         }
+    }
+
+    /// Uses `proxy` (an `http://host:port` URL) for all outbound dials.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.proxy = ProxyMode::Fixed(proxy.into());
+        self
+    }
+
+    /// Disables environment proxy detection.
+    #[must_use]
+    pub fn without_proxy(mut self) -> Self {
+        self.proxy = ProxyMode::Disabled;
+        self
     }
 
     /// Outbound protocol.
@@ -147,6 +180,14 @@ impl HttpTransport {
     #[must_use]
     pub fn tls(&self) -> Option<&TlsOptions> {
         self.tls.as_deref()
+    }
+
+    fn proxy_target(&self, address: &str) -> Option<ProxyTarget> {
+        match &self.proxy {
+            ProxyMode::Disabled => None,
+            ProxyMode::Fixed(proxy) => parse_proxy(proxy),
+            ProxyMode::Environment => proxy_from_environment(address),
+        }
     }
 }
 
@@ -166,8 +207,15 @@ impl Transport for HttpTransport {
 
     async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
         let address = super::normalize_address(strip_scheme(address), 8080);
-        let tcp = TcpStream::connect(&address).await.map_err(|err| {
-            Error::service_unavailable("go.micro.transport.http", format!("dial {address}: {err}"))
+        let proxy = self.proxy_target(&address);
+        let connect_address = proxy
+            .as_ref()
+            .map_or(address.as_str(), |proxy| proxy.connect.as_str());
+        let tcp = TcpStream::connect(connect_address).await.map_err(|err| {
+            Error::service_unavailable(
+                "go.micro.transport.http",
+                format!("dial {connect_address}: {err}"),
+            )
         })?;
         let local = tcp.local_addr()?.to_string();
         let remote = tcp.peer_addr()?.to_string();
@@ -175,21 +223,25 @@ impl Transport for HttpTransport {
             let config = client_tls_config(options, self.version)?;
             let connector = TlsConnector::from(Arc::new(config));
             let server_name =
-                ServerName::try_from(host_part(&address).to_owned()).map_err(|_| {
+                ServerName::try_from(host_part(connect_address).to_owned()).map_err(|_| {
                     Error::bad_request(
                         "go.micro.transport.http",
-                        format!("invalid TLS server name for {address}"),
+                        format!("invalid TLS server name for {connect_address}"),
                     )
                 })?;
             let stream = connector.connect(server_name, tcp).await.map_err(|err| {
                 Error::service_unavailable(
                     "go.micro.transport.http",
-                    format!("TLS handshake {address}: {err}"),
+                    format!("TLS handshake {connect_address}: {err}"),
                 )
             })?;
             Stream::ClientTls(stream)
         } else {
             Stream::Plain(tcp)
+        };
+        let stream = match proxy {
+            Some(proxy) => proxy_connect(stream, &address, &proxy).await?,
+            None => stream,
         };
         match self.version {
             HttpVersion::Http1 => Ok(Box::new(Http1ClientSocket::new(stream, local, remote))),
@@ -671,6 +723,145 @@ fn certificate_names(address: &str) -> Vec<String> {
         names.push(host.to_owned());
     }
     names
+}
+
+struct ProxyTarget {
+    connect: String,
+    authorization: Option<String>,
+}
+
+fn parse_proxy(raw: &str) -> Option<ProxyTarget> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = match url::Url::parse(raw) {
+        Ok(url) if url.host_str().is_some() => url,
+        _ => url::Url::parse(&format!("http://{raw}")).ok()?,
+    };
+    let host = url.host_str()?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let authorization = if url.username().is_empty() && url.password().is_none() {
+        None
+    } else {
+        let mut credentials = url.username().to_owned();
+        if let Some(password) = url.password() {
+            credentials.push(':');
+            credentials.push_str(password);
+        }
+        use base64::Engine as _;
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials)
+        ))
+    };
+    Some(ProxyTarget {
+        connect: format!("{host}:{port}"),
+        authorization,
+    })
+}
+
+fn proxy_from_environment(address: &str) -> Option<ProxyTarget> {
+    let host = host_part(address);
+    if is_loopback_host(host) {
+        return None;
+    }
+    if let Some(no_proxy) = environment("NO_PROXY", "no_proxy")
+        && no_proxy_matches(host, address, &no_proxy)
+    {
+        return None;
+    }
+    parse_proxy(&environment("HTTPS_PROXY", "https_proxy")?)
+}
+
+fn environment(upper: &str, lower: &str) -> Option<String> {
+    std::env::var(upper)
+        .ok()
+        .or_else(|| std::env::var(lower).ok())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn no_proxy_matches(host: &str, address: &str, list: &str) -> bool {
+    let port = address
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok());
+    list.split(',').map(str::trim).any(|entry| {
+        if entry.is_empty() {
+            return false;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let entry = entry.trim_start_matches('.');
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            Some((candidate, port_text)) if !candidate.contains(':') => {
+                match port_text.parse::<u16>() {
+                    Ok(entry_port) => (candidate, Some(entry_port)),
+                    Err(_) => (entry, None),
+                }
+            }
+            _ => (entry, None),
+        };
+        if let Some(entry_port) = entry_port
+            && port != Some(entry_port)
+        {
+            return false;
+        }
+        host_matches(host, entry_host)
+    })
+}
+
+fn host_matches(host: &str, entry: &str) -> bool {
+    host.eq_ignore_ascii_case(entry)
+        || host
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", entry.to_ascii_lowercase()))
+}
+
+async fn proxy_connect(mut stream: Stream, target: &str, proxy: &ProxyTarget) -> Result<Stream> {
+    let mut request =
+        format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: micro/latest\r\n");
+    if let Some(authorization) = &proxy.authorization {
+        request.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut response = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut byte).await?;
+        if read == 0 {
+            return Err(Error::service_unavailable(
+                "go.micro.transport.http",
+                format!("proxy closed during CONNECT {target}"),
+            ));
+        }
+        response.push(byte[0]);
+        if response.len() > MAX_HEADER_LINE {
+            return Err(Error::service_unavailable(
+                "go.micro.transport.http",
+                "proxy CONNECT response is too large",
+            ));
+        }
+    }
+    let response = String::from_utf8_lossy(&response);
+    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+        return Err(Error::service_unavailable(
+            "go.micro.transport.http",
+            format!(
+                "proxy CONNECT {target} failed: {}",
+                response.lines().next().unwrap_or_default()
+            ),
+        ));
+    }
+    Ok(stream)
 }
 
 type StreamRead = tokio::io::ReadHalf<Stream>;
@@ -1669,6 +1860,110 @@ mod tests {
         let address = listener.addr().to_string();
         let client = HttpTransport::with_tls(TlsOptions::default());
         assert!(client.dial(&address).await.is_err());
+    }
+
+    #[test]
+    fn proxy_urls_and_no_proxy_rules() {
+        let proxy = parse_proxy("http://user:pass@proxy.local:3128").expect("proxy");
+        assert_eq!(proxy.connect, "proxy.local:3128");
+        assert_eq!(proxy.authorization.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert_eq!(
+            parse_proxy("proxy.local:8080").expect("bare proxy").connect,
+            "proxy.local:8080"
+        );
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(no_proxy_matches(
+            "api.example.com",
+            "api.example.com:8080",
+            "example.com"
+        ));
+        assert!(no_proxy_matches(
+            "api.example.com",
+            "api.example.com:8080",
+            ".example.com"
+        ));
+        assert!(no_proxy_matches(
+            "api.example.com",
+            "api.example.com:8080",
+            "*"
+        ));
+        assert!(!no_proxy_matches(
+            "api.example.com",
+            "api.example.com:8080",
+            "other.com"
+        ));
+        assert!(!no_proxy_matches(
+            "api.example.com",
+            "api.example.com:8080",
+            "example.com:9090"
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_connect_proxy_tunnels_frames() {
+        let server_transport = HttpTransport::with_version(HttpVersion::Http1);
+        let mut listener = server_transport
+            .listen("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let target = listener.addr().to_string();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_address = proxy_listener.local_addr().expect("proxy addr").to_string();
+        let proxy_target = target.clone();
+        let proxy = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let (mut client, _) = proxy_listener.accept().await.expect("proxy accept");
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = client.read(&mut byte).await.expect("proxy read");
+                    assert_ne!(read, 0);
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(
+                    request.starts_with(&format!("CONNECT {proxy_target} HTTP/1.1\r\n")),
+                    "{request}"
+                );
+                let mut upstream = TcpStream::connect(&proxy_target)
+                    .await
+                    .expect("proxy upstream");
+                client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .expect("proxy response");
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            },
+            tracing::Span::current(),
+        ));
+
+        let client_transport =
+            HttpTransport::with_version(HttpVersion::Http1).with_proxy(proxy_address);
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&target).await.expect("dial");
+                let mut frame = Message::default();
+                frame.body = Bytes::from_static(b"through-proxy");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
+
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"through-proxy"));
+        let mut reply = Message::default();
+        reply.body = Bytes::from_static(b"proxy-reply");
+        server_socket.send(reply).await.expect("server send");
+        assert_eq!(
+            client.await.expect("join").body,
+            Bytes::from_static(b"proxy-reply")
+        );
+        proxy.abort();
     }
 
     #[tokio::test]
