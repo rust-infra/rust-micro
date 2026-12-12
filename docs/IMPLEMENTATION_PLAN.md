@@ -69,7 +69,7 @@ rust-micro/
 │   │       ├── cache/          # 缓存抽象 + memory / store-backed 实现
 │   │       ├── client/         # RPC Client、重试、连接池、Stream、CallWrapper
 │   │       ├── cmd/            # CLI Flag & MICRO_* 环境变量解析与动态插件注册表
-│   │       ├── codec/          # Message 帧与 json/proto/jsonrpc/protorpc/bytes/grpc 编解码
+│   │       ├── codec/          # Message 帧与 json/proto/bytes/grpc 编解码（Go net/rpc jsonrpc/protorpc 不在范围内）
 │   │       ├── config/         # 多源动态合并配置 (file/env/flag/memory) + 热重载 Watcher
 │   │       ├── debug/          # Debug.Health / Stats / Trace / Log / MessageBus 内置端点与 trace ring buffer
 │   │       ├── errors/         # 兼容 go-micro 的结构化 JSON 错误 (id/code/detail/status)
@@ -114,11 +114,11 @@ rust-micro/
   - `Micro-Stream` / `Micro-Topic`：流式会话标识与异步广播主题标识
   - 自定义 `Context` `Metadata` 键值对原样透传为 HTTP/Transport Header。
 - **Content-Type 到 Codec 的精确映射**：
-  - `application/protobuf` / `application/octet-stream` -> `proto` / `protorpc`
+  - `application/protobuf` -> `proto`
   - `application/json` -> `json`
-  - `application/json-rpc` -> `jsonrpc`
-  - `application/grpc` / `application/grpc+proto` / `application/grpc+json` -> `grpc`
-  - `application/raw` -> `bytes`
+  - `application/octet-stream` / `application/raw` -> `bytes`
+  - `application/grpc` / `application/grpc+proto` / `application/grpc+json` -> gRPC transport
+  - Go `net/rpc` 的 `application/json-rpc` / `application/proto-rpc` codec 明确不在适配范围内。
 
 ### 3.2 结构化错误契约 (`errors::Error`)
 `go-micro` 跨网络边界传递的错误均为统一 JSON 字符串，Rust 侧 `micro_core::errors::Error` 序列化格式严格对齐：
@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
 | :--- | :--- | :--- |
 | **生命周期** | `service`, `service::Group`, `cmd`, 单一 `micro` binary；feature-gated plugin factories | server connection draining、全面的任务取消与优雅排空 |
 | **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；tonic gRPC transport；客户端空闲连接池（100/地址、60s TTL） | `transport(nats)`；跨驱动 TLS |
-| **编解码** | JSON、Protobuf、JSON-RPC/ProtoRPC 帧、bytes、text | 增补 codec 组合和未覆盖协议的 Go 对拍 |
+| **编解码** | JSON、Protobuf、bytes、text 与 Rust length-delimited framing | 增补 codec 组合；Go `net/rpc` jsonrpc/protorpc 明确不适配 |
 | **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |

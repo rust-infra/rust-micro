@@ -64,13 +64,13 @@ interface.
 | `metadata` | Go-compatible canonical keys (`micro-id` -> `Micro-Id`) |
 | `context` | request id, metadata, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload |
-| `codec` | `Message`, content-type registry, JSON + protobuf helpers, `net/rpc` framing (`jsonrpc`/`protorpc`) |
+| `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), and persistent streaming frames |
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
 | `server` | routing table, structured errors, Go-compatible context metadata (`Micro-*` plus `Local`/`Remote`), legacy `X-Micro-*` aliases, Go-shaped node metadata, Go `Debug.Health`/`Stats`/`Trace`/`Log`/`MessageBus` endpoints with Go protobuf responses, a 256-entry inbound trace ring buffer named `service.Endpoint`, 1024-entry debug log buffer, registration retry, register check, and TTL renewal (90s TTL, 30s interval), stream endpoints in the registry record, graceful stop, and public bidirectional `server::Stream` |
-| `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints, unary calls with the Go `Timeout`/`Accept` headers and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout), retry-on-408 backoff, public bidirectional `Client::Stream`, call/stream wrappers |
+| `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints and `MICRO_PROXY`/`MICRO_NETWORK`/`MICRO_NETWORK_ADDRESS` rewrites, unary calls with the Go `Timeout`/`Accept` headers and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout), retry-on-408 backoff, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder with registration TTL/interval options, `MICRO_*`/flag wiring, lifecycle, `subscribe` with subscriber endpoint advertising, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
 | `cmd` | env+flag parsing, registry/broker/transport/store/cache driver factories |
 | `debug` | `Debug.Health`, `Debug.Stats`, `Debug.Trace`, `Debug.Log`, `Debug.MessageBus` |

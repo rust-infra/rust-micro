@@ -27,11 +27,12 @@
 - All user `Context` `Metadata` entries propagate transparently as transport headers.
 
 ### 2.2 Content-Type Codec Mapping
-- `application/protobuf`, `application/octet-stream` -> `proto` / `protorpc`
+- `application/protobuf` -> `proto`
 - `application/json` -> `json`
-- `application/json-rpc` -> `jsonrpc`
-- `application/grpc`, `application/grpc+proto`, `application/grpc+json` -> `grpc`
-- `application/raw` -> `bytes`
+- `application/octet-stream` / `application/raw` -> `bytes`
+- `application/grpc`, `application/grpc+proto`, `application/grpc+json` -> gRPC transport
+- Go `net/rpc` `application/json-rpc` / `application/proto-rpc` codecs are intentionally out of
+  scope.
 
 ### 2.3 Structured Error JSON (`errors::Error`)
 ```json
