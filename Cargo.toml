@@ -37,6 +37,9 @@ hmac = "0.12"
 http = "1"
 krafka = "0.33.1"
 lapin = "4"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 parking_lot = "0.12"
 prost = "0.14"
 quote = "1"
@@ -59,6 +62,7 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -120,6 +124,7 @@ macros = ["dep:micro-macros"]
 mdns = ["micro-core/mdns"]
 http-transport = ["micro-core/http-transport"]
 jwt = ["micro-core/jwt"]
+otel = ["micro-core/otel"]
 grpc = ["dep:micro-plugins", "micro-plugins/grpc"]
 etcd = ["dep:micro-plugins", "micro-plugins/etcd"]
 consul = ["dep:micro-plugins", "micro-plugins/consul"]

@@ -96,28 +96,41 @@ fn use_ansi(options: &Options) -> bool {
 /// # Errors
 /// Fails when the filter directive is invalid.
 pub fn init(options: Options) -> Result<bool> {
+    #[cfg(feature = "otel")]
+    crate::otel::install_from_env();
     let (filter, handle) = reload::Layer::new(build_filter(options.level.as_deref())?);
     let ansi = use_ansi(&options);
-    let installed = match options.format {
-        Format::Pretty => tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().pretty().with_ansi(ansi))
-            .with(crate::debug_log::layer())
-            .try_init()
-            .is_ok(),
-        Format::Compact => tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().compact().with_ansi(ansi))
-            .with(crate::debug_log::layer())
-            .try_init()
-            .is_ok(),
-        Format::Json => tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().json().with_ansi(false))
-            .with(crate::debug_log::layer())
-            .try_init()
-            .is_ok(),
-    };
+    macro_rules! install {
+        ($filter:expr, $ansi:expr, $($otel:tt)*) => {
+            match options.format {
+                Format::Pretty => tracing_subscriber::registry()
+                    .with($filter)
+                    .with(tracing_subscriber::fmt::layer().pretty().with_ansi($ansi))
+                    .with(crate::debug_log::layer())
+                    $($otel)*
+                    .try_init()
+                    .is_ok(),
+                Format::Compact => tracing_subscriber::registry()
+                    .with($filter)
+                    .with(tracing_subscriber::fmt::layer().compact().with_ansi($ansi))
+                    .with(crate::debug_log::layer())
+                    $($otel)*
+                    .try_init()
+                    .is_ok(),
+                Format::Json => tracing_subscriber::registry()
+                    .with($filter)
+                    .with(tracing_subscriber::fmt::layer().json().with_ansi(false))
+                    .with(crate::debug_log::layer())
+                    $($otel)*
+                    .try_init()
+                    .is_ok(),
+            }
+        };
+    }
+    #[cfg(feature = "otel")]
+    let installed = install!(filter, ansi, .with(crate::otel::layer()));
+    #[cfg(not(feature = "otel"))]
+    let installed = install!(filter, ansi,);
     if installed {
         let _ = HANDLE.set(handle);
     }

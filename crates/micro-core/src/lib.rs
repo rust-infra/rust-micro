@@ -61,6 +61,8 @@ pub mod errors;
 pub mod events;
 pub mod logger;
 pub mod metadata;
+#[cfg(feature = "otel")]
+pub mod otel;
 pub mod registry;
 pub mod selector;
 pub mod server;

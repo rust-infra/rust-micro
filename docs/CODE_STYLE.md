@@ -289,10 +289,13 @@ tracing::info!(
 
 ### 4.5 Cross-process propagation
 
-- `Client` injects the current span's correlation data into outgoing `Metadata`:
-  `Micro-Id`; an explicitly supplied `traceparent` is forwarded with request metadata.
-- `Server` extracts incoming metadata, including `traceparent`, into request `Context`. The alpha
-  does not create W3C trace IDs from tracing spans or install an OpenTelemetry propagator.
+- `Client` injects the current span's correlation data into outgoing `Metadata`: `Micro-Id`, and,
+  with the `otel` feature, a W3C `traceparent` derived from `Micro-Trace-Id`/`Micro-Span-Id`.
+- `Server` extracts incoming metadata, including `traceparent`, into request `Context`. With the
+  `otel` feature, a `traceparent` without Micro trace ids seeds the trace ring, and exported spans
+  use it as their OTel parent.
+- `logger::init` installs the OTLP/gRPC exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and the
+  `otel` feature is enabled.
 - `Debug.Trace` returns Go-shaped spans from the process-wide 256-entry trace ring. Inbound spans are
   always recorded; outbound client spans are recorded when the client opts into `with_tracing()`.
 

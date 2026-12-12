@@ -348,6 +348,16 @@ fn apply_request_headers(
         }
         frame.header_set(key, value);
     }
+    #[cfg(feature = "otel")]
+    if frame.header_get("traceparent").is_none()
+        && let (Some(trace), Some(span)) = (
+            context.value("Micro-Trace-Id"),
+            context.value("Micro-Span-Id"),
+        )
+        && let Some(traceparent) = crate::otel::traceparent(trace, span, true)
+    {
+        frame.header_set("traceparent", traceparent);
+    }
     frame.header_set("Content-Type", content_type);
     frame.header_set("Accept", content_type);
     if let Some(timeout) = timeout {
@@ -1435,6 +1445,48 @@ mod tests {
         assert_eq!(inbound.name, "outbound-trace.Echo.Call");
         assert_eq!(inbound.parent, outbound.id);
         assert_eq!(inbound.id, span);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn injects_traceparent_from_context() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("otel-client")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |ctx, _body| async move {
+                    codec::json::encode(&ctx.value("traceparent").unwrap_or_default().to_owned())
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        );
+        let mut context = Context::new("otel-client-request");
+        context.set_value("Micro-Trace-Id", "22222222222222222222222222222222");
+        context.set_value("Micro-Span-Id", "2222222222222222");
+        let traceparent: String = client
+            .call_with_context(&context, "otel-client", "Echo.Call", &serde_json::json!({}))
+            .await
+            .expect("call");
+        assert_eq!(
+            traceparent,
+            "00-22222222222222222222222222222222-2222222222222222-01"
+        );
 
         server.stop().await.expect("stop");
     }

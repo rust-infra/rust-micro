@@ -68,7 +68,7 @@ interface.
 | `errors` | `{id, code, detail, status}` envelope, `parse`, HTTP-style constructors |
 | `metadata` | Go-compatible canonical keys (`micro-id` -> `Micro-Id`) |
 | `context` | request id, metadata, deadline, account |
-| `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload |
+| `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), persistent streaming frames, TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` or a fixed proxy URL |
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
@@ -116,6 +116,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
   `auth::handler_wrapper` that enforces `Rule` and attaches the account.
 * `events`: memory event store with replay and live streams.
 * `Debug.Trace` exposes the Go tracer's span ring buffer (inbound spans plus opt-in outbound client spans, `service.Endpoint` names, duration, error metadata).
+* The `otel` feature bridges W3C `traceparent` into/out of the Micro trace ids and exports spans to an OTLP/gRPC endpoint when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
 ## M4 — HTTP, gateway, CLI
 

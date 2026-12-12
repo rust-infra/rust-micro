@@ -1044,6 +1044,14 @@ fn context_from_frame(
     }
     metadata.set("Local", local.unwrap_or_default());
     metadata.set("Remote", remote.unwrap_or_default());
+    #[cfg(feature = "otel")]
+    if metadata.get("Micro-Trace-Id").is_none()
+        && metadata.get("Micro-Span-Id").is_none()
+        && let Some((trace, span, _)) = crate::otel::extract(&metadata)
+    {
+        metadata.set("Micro-Trace-Id", trace);
+        metadata.set("Micro-Span-Id", span);
+    }
     let mut context = Context::new(request_id.to_owned()).with_metadata(metadata);
     if let Some(raw) = frame.header_get("Timeout")
         && let Ok(nanos) = raw.trim().parse::<u64>()
@@ -1091,8 +1099,8 @@ async fn dispatch(
 
     let mut ctx = context_from_frame(&frame, &request_id, local, remote);
     let trace = crate::trace::TraceStart::inbound(
-        request_header(&frame, "Micro-Trace-Id"),
-        request_header(&frame, "Micro-Span-Id"),
+        request_header(&frame, "Micro-Trace-Id").or_else(|| ctx.value("Micro-Trace-Id")),
+        request_header(&frame, "Micro-Span-Id").or_else(|| ctx.value("Micro-Span-Id")),
         request_header(&frame, "Micro-Id"),
         service,
         &endpoint,
@@ -1108,6 +1116,11 @@ async fn dispatch(
         micro.id = %request_id,
         micro.codec = %frame.header_get("Content-Type").unwrap_or(CONTENT_TYPE_JSON),
     );
+    #[cfg(feature = "otel")]
+    if let Some(parent) = crate::otel::extract_context(ctx.metadata()) {
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        let _ = span.set_parent(parent);
+    }
 
     let result = {
         use tracing::Instrument as _;
@@ -1576,6 +1589,46 @@ mod tests {
         assert_eq!(spans[0].parent, "span-1");
         assert_eq!(spans[0].id, span);
         assert!(spans[0].metadata.is_empty());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn traceparent_seeds_the_inbound_trace() {
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::new(MemoryRegistry::new()),
+            ..Options::new("otel-traced")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Endpoint", "Echo.Call");
+        frame.header_set("Micro-Id", "otel-request");
+        frame.header_set(
+            "traceparent",
+            "00-11111111111111111111111111111111-1111111111111111-01",
+        );
+        client.send(frame).await.expect("send");
+        let _ = client.recv().await.expect("recv");
+
+        let spans = server.state.spans("11111111111111111111111111111111");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].parent, "1111111111111111");
+        assert_eq!(spans[0].name, "otel-traced.Echo.Call");
 
         server.stop().await.expect("stop");
     }

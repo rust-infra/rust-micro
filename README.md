@@ -55,8 +55,8 @@ Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
 environment).
 
-The facade exposes feature flags for `jwt`, `grpc`, `etcd`, `consul`, `nats`,
-`redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated
+The facade exposes feature flags for `jwt`, `otel`, `grpc`, `etcd`, `consul`,
+`nats`, `redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated
 driver call `rust_micro::register_plugins()` before building the runtime config.
 The CLI registers enabled plugins on startup; `micro-cli` has matching driver
 features and an aggregate `plugins` feature.
