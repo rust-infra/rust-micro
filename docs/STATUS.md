@@ -135,7 +135,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `nats` | JSON broker envelope publish/subscribe |
 | `redis` | Redis pub/sub broker |
 | `rabbitmq` | `micro` topic exchange, raw body/headers, ack, reconnect/resubscribe |
-| `kafka` | rskafka partition-aware producer and latest-offset multi-partition consumer |
+| `kafka` | rskafka partition-aware producer and latest-offset multi-partition consumer; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure

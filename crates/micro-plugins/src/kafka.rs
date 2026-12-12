@@ -2,7 +2,8 @@
 //!
 //! Messages are JSON broker envelopes in the record value. Publishing is
 //! partition-aware, and subscriptions start at the latest offset on every
-//! partition.
+//! partition. Consumed record headers are merged into the message headers, and
+//! `Micro-Topic` / `Content-Type` defaults match go-micro's Kafka consumer.
 
 use std::{
     collections::BTreeMap,
@@ -119,6 +120,19 @@ struct KafkaSubscriber {
     tasks: Vec<JoinHandle<()>>,
 }
 
+fn record_message(topic: &str, record: &Record) -> Option<Message> {
+    let value = record.value.as_deref()?;
+    let mut message = crate::wire::decode(value);
+    for (key, value) in &record.headers {
+        message.header_set(key, String::from_utf8_lossy(value));
+    }
+    message.header_set("Micro-Topic", topic);
+    if message.header_get("Content-Type").is_none() {
+        message.header_set("Content-Type", "application/json");
+    }
+    Some(message)
+}
+
 #[async_trait]
 impl Subscriber for KafkaSubscriber {
     fn topic(&self) -> &str {
@@ -210,13 +224,13 @@ impl Broker for KafkaBroker {
                         let Ok((record, _)) = item else {
                             break;
                         };
-                        let Some(value) = record.record.value else {
+                        let Some(message) = record_message(&topic_owned, &record.record) else {
                             continue;
                         };
                         let event = Event {
                             id: micro_core::util::unique_id("kafka"),
                             topic: topic_owned.clone(),
-                            message: crate::wire::decode(&value),
+                            message,
                             timestamp: micro_core::util::unix_seconds(),
                         };
                         handler(event).await;
@@ -249,4 +263,66 @@ pub fn register() {
             Ok(Arc::new(KafkaBroker::new(&addresses)) as Arc<dyn Broker>)
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rskafka::record::Record;
+
+    fn record(value: Option<Vec<u8>>, headers: &[(&str, &[u8])]) -> Record {
+        Record {
+            key: None,
+            value,
+            headers: headers
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.to_vec()))
+                .collect(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn record_headers_merge_and_fill_defaults() {
+        let envelope =
+            br#"{"Header":{"X-Envelope":"yes","X-Override":"envelope"},"Body":"aGVsbG8="}"#;
+        let message = record_message(
+            "orders",
+            &record(
+                Some(envelope.to_vec()),
+                &[("X-Record", b"record"), ("X-Override", b"record")],
+            ),
+        )
+        .expect("message");
+
+        assert_eq!(message.body, "hello");
+        assert_eq!(message.header_get("X-Envelope"), Some("yes"));
+        assert_eq!(message.header_get("X-Override"), Some("record"));
+        assert_eq!(message.header_get("X-Record"), Some("record"));
+        assert_eq!(message.header_get("Micro-Topic"), Some("orders"));
+        assert_eq!(message.header_get("Content-Type"), Some("application/json"));
+    }
+
+    #[test]
+    fn record_headers_keep_explicit_content_type() {
+        let message = record_message(
+            "orders",
+            &record(
+                Some(br#"{"Header":{},"Body":"aGVsbG8="}"#.to_vec()),
+                &[("Content-Type", b"application/custom")],
+            ),
+        )
+        .expect("message");
+
+        assert_eq!(
+            message.header_get("Content-Type"),
+            Some("application/custom")
+        );
+        assert_eq!(message.header_get("Micro-Topic"), Some("orders"));
+    }
+
+    #[test]
+    fn record_without_value_is_skipped() {
+        assert!(record_message("orders", &record(None, &[])).is_none());
+    }
 }

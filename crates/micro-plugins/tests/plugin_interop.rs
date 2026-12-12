@@ -300,7 +300,7 @@ async fn kafka_multi_partition_subscribe() {
         .await
         .expect("partition 1");
     let payload = serde_json::json!({
-        "Header": {},
+        "Header": {"X-Envelope": "yes"},
         "Body": base64::engine::general_purpose::STANDARD.encode(b"partition-1"),
     });
     for _ in 0..5 {
@@ -309,7 +309,10 @@ async fn kafka_multi_partition_subscribe() {
                 vec![Record {
                     key: None,
                     value: Some(payload.to_string().into_bytes()),
-                    headers: std::collections::BTreeMap::new(),
+                    headers: std::collections::BTreeMap::from([
+                        ("X-Record".to_owned(), b"record".to_vec()),
+                        ("Micro-Topic".to_owned(), b"ignored".to_vec()),
+                    ]),
                     timestamp: Utc::now(),
                 }],
                 rskafka::client::partition::Compression::NoCompression,
@@ -318,6 +321,10 @@ async fn kafka_multi_partition_subscribe() {
             .expect("produce to partition 1");
         if let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             assert_eq!(message.body, "partition-1");
+            assert_eq!(message.header_get("X-Envelope"), Some("yes"));
+            assert_eq!(message.header_get("X-Record"), Some("record"));
+            assert_eq!(message.header_get("Micro-Topic"), Some(topic.as_str()));
+            assert_eq!(message.header_get("Content-Type"), Some("application/json"));
             return;
         }
     }
