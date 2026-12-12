@@ -109,18 +109,26 @@ async fn broker_subscribe(args: &[String]) -> Result<()> {
             handler(move |event| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(event.message);
+                    let _ = tx.send(event);
                 }
             }),
         )
         .await?;
     println!("READY");
-    let message = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .map_err(|_| Error::timeout("plugin.interop", "timed out waiting for broker event"))?
         .ok_or_else(|| Error::service_unavailable("plugin.interop", "subscription closed"))?;
-    println!("HEADER:{}", message.header_get("X-Interop").unwrap_or(""));
-    println!("BODY:{}", String::from_utf8_lossy(&message.body));
+    println!("TOPIC:{}", event.topic);
+    println!(
+        "MICRO_TOPIC:{}",
+        event.message.header_get("Micro-Topic").unwrap_or("")
+    );
+    println!(
+        "HEADER:{}",
+        event.message.header_get("X-Interop").unwrap_or("")
+    );
+    println!("BODY:{}", String::from_utf8_lossy(&event.message.body));
     Ok(())
 }
 

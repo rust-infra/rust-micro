@@ -122,23 +122,63 @@ fn headers_from_message(message: &Message) -> FieldTable {
     table
 }
 
+fn amqp_header_value(value: &lapin::types::AMQPValue) -> String {
+    use lapin::types::AMQPValue;
+    match value {
+        AMQPValue::LongString(value) => String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        AMQPValue::ShortString(value) => value.to_string(),
+        AMQPValue::Boolean(value) => value.to_string(),
+        AMQPValue::ShortShortInt(value) => value.to_string(),
+        AMQPValue::ShortShortUInt(value) => value.to_string(),
+        AMQPValue::ShortInt(value) => value.to_string(),
+        AMQPValue::ShortUInt(value) => value.to_string(),
+        AMQPValue::LongInt(value) => value.to_string(),
+        AMQPValue::LongUInt(value) => value.to_string(),
+        AMQPValue::LongLongInt(value) => value.to_string(),
+        AMQPValue::Float(value) => value.to_string(),
+        AMQPValue::Double(value) => value.to_string(),
+        AMQPValue::Timestamp(value) => value.to_string(),
+        AMQPValue::ByteArray(value) => String::from_utf8_lossy(value.as_slice()).into_owned(),
+        AMQPValue::Void => String::new(),
+        other => format!("{other:?}"),
+    }
+}
+
 fn headers_from_delivery(delivery: &Delivery) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if let Some(table) = delivery.properties.headers() {
         for (key, value) in table {
-            headers.insert(
-                key.as_str().to_owned(),
-                match value {
-                    lapin::types::AMQPValue::LongString(value) => {
-                        String::from_utf8_lossy(value.as_bytes()).into_owned()
-                    }
-                    lapin::types::AMQPValue::ShortString(value) => value.to_string(),
-                    other => format!("{other:?}"),
-                },
-            );
+            headers.insert(key.as_str().to_owned(), amqp_header_value(value));
         }
     }
     headers
+}
+
+fn delivery_event(delivery: &Delivery) -> Event {
+    let routing_key = delivery.routing_key.as_str();
+    let mut message = Message {
+        header: headers_from_delivery(delivery),
+        body: bytes::Bytes::from(delivery.data.clone()),
+    };
+    let explicit_topic = message
+        .header
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("Micro-Topic"))
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.is_empty());
+    message
+        .header
+        .retain(|key, _| !key.eq_ignore_ascii_case("Micro-Topic"));
+    message.header_set(
+        "Micro-Topic",
+        explicit_topic.unwrap_or_else(|| routing_key.to_owned()),
+    );
+    Event {
+        id: micro_core::util::unique_id("rabbitmq"),
+        topic: routing_key.to_owned(),
+        message,
+        timestamp: micro_core::util::unix_seconds(),
+    }
 }
 
 #[async_trait]
@@ -217,7 +257,7 @@ impl Broker for RabbitBroker {
                             }
                         },
                     };
-                    run_consumer(&mut consumer, &topic_owned, handler.clone()).await;
+                    run_consumer(&mut consumer, handler.clone()).await;
                     drop(consumer);
                     drop(channel);
                     broker.reset().await;
@@ -273,25 +313,12 @@ async fn open_consumer(broker: &RabbitBroker, topic: &str) -> Result<(Channel, C
     Ok((channel, consumer))
 }
 
-async fn run_consumer(consumer: &mut Consumer, topic: &str, handler: Handler) {
+async fn run_consumer(consumer: &mut Consumer, handler: Handler) {
     while let Some(delivery) = consumer.next().await {
         let Ok(delivery) = delivery else {
             break;
         };
-        let mut message = Message {
-            header: headers_from_delivery(&delivery),
-            body: bytes::Bytes::from(delivery.data.clone()),
-        };
-        if message.header_get("Micro-Topic").is_none() {
-            message.header_set("Micro-Topic", topic.to_owned());
-        }
-        let event = Event {
-            id: micro_core::util::unique_id("rabbitmq"),
-            topic: topic.to_owned(),
-            message,
-            timestamp: micro_core::util::unix_seconds(),
-        };
-        handler(event).await;
+        handler(delivery_event(&delivery)).await;
         let _ = delivery.acker.ack(BasicAckOptions::default()).await;
     }
 }
@@ -309,4 +336,74 @@ pub fn register() {
             Ok(Arc::new(RabbitBroker::new(address)) as Arc<dyn Broker>)
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use lapin::types::{AMQPValue, ByteArray};
+
+    use super::*;
+
+    fn mock_delivery(routing_key: &str, headers: FieldTable, body: &[u8]) -> Delivery {
+        let mut delivery =
+            Delivery::mock(1, EXCHANGE.into(), routing_key.into(), false, body.to_vec());
+        delivery.properties = BasicProperties::default().with_headers(headers);
+        delivery
+    }
+
+    #[test]
+    fn delivery_uses_routing_key_for_topic_and_missing_or_empty_micro_topic() {
+        let missing = delivery_event(&mock_delivery(
+            "orders.created",
+            FieldTable::default(),
+            b"1",
+        ));
+        assert_eq!(missing.topic, "orders.created");
+        assert_eq!(
+            missing.message.header_get("Micro-Topic"),
+            Some("orders.created")
+        );
+
+        let mut empty_headers = FieldTable::default();
+        empty_headers.insert("Micro-Topic".into(), AMQPValue::LongString("".into()));
+        let empty = delivery_event(&mock_delivery("orders.created", empty_headers, b"1"));
+        assert_eq!(empty.topic, "orders.created");
+        assert_eq!(
+            empty.message.header_get("Micro-Topic"),
+            Some("orders.created")
+        );
+    }
+
+    #[test]
+    fn delivery_preserves_explicit_micro_topic_header() {
+        let mut headers = FieldTable::default();
+        headers.insert(
+            "Micro-Topic".into(),
+            AMQPValue::LongString("orders.override".into()),
+        );
+        let event = delivery_event(&mock_delivery("orders.created", headers, b"payload"));
+        assert_eq!(event.topic, "orders.created");
+        assert_eq!(
+            event.message.header_get("Micro-Topic"),
+            Some("orders.override")
+        );
+    }
+
+    #[test]
+    fn delivery_formats_scalar_amqp_headers_like_go() {
+        let mut headers = FieldTable::default();
+        headers.insert("X-Attempt".into(), AMQPValue::LongInt(3));
+        headers.insert("X-Retry".into(), AMQPValue::Boolean(true));
+        headers.insert(
+            "X-Bytes".into(),
+            AMQPValue::ByteArray(ByteArray::from(&b"raw"[..])),
+        );
+        headers.insert("X-Empty".into(), AMQPValue::Void);
+
+        let event = delivery_event(&mock_delivery("orders.created", headers, b"ok"));
+        assert_eq!(event.message.header_get("X-Attempt"), Some("3"));
+        assert_eq!(event.message.header_get("X-Retry"), Some("true"));
+        assert_eq!(event.message.header_get("X-Bytes"), Some("raw"));
+        assert_eq!(event.message.header_get("X-Empty"), Some(""));
+    }
 }

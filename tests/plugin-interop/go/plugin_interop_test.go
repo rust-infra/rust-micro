@@ -86,8 +86,10 @@ func runHelper(t *testing.T, args ...string) string {
 }
 
 type brokerResult struct {
-	body   string
-	header string
+	topic      string
+	microTopic string
+	body       string
+	header     string
 }
 
 type rustRegistryEvent struct {
@@ -138,6 +140,10 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 		}); err != nil {
 			t.Fatalf("publish: %v", err)
 		}
+		topicLine := process.line(t, "TOPIC:")
+		if topicLine != "TOPIC:"+topic {
+			t.Fatalf("Rust received topic %q, want %q", topicLine, "TOPIC:"+topic)
+		}
 		header := process.line(t, "HEADER:")
 		if header != "HEADER:from-go" {
 			t.Fatalf("Rust received header %q", header)
@@ -153,8 +159,10 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 		received := make(chan brokerResult, 4)
 		subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
 			received <- brokerResult{
-				body:   string(event.Message().Body),
-				header: event.Message().Header["X-Interop"],
+				topic:      event.Topic(),
+				microTopic: event.Message().Header["Micro-Topic"],
+				body:       string(event.Message().Body),
+				header:     event.Message().Header["X-Interop"],
 			}
 			return nil
 		})
@@ -173,13 +181,90 @@ func testBrokerCrossLanguage(t *testing.T, name, address string) {
 		)
 		select {
 		case message := <-received:
-			if message.body != rustBody || message.header != "from-rust" {
-				t.Fatalf("go received %#v, want body %q and header from-rust", message, rustBody)
+			if message.topic != topic || message.body != rustBody || message.header != "from-rust" {
+				t.Fatalf("go received %#v, want topic %q body %q and header from-rust", message, topic, rustBody)
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for Rust broker event")
 		}
 	})
+
+	if name == "nats" || name == "rabbitmq" {
+		t.Run("WildcardTopic", func(t *testing.T) {
+			prefix := fmt.Sprintf("plugin.%s.wild.%d", name, time.Now().UnixNano())
+			pattern := prefix + ".*"
+			published := prefix + ".created"
+
+			t.Run("GoToRust", func(t *testing.T) {
+				instance := brokerFor(t, name, address)
+				process := startHelper(t,
+					"broker-subscribe",
+					"--broker", name,
+					"--address", address,
+					"--topic", pattern,
+				)
+				process.line(t, "READY")
+				if err := instance.Publish(published, &broker.Message{
+					Header: map[string]string{"X-Interop": "from-go"},
+					Body:   []byte(goBody),
+				}); err != nil {
+					t.Fatalf("publish wildcard: %v", err)
+				}
+				if got := process.line(t, "TOPIC:"); got != "TOPIC:"+published {
+					t.Fatalf("Rust wildcard topic %q, want %q", got, "TOPIC:"+published)
+				}
+				if name == "rabbitmq" {
+					if got := process.line(t, "MICRO_TOPIC:"); got != "MICRO_TOPIC:"+published {
+						t.Fatalf("Rust RabbitMQ Micro-Topic %q, want %q", got, "MICRO_TOPIC:"+published)
+					}
+				}
+				if got := process.line(t, "HEADER:"); got != "HEADER:from-go" {
+					t.Fatalf("Rust wildcard header %q", got)
+				}
+				if got := process.line(t, "BODY:"); got != "BODY:"+goBody {
+					t.Fatalf("Rust wildcard body %q, want %q", got, "BODY:"+goBody)
+				}
+			})
+
+			t.Run("RustToGo", func(t *testing.T) {
+				instance := brokerFor(t, name, address)
+				received := make(chan brokerResult, 4)
+				subscriber, err := instance.Subscribe(pattern, func(event broker.Event) error {
+					received <- brokerResult{
+						topic:      event.Topic(),
+						microTopic: event.Message().Header["Micro-Topic"],
+						body:       string(event.Message().Body),
+						header:     event.Message().Header["X-Interop"],
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("subscribe wildcard: %v", err)
+				}
+				t.Cleanup(func() { _ = subscriber.Unsubscribe() })
+				time.Sleep(750 * time.Millisecond)
+				runHelper(t,
+					"broker-publish",
+					"--broker", name,
+					"--address", address,
+					"--topic", published,
+					"--body", rustBody,
+					"--header", "X-Interop=from-rust",
+				)
+				select {
+				case message := <-received:
+					if message.topic != published || message.body != rustBody || message.header != "from-rust" {
+						t.Fatalf("go wildcard received %#v, want topic %q body %q", message, published, rustBody)
+					}
+					if name == "rabbitmq" && message.microTopic != published {
+						t.Fatalf("go RabbitMQ Micro-Topic %q, want %q", message.microTopic, published)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for Rust wildcard broker event")
+				}
+			})
+		})
+	}
 }
 
 func TestNATSBrokerCrossLanguage(t *testing.T) {

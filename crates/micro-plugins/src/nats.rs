@@ -97,6 +97,15 @@ fn decode_message(raw: &[u8]) -> Message {
     }
 }
 
+fn message_event(message: &async_nats::Message) -> Event {
+    Event {
+        id: micro_core::util::unique_id("nats"),
+        topic: message.subject.to_string(),
+        message: decode_message(&message.payload),
+        timestamp: micro_core::util::unix_seconds(),
+    }
+}
+
 struct NatsSubscriber {
     topic: String,
     task: JoinHandle<()>,
@@ -163,17 +172,10 @@ impl Broker for NatsBroker {
             .flush()
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-        let topic_owned = topic.to_owned();
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 while let Some(message) = subscriber.next().await {
-                    let event = Event {
-                        id: micro_core::util::unique_id("nats"),
-                        topic: topic_owned.clone(),
-                        message: decode_message(&message.payload),
-                        timestamp: micro_core::util::unix_seconds(),
-                    };
-                    handler(event).await;
+                    handler(message_event(&message)).await;
                 }
             },
             tracing::Span::current(),
@@ -220,5 +222,26 @@ mod tests {
         assert!(text.contains("\"Header\""));
         assert!(text.contains("\"Body\""));
         assert_eq!(decode_message(&encoded), message);
+    }
+
+    #[test]
+    fn event_uses_published_subject_instead_of_wildcard_filter() {
+        let mut payload_message = Message {
+            body: bytes::Bytes::from_static(b"created"),
+            ..Message::default()
+        };
+        payload_message.header_set("X-Test", "yes");
+        let nats_message = async_nats::Message {
+            subject: "orders.created".into(),
+            reply: None,
+            payload: bytes::Bytes::from(encode_message(&payload_message).expect("encode")),
+            headers: None,
+            status: None,
+            description: None,
+            length: 0,
+        };
+        let event = message_event(&nats_message);
+        assert_eq!(event.topic, "orders.created");
+        assert_eq!(event.message, payload_message);
     }
 }

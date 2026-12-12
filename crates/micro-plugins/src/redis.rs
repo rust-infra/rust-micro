@@ -56,6 +56,15 @@ impl RedisBroker {
     }
 }
 
+fn message_event(message: &redis::Msg) -> Event {
+    Event {
+        id: micro_core::util::unique_id("redis"),
+        topic: message.get_channel_name().to_owned(),
+        message: crate::wire::decode(message.get_payload_bytes()),
+        timestamp: micro_core::util::unix_seconds(),
+    }
+}
+
 struct RedisSubscriber {
     topic: String,
     task: JoinHandle<()>,
@@ -120,18 +129,11 @@ impl Broker for RedisBroker {
             .subscribe(topic)
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
-        let topic_owned = topic.to_owned();
         let mut stream = pubsub.into_on_message();
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 while let Some(message) = stream.next().await {
-                    let event = Event {
-                        id: micro_core::util::unique_id("redis"),
-                        topic: topic_owned.clone(),
-                        message: crate::wire::decode(message.get_payload_bytes()),
-                        timestamp: micro_core::util::unix_seconds(),
-                    };
-                    handler(event).await;
+                    handler(message_event(&message)).await;
                 }
             },
             tracing::Span::current(),
@@ -160,4 +162,29 @@ pub fn register() {
             Ok(Arc::new(RedisBroker::new(address)) as Arc<dyn Broker>)
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_uses_delivered_channel_name() {
+        let mut message = Message {
+            body: bytes::Bytes::from_static(b"redis"),
+            ..Message::default()
+        };
+        message.header_set("X-Test", "1");
+        let payload = crate::wire::encode(&message).expect("encode");
+        let raw = redis::Value::Array(vec![
+            redis::Value::BulkString(b"pmessage".to_vec()),
+            redis::Value::BulkString(b"orders.*".to_vec()),
+            redis::Value::BulkString(b"orders.created".to_vec()),
+            redis::Value::BulkString(payload),
+        ]);
+        let redis_msg = redis::Msg::from_value(&raw).expect("redis message");
+        let event = message_event(&redis_msg);
+        assert_eq!(event.topic, "orders.created");
+        assert_eq!(event.message, message);
+    }
 }

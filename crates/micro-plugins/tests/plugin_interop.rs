@@ -299,6 +299,49 @@ async fn nats_broker_roundtrip() {
     assert_eq!(receive(&mut rx).await.body, "nats");
 }
 
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_wildcard_reports_published_subject() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::nats::NatsBroker;
+
+    let broker = NatsBroker::new(env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222"));
+    broker.connect().await.expect("connect");
+    let prefix = format!("plugin.nats.wild.{}", std::process::id());
+    let pattern = format!("{prefix}.*");
+    let published = format!("{prefix}.created");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscription = broker
+        .subscribe(
+            &pattern,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    assert_eq!(subscription.topic(), pattern);
+    broker
+        .publish(
+            &published,
+            Message {
+                body: bytes::Bytes::from_static(b"nats-wildcard"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish");
+    let event = receive(&mut rx).await;
+    assert_eq!(event.topic, published);
+    assert_eq!(event.message.body, "nats-wildcard");
+}
+
 #[cfg(feature = "rabbitmq")]
 #[tokio::test]
 async fn rabbitmq_broker_roundtrip() {
@@ -337,6 +380,52 @@ async fn rabbitmq_broker_roundtrip() {
         .await
         .expect("publish");
     assert_eq!(receive(&mut rx).await.body, "rabbit");
+}
+
+#[cfg(feature = "rabbitmq")]
+#[tokio::test]
+async fn rabbitmq_wildcard_reports_routing_key_and_headers() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::rabbitmq::RabbitBroker;
+
+    let broker = RabbitBroker::new(env_or(
+        "MICRO_RABBIT_URL",
+        "amqp://guest:guest@127.0.0.1:5672/%2f",
+    ));
+    broker.connect().await.expect("connect");
+    let prefix = format!("plugin.rabbit.wild.{}", std::process::id());
+    let pattern = format!("{prefix}.*");
+    let published = format!("{prefix}.created");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscription = broker
+        .subscribe(
+            &pattern,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    assert_eq!(subscription.topic(), pattern);
+    let mut message = Message {
+        body: bytes::Bytes::from_static(b"rabbit-wildcard"),
+        ..Message::default()
+    };
+    message.header_set("Micro-Topic", "");
+    broker.publish(&published, message).await.expect("publish");
+    let event = receive(&mut rx).await;
+    assert_eq!(event.topic, published);
+    assert_eq!(
+        event.message.header_get("Micro-Topic"),
+        Some(published.as_str())
+    );
+    assert_eq!(event.message.body, "rabbit-wildcard");
 }
 
 #[cfg(feature = "kafka")]
