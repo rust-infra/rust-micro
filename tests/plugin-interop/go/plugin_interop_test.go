@@ -327,7 +327,13 @@ func testQueueGroupCrossLanguage(t *testing.T, name, address string) {
 		t.Fatalf("%s queue subscribe: %v", name, err)
 	}
 	t.Cleanup(func() { _ = subscriber.Unsubscribe() })
-	time.Sleep(750 * time.Millisecond)
+	ready := 750 * time.Millisecond
+	settle := 3 * time.Second
+	if name == "kafka" {
+		ready = 5 * time.Second
+		settle = 12 * time.Second
+	}
+	time.Sleep(ready)
 
 	for index := 0; index < count; index++ {
 		if err := instance.Publish(topic, &broker.Message{
@@ -338,7 +344,7 @@ func testQueueGroupCrossLanguage(t *testing.T, name, address string) {
 	}
 
 	got := map[string]int{}
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(settle)
 	for collecting := true; collecting; {
 		select {
 		case line, ok := <-rustLines:
@@ -369,6 +375,10 @@ func TestNATSQueueGroupCrossLanguage(t *testing.T) {
 
 func TestRabbitMQQueueGroupCrossLanguage(t *testing.T) {
 	testQueueGroupCrossLanguage(t, "rabbitmq", env("MICRO_RABBIT_URL", "amqp://guest:guest@127.0.0.1:5672/%2f"))
+}
+
+func TestKafkaQueueGroupCrossLanguage(t *testing.T) {
+	testQueueGroupCrossLanguage(t, "kafka", env("MICRO_KAFKA_URL", "127.0.0.1:9092"))
 }
 
 func TestKafkaBrokerCrossLanguage(t *testing.T) {

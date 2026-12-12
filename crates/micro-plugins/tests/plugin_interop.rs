@@ -693,24 +693,25 @@ async fn kafka_multi_partition_subscribe() {
         return;
     }
     use base64::Engine as _;
-    use chrono::Utc;
+    use krafka::{
+        Kafka, Record,
+        admin::{CreateTopicsOptions, NewTopic},
+    };
     use micro_core::broker::{Broker, handler};
     use micro_plugins::kafka::KafkaBroker;
-    use rskafka::{
-        client::{ClientBuilder, partition::UnknownTopicHandling},
-        record::Record,
-    };
 
     let address = env_or("MICRO_KAFKA_URL", "127.0.0.1:9092");
-    let topic = format!("plugin-kafka-multi-{}", std::process::id());
-    let client = ClientBuilder::new(vec![address.clone()])
-        .build()
+    let topic = unique("kafka-multi");
+    let kafka = Kafka::builder(address.clone())
+        .connect()
         .await
         .expect("kafka client");
-    client
-        .controller_client()
-        .expect("controller")
-        .create_topic(topic.clone(), 2, 1, 5000)
+    kafka
+        .admin()
+        .create_topics(
+            [NewTopic::new(topic.clone(), 2, 1).expect("new topic")],
+            CreateTopicsOptions::default(),
+        )
         .await
         .expect("create two-partition topic");
 
@@ -730,30 +731,25 @@ async fn kafka_multi_partition_subscribe() {
         .await
         .expect("subscribe");
 
-    let partition = client
-        .partition_client(topic.clone(), 1, UnknownTopicHandling::Retry)
-        .await
-        .expect("partition 1");
+    let producer = kafka.producer().build().await.expect("producer");
     let payload = serde_json::json!({
         "Header": {"X-Envelope": "yes"},
         "Body": base64::engine::general_purpose::STANDARD.encode(b"partition-1"),
     });
     for _ in 0..5 {
-        partition
-            .produce(
-                vec![Record {
-                    key: None,
-                    value: Some(payload.to_string().into_bytes()),
-                    headers: std::collections::BTreeMap::from([
-                        ("X-Record".to_owned(), b"record".to_vec()),
-                        ("Micro-Topic".to_owned(), b"ignored".to_vec()),
-                    ]),
-                    timestamp: Utc::now(),
-                }],
-                rskafka::client::partition::Compression::NoCompression,
-            )
-            .await
-            .expect("produce to partition 1");
+        let mut record = Record::new(topic.clone(), bytes::Bytes::from(payload.to_string()));
+        record.partition = Some(1);
+        record.headers = vec![
+            (
+                "X-Record".to_owned(),
+                Some(bytes::Bytes::from_static(b"record")),
+            ),
+            (
+                "Micro-Topic".to_owned(),
+                Some(bytes::Bytes::from_static(b"ignored")),
+            ),
+        ];
+        let _ = producer.send(record).await.expect("produce to partition 1");
         if let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             assert_eq!(message.body, "partition-1");
             assert_eq!(message.header_get("X-Envelope"), Some("yes"));
@@ -764,6 +760,190 @@ async fn kafka_multi_partition_subscribe() {
         }
     }
     panic!("partition 1 message was not received");
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn kafka_consumer_group_splits_messages() {
+    if !enabled() {
+        return;
+    }
+    use krafka::{Kafka, admin::DescribeConsumerGroupsOptions};
+    use micro_core::broker::{Broker, Message, SubscribeOptions, handler};
+    use micro_plugins::kafka::KafkaBroker;
+
+    let address = env_or("MICRO_KAFKA_URL", "127.0.0.1:9092");
+    let broker = KafkaBroker::new(std::slice::from_ref(&address));
+    broker.connect().await.expect("connect");
+    let topic = unique("kafka-group");
+    let group = unique("kafka-group-id");
+    let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let mut subscriptions = Vec::new();
+    for _ in 0..2 {
+        let bodies = std::sync::Arc::clone(&bodies);
+        let subscription = broker
+            .subscribe_with(
+                &topic,
+                handler(move |event| {
+                    let bodies = std::sync::Arc::clone(&bodies);
+                    async move {
+                        bodies
+                            .lock()
+                            .await
+                            .push(String::from_utf8_lossy(&event.message.body).into_owned());
+                    }
+                }),
+                SubscribeOptions {
+                    queue: Some(group.clone()),
+                    durable: false,
+                },
+            )
+            .await
+            .expect("subscribe");
+        subscriptions.push(subscription);
+    }
+    let kafka = Kafka::builder(address)
+        .connect()
+        .await
+        .expect("kafka admin client");
+    let mut stable = false;
+    for _ in 0..50 {
+        let described = kafka
+            .admin()
+            .describe_consumer_groups([group.as_str()], DescribeConsumerGroupsOptions::default())
+            .await
+            .expect("describe group");
+        stable = described
+            .get(&group)
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|description| {
+                description.state == "Stable" && description.members.len() == 2
+            });
+        if stable {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(stable, "consumer group did not stabilize");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for index in 0..8 {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from(index.to_string()),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish");
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let received = bodies.lock().await.clone();
+    assert_eq!(received.len(), 8, "consumer group delivered {received:?}");
+    let delivered: std::collections::BTreeSet<_> = received.into_iter().collect();
+    assert_eq!(delivered.len(), 8);
+    for index in 0..8 {
+        assert!(delivered.contains(&index.to_string()));
+    }
+    for subscription in subscriptions {
+        subscription.unsubscribe().await.expect("unsubscribe");
+    }
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn kafka_group_resumes_from_committed_offsets() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, SubscribeOptions, handler};
+    use micro_plugins::kafka::KafkaBroker;
+
+    let broker = KafkaBroker::new(&[env_or("MICRO_KAFKA_URL", "127.0.0.1:9092")]);
+    broker.connect().await.expect("connect");
+    let topic = unique("kafka-offsets");
+    let group = unique("kafka-offsets-group");
+    let options = SubscribeOptions {
+        queue: Some(group),
+        durable: false,
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = broker
+        .subscribe_with(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+            options.clone(),
+        )
+        .await
+        .expect("subscribe");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for index in 0..3 {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from(format!("first-{index}")),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish first");
+    }
+    let mut first = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        first.insert(String::from_utf8_lossy(&receive(&mut rx).await.body).into_owned());
+    }
+    assert_eq!(
+        first,
+        (0..3).map(|index| format!("first-{index}")).collect()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    subscriber.unsubscribe().await.expect("unsubscribe first");
+
+    for index in 0..3 {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from(format!("second-{index}")),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish second");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = broker
+        .subscribe_with(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+            options,
+        )
+        .await
+        .expect("resubscribe");
+    let mut second = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        second.insert(String::from_utf8_lossy(&receive(&mut rx).await.body).into_owned());
+    }
+    assert_eq!(
+        second,
+        (0..3).map(|index| format!("second-{index}")).collect()
+    );
+    subscriber.unsubscribe().await.expect("unsubscribe second");
 }
 
 #[cfg(feature = "sql")]
