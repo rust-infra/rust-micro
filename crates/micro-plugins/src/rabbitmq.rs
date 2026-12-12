@@ -135,12 +135,130 @@ fn amqp_header_value(value: &lapin::types::AMQPValue) -> String {
         AMQPValue::LongInt(value) => value.to_string(),
         AMQPValue::LongUInt(value) => value.to_string(),
         AMQPValue::LongLongInt(value) => value.to_string(),
-        AMQPValue::Float(value) => value.to_string(),
-        AMQPValue::Double(value) => value.to_string(),
-        AMQPValue::Timestamp(value) => value.to_string(),
-        AMQPValue::ByteArray(value) => String::from_utf8_lossy(value.as_slice()).into_owned(),
-        AMQPValue::Void => String::new(),
-        other => format!("{other:?}"),
+        AMQPValue::Float(value) => go_float(f64::from(*value), true),
+        AMQPValue::Double(value) => go_float(*value, false),
+        AMQPValue::DecimalValue(value) => format!("{{{} {}}}", value.scale, value.value),
+        AMQPValue::Timestamp(value) => go_timestamp(*value),
+        AMQPValue::ByteArray(value) => go_bytes(value.as_slice()),
+        AMQPValue::Void => "<nil>".to_owned(),
+        AMQPValue::FieldArray(value) => format!(
+            "[{}]",
+            value
+                .as_slice()
+                .iter()
+                .map(amqp_header_value)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        AMQPValue::FieldTable(value) => format!(
+            "map[{}]",
+            value
+                .inner()
+                .iter()
+                .map(|(key, value)| format!("{}:{}", key.as_str(), amqp_header_value(value)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    }
+}
+
+/// Formats a float the way Go's `fmt.Sprintf("%v", value)` does: shortest
+/// round-trip digits, with Go's `%g` exponent thresholds.
+fn go_float(value: f64, single: bool) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_positive() {
+            "+Inf".to_owned()
+        } else {
+            "-Inf".to_owned()
+        };
+    }
+    let rendered = if single {
+        format!("{:e}", value as f32)
+    } else {
+        format!("{value:e}")
+    };
+    let Some((mantissa, exponent)) = rendered.split_once('e') else {
+        return rendered;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return rendered;
+    };
+    let negative = mantissa.starts_with('-');
+    let digits: String = mantissa.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if !(-4..6).contains(&exponent) {
+        if let Some(first) = digits.chars().next() {
+            out.push(first);
+        }
+        let rest = digits.get(1..).unwrap_or_default();
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        let magnitude = exponent.unsigned_abs();
+        if magnitude < 10 {
+            out.push('0');
+        }
+        out.push_str(&magnitude.to_string());
+    } else if exponent >= 0 {
+        let point = exponent as usize + 1;
+        if digits.len() > point {
+            out.push_str(digits.get(..point).unwrap_or_default());
+            out.push('.');
+            out.push_str(digits.get(point..).unwrap_or_default());
+        } else {
+            out.push_str(&digits);
+            for _ in digits.len()..point {
+                out.push('0');
+            }
+        }
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    }
+    out
+}
+
+/// Formats Go's `fmt` output for a `[]byte`: decimal bytes in brackets.
+fn go_bytes(bytes: &[u8]) -> String {
+    let rendered = bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("[{rendered}]")
+}
+
+/// Formats a timestamp the way Go prints a local `time.Time`. Chrono does not
+/// expose the local zone abbreviation, so zones without one keep the numeric
+/// offset.
+fn go_timestamp(seconds: u64) -> String {
+    use chrono::{Local, TimeZone};
+
+    let Ok(seconds) = i64::try_from(seconds) else {
+        return seconds.to_string();
+    };
+    match Local.timestamp_opt(seconds, 0).single() {
+        Some(time) => {
+            let zone = time.format("%Z").to_string();
+            if zone.chars().any(char::is_alphabetic) {
+                time.format("%Y-%m-%d %H:%M:%S %z %Z").to_string()
+            } else {
+                time.format("%Y-%m-%d %H:%M:%S %z").to_string()
+            }
+        }
+        None => seconds.to_string(),
     }
 }
 
@@ -340,7 +458,7 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use lapin::types::{AMQPValue, ByteArray};
+    use lapin::types::{AMQPValue, ByteArray, DecimalValue, FieldArray};
 
     use super::*;
 
@@ -399,11 +517,61 @@ mod tests {
             AMQPValue::ByteArray(ByteArray::from(&b"raw"[..])),
         );
         headers.insert("X-Empty".into(), AMQPValue::Void);
+        headers.insert("X-Big".into(), AMQPValue::Double(1e7));
+        headers.insert("X-Small".into(), AMQPValue::Double(0.00001));
+        headers.insert("X-Exact".into(), AMQPValue::Double(0.1));
+        headers.insert("X-Million".into(), AMQPValue::Double(1e6));
+        headers.insert("X-Mixed".into(), AMQPValue::Double(1_234_567.0));
+        headers.insert("X-Below".into(), AMQPValue::Double(999_999.0));
+        headers.insert("X-Six".into(), AMQPValue::Double(123_456.7));
+        headers.insert("X-Tiny".into(), AMQPValue::Double(1.5e-7));
+        headers.insert("X-Negzero".into(), AMQPValue::Double(-0.0));
+        headers.insert("X-Inf".into(), AMQPValue::Double(f64::INFINITY));
+        headers.insert("X-Ratio".into(), AMQPValue::Float(1.5));
+        headers.insert("X-F32big".into(), AMQPValue::Float(1.234_567_8e7));
+        headers.insert(
+            "X-Price".into(),
+            AMQPValue::DecimalValue(DecimalValue {
+                scale: 2,
+                value: 314,
+            }),
+        );
 
         let event = delivery_event(&mock_delivery("orders.created", headers, b"ok"));
         assert_eq!(event.message.header_get("X-Attempt"), Some("3"));
         assert_eq!(event.message.header_get("X-Retry"), Some("true"));
-        assert_eq!(event.message.header_get("X-Bytes"), Some("raw"));
-        assert_eq!(event.message.header_get("X-Empty"), Some(""));
+        assert_eq!(event.message.header_get("X-Bytes"), Some("[114 97 119]"));
+        assert_eq!(event.message.header_get("X-Empty"), Some("<nil>"));
+        assert_eq!(event.message.header_get("X-Big"), Some("1e+07"));
+        assert_eq!(event.message.header_get("X-Small"), Some("1e-05"));
+        assert_eq!(event.message.header_get("X-Exact"), Some("0.1"));
+        assert_eq!(event.message.header_get("X-Million"), Some("1e+06"));
+        assert_eq!(event.message.header_get("X-Mixed"), Some("1.234567e+06"));
+        assert_eq!(event.message.header_get("X-Below"), Some("999999"));
+        assert_eq!(event.message.header_get("X-Six"), Some("123456.7"));
+        assert_eq!(event.message.header_get("X-Tiny"), Some("1.5e-07"));
+        assert_eq!(event.message.header_get("X-Negzero"), Some("-0"));
+        assert_eq!(event.message.header_get("X-Inf"), Some("+Inf"));
+        assert_eq!(event.message.header_get("X-Ratio"), Some("1.5"));
+        assert_eq!(event.message.header_get("X-F32big"), Some("1.2345678e+07"));
+        assert_eq!(event.message.header_get("X-Price"), Some("{2 314}"));
+    }
+
+    #[test]
+    fn delivery_formats_amqp_containers_like_go() {
+        let mut array = FieldArray::default();
+        array.push(AMQPValue::LongString("a".into()));
+        array.push(AMQPValue::LongInt(1));
+
+        let mut table = FieldTable::default();
+        table.insert("k".into(), AMQPValue::LongString("v".into()));
+
+        let mut headers = FieldTable::default();
+        headers.insert("X-Array".into(), AMQPValue::FieldArray(array));
+        headers.insert("X-Table".into(), AMQPValue::FieldTable(table));
+
+        let event = delivery_event(&mock_delivery("orders.created", headers, b"ok"));
+        assert_eq!(event.message.header_get("X-Array"), Some("[a 1]"));
+        assert_eq!(event.message.header_get("X-Table"), Some("map[k:v]"));
     }
 }
