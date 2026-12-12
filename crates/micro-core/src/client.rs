@@ -31,6 +31,8 @@ pub struct Options {
     /// It is sent to the peer as the `Timeout` header in nanoseconds. A zero
     /// value uses Go's five-second default.
     pub connection_timeout: Duration,
+    /// Per-stream timeout, sent as the `Timeout` header. Zero omits it.
+    pub stream_timeout: Duration,
     /// Retries after the first attempt.
     pub retries: usize,
 }
@@ -41,6 +43,7 @@ impl Default for Options {
             content_type: CONTENT_TYPE_JSON.to_owned(),
             timeout: Duration::from_secs(30),
             connection_timeout: Duration::from_secs(5),
+            stream_timeout: Duration::ZERO,
             retries: 5,
         }
     }
@@ -101,6 +104,7 @@ pub struct Stream {
     endpoint: String,
     id: String,
     content_type: String,
+    stream_timeout: Option<Duration>,
     closed: bool,
     input_closed: bool,
     peer_closed: bool,
@@ -231,6 +235,7 @@ impl Stream {
             &self.content_type,
             body,
             error,
+            self.stream_timeout,
         )
     }
 }
@@ -283,6 +288,7 @@ fn unary_frame(
     frame
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_frame_for(
     context: &Context,
     service: &str,
@@ -291,9 +297,10 @@ fn request_frame_for(
     content_type: &str,
     body: Bytes,
     error: Option<&str>,
+    timeout: Option<Duration>,
 ) -> Frame {
     let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, None, true);
+    apply_request_headers(&mut frame, context, content_type, timeout, true);
     frame.header_set("Micro-Service", service);
     frame.header_set("Micro-Endpoint", endpoint);
     frame.header_set("Micro-Method", endpoint);
@@ -586,6 +593,8 @@ impl Client {
             .checked_add(self.timeout_for(ctx)?)
             .ok_or_else(|| self.timeout_error(ctx, service, endpoint))?;
         let connection_timeout = self.connection_timeout();
+        let stream_timeout =
+            (!self.options.stream_timeout.is_zero()).then_some(self.options.stream_timeout);
         let mut attempt = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -610,6 +619,7 @@ impl Client {
                     content_type,
                     body.clone(),
                     None,
+                    stream_timeout,
                 );
                 socket.send(initial).await?;
                 Ok::<Stream, Error>(Stream {
@@ -619,6 +629,7 @@ impl Client {
                     endpoint: endpoint.to_owned(),
                     id: ctx.id().to_owned(),
                     content_type: content_type.to_owned(),
+                    stream_timeout,
                     closed: false,
                     input_closed: false,
                     peer_closed: false,
@@ -1298,10 +1309,23 @@ mod tests {
             CONTENT_TYPE_JSON,
             Bytes::new(),
             None,
+            None,
         );
         assert_eq!(stream.header_get("Micro-Stream"), Some("42"));
         assert_eq!(stream.header_get("Accept"), Some(CONTENT_TYPE_JSON));
         assert_eq!(stream.header_get("Timeout"), None);
+
+        let timed = request_frame_for(
+            &context,
+            "echo",
+            "Echo.Stream",
+            "42",
+            CONTENT_TYPE_JSON,
+            Bytes::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(timed.header_get("Timeout"), Some("5000000000"));
     }
 
     #[tokio::test]

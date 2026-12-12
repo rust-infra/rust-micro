@@ -582,6 +582,7 @@ impl Builder {
             wrappers: self.wrappers,
             register_ttl,
             register_interval,
+            register_check: None,
         }));
 
         for handler in self.handlers {

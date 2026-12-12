@@ -292,6 +292,10 @@ impl Handler for HandlerFunc {
     }
 }
 
+/// Health check run before each re-registration, matching Go's `RegisterCheck`.
+pub type RegisterCheck =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
 /// Server configuration.
 #[derive(Clone)]
 pub struct Options {
@@ -319,6 +323,8 @@ pub struct Options {
     pub register_ttl: Duration,
     /// Re-registration interval, matching Go's `RegisterInterval`.
     pub register_interval: Duration,
+    /// Optional health check run before re-registration.
+    pub register_check: Option<RegisterCheck>,
 }
 
 impl std::fmt::Debug for Options {
@@ -349,6 +355,7 @@ impl Options {
             wrappers: Vec::new(),
             register_ttl: Duration::from_secs(90),
             register_interval: Duration::from_secs(30),
+            register_check: None,
         }
     }
 }
@@ -779,10 +786,29 @@ impl Server {
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
+                let mut registered = true;
                 loop {
                     tokio::select! {
                         _ = token.cancelled() => break,
                         _ = ticker.tick() => {
+                            if let Some(check) = &options.register_check
+                                && let Err(err) = check().await
+                            {
+                                tracing::warn!(error = %err, "register check failed");
+                                if registered {
+                                    let record = build_service_record(
+                                        &options,
+                                        *bound.read(),
+                                        &handlers,
+                                        &stream_handlers,
+                                    );
+                                    if let Err(err) = options.registry.deregister(record).await {
+                                        tracing::warn!(error = %err, "deregister after failed register check failed");
+                                    }
+                                    registered = false;
+                                }
+                                continue;
+                            }
                             let record = build_service_record(
                                 &options,
                                 *bound.read(),
@@ -793,8 +819,9 @@ impl Server {
                                 ttl: options.register_ttl.as_secs(),
                                 ..Default::default()
                             };
-                            if let Err(err) = options.registry.register(record, renew).await {
-                                tracing::warn!(error = %err, "registry renewal failed");
+                            match options.registry.register(record, renew).await {
+                                Ok(()) => registered = true,
+                                Err(err) => tracing::warn!(error = %err, "registry renewal failed"),
                             }
                         }
                     }
@@ -1234,6 +1261,7 @@ mod tests {
     struct RecordingRegistry {
         inner: MemoryRegistry,
         registers: Arc<AtomicUsize>,
+        deregisters: Arc<AtomicUsize>,
         ttl: Arc<AtomicU64>,
         failures: Arc<AtomicUsize>,
     }
@@ -1259,6 +1287,7 @@ mod tests {
         }
 
         async fn deregister(&self, service: crate::registry::Service) -> Result<()> {
+            self.deregisters.fetch_add(1, Ordering::SeqCst);
             self.inner.deregister(service).await
         }
 
@@ -1457,6 +1486,7 @@ mod tests {
         let registry = Arc::new(RecordingRegistry {
             inner: MemoryRegistry::new(),
             registers: Arc::clone(&registers),
+            deregisters: Arc::new(AtomicUsize::new(0)),
             ttl: Arc::clone(&ttl),
             failures: Arc::new(AtomicUsize::new(0)),
         });
@@ -1484,6 +1514,7 @@ mod tests {
         let registry = Arc::new(RecordingRegistry {
             inner: MemoryRegistry::new(),
             registers: Arc::clone(&registers),
+            deregisters: Arc::new(AtomicUsize::new(0)),
             ttl: Arc::clone(&ttl),
             failures: Arc::clone(&failures),
         });
@@ -1499,6 +1530,37 @@ mod tests {
         server.register().await.expect("registration retry");
         assert_eq!(registers.load(Ordering::SeqCst), 2);
         assert_eq!(failures.load(Ordering::SeqCst), 0);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn register_check_deregisters_when_unhealthy() {
+        let registers = Arc::new(AtomicUsize::new(0));
+        let deregisters = Arc::new(AtomicUsize::new(0));
+        let ttl = Arc::new(AtomicU64::new(0));
+        let registry = Arc::new(RecordingRegistry {
+            inner: MemoryRegistry::new(),
+            registers: Arc::clone(&registers),
+            deregisters: Arc::clone(&deregisters),
+            ttl: Arc::clone(&ttl),
+            failures: Arc::new(AtomicUsize::new(0)),
+        });
+        let check: RegisterCheck = Arc::new(|| {
+            Box::pin(async { Err::<(), _>(Error::service_unavailable("test", "unhealthy")) })
+        });
+        let server = Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::new(MemoryTransport::new()),
+            registry: registry as Arc<dyn Registry>,
+            register_interval: Duration::from_millis(20),
+            register_ttl: Duration::from_secs(90),
+            register_check: Some(check),
+            ..Options::new("check")
+        });
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(deregisters.load(Ordering::SeqCst) >= 1);
         server.stop().await.expect("stop");
     }
 }
