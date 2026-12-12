@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,17 @@ func (process *helperProcess) line(t *testing.T, prefix string) string {
 	}
 	t.Fatalf("helper ended before %q: %s", prefix, process.stderr.String())
 	return ""
+}
+
+func (process *helperProcess) streamLines() <-chan string {
+	lines := make(chan string, 32)
+	go func() {
+		defer close(lines)
+		for process.scanner.Scan() {
+			lines <- process.scanner.Text()
+		}
+	}()
+	return lines
 }
 
 func runHelper(t *testing.T, args ...string) string {
@@ -277,6 +289,86 @@ func TestRedisBrokerCrossLanguage(t *testing.T) {
 
 func TestRabbitMQBrokerCrossLanguage(t *testing.T) {
 	testBrokerCrossLanguage(t, "rabbitmq", env("MICRO_RABBIT_URL", "amqp://guest:guest@127.0.0.1:5672/%2f"))
+}
+
+func testQueueGroupCrossLanguage(t *testing.T, name, address string) {
+	t.Helper()
+	stamp := time.Now().UnixNano()
+	topic := fmt.Sprintf("plugin-%s-queue-%d", name, stamp)
+	queue := fmt.Sprintf("plugin-%s-group-%d", name, stamp)
+	const count = 8
+
+	helperArgs := []string{
+		"broker-subscribe",
+		"--broker", name,
+		"--address", address,
+		"--topic", topic,
+		"--queue", queue,
+		"--count", strconv.Itoa(count),
+	}
+	if name == "rabbitmq" {
+		helperArgs = append(helperArgs, "--durable")
+	}
+	process := startHelper(t, helperArgs...)
+	process.line(t, "READY")
+	rustLines := process.streamLines()
+
+	instance := brokerFor(t, name, address)
+	received := make(chan string, count*2)
+	options := []broker.SubscribeOption{broker.Queue(queue)}
+	if name == "rabbitmq" {
+		options = append(options, rabbitbroker.DurableQueue())
+	}
+	subscriber, err := instance.Subscribe(topic, func(event broker.Event) error {
+		received <- string(event.Message().Body)
+		return nil
+	}, options...)
+	if err != nil {
+		t.Fatalf("%s queue subscribe: %v", name, err)
+	}
+	t.Cleanup(func() { _ = subscriber.Unsubscribe() })
+	time.Sleep(750 * time.Millisecond)
+
+	for index := 0; index < count; index++ {
+		if err := instance.Publish(topic, &broker.Message{
+			Body: []byte(strconv.Itoa(index)),
+		}); err != nil {
+			t.Fatalf("%s queue publish: %v", name, err)
+		}
+	}
+
+	got := map[string]int{}
+	deadline := time.After(3 * time.Second)
+	for collecting := true; collecting; {
+		select {
+		case line, ok := <-rustLines:
+			if !ok {
+				rustLines = nil
+			} else if body, found := strings.CutPrefix(line, "BODY:"); found {
+				got[body]++
+			}
+		case body := <-received:
+			got[body]++
+		case <-deadline:
+			collecting = false
+		}
+	}
+	if len(got) != count {
+		t.Fatalf("%s delivered %d of %d bodies: %v", name, len(got), count, got)
+	}
+	for body, times := range got {
+		if times != 1 {
+			t.Fatalf("%s body %q received %d times", name, body, times)
+		}
+	}
+}
+
+func TestNATSQueueGroupCrossLanguage(t *testing.T) {
+	testQueueGroupCrossLanguage(t, "nats", env("MICRO_NATS_URL", "nats://127.0.0.1:4222"))
+}
+
+func TestRabbitMQQueueGroupCrossLanguage(t *testing.T) {
+	testQueueGroupCrossLanguage(t, "rabbitmq", env("MICRO_RABBIT_URL", "amqp://guest:guest@127.0.0.1:5672/%2f"))
 }
 
 func TestKafkaBrokerCrossLanguage(t *testing.T) {

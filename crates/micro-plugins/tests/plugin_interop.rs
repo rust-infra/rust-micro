@@ -29,6 +29,15 @@ fn env_or(name: &str, default: &str) -> String {
 }
 
 #[allow(dead_code)]
+fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    format!("plugin-{prefix}-{}-{nanos}", std::process::id())
+}
+
+#[allow(dead_code)]
 async fn receive<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), receiver.recv())
         .await
@@ -342,6 +351,70 @@ async fn nats_wildcard_reports_published_subject() {
     assert_eq!(event.message.body, "nats-wildcard");
 }
 
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_queue_group_delivers_each_message_once() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, SubscribeOptions, handler};
+    use micro_plugins::nats::NatsBroker;
+
+    let broker = NatsBroker::new(env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222"));
+    broker.connect().await.expect("connect");
+    let topic = unique("nats-queue");
+    let queue = unique("nats-group");
+    let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let mut subscriptions = Vec::new();
+    for _ in 0..2 {
+        let bodies = std::sync::Arc::clone(&bodies);
+        let subscription = broker
+            .subscribe_with(
+                &topic,
+                handler(move |event| {
+                    let bodies = std::sync::Arc::clone(&bodies);
+                    async move {
+                        bodies
+                            .lock()
+                            .await
+                            .push(String::from_utf8_lossy(&event.message.body).into_owned());
+                    }
+                }),
+                SubscribeOptions {
+                    queue: Some(queue.clone()),
+                    durable: false,
+                },
+            )
+            .await
+            .expect("subscribe");
+        subscriptions.push(subscription);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for index in 0..12 {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from(index.to_string()),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish");
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let received = bodies.lock().await.clone();
+    assert_eq!(received.len(), 12, "queue group delivered {received:?}");
+    let delivered: std::collections::BTreeSet<_> = received.into_iter().collect();
+    assert_eq!(delivered.len(), 12);
+    for index in 0..12 {
+        assert!(delivered.contains(&index.to_string()));
+    }
+    for subscription in subscriptions {
+        subscription.unsubscribe().await.expect("unsubscribe");
+    }
+}
+
 #[cfg(feature = "rabbitmq")]
 #[tokio::test]
 async fn rabbitmq_broker_roundtrip() {
@@ -426,6 +499,152 @@ async fn rabbitmq_wildcard_reports_routing_key_and_headers() {
         Some(published.as_str())
     );
     assert_eq!(event.message.body, "rabbit-wildcard");
+}
+
+#[cfg(feature = "rabbitmq")]
+#[tokio::test]
+async fn rabbitmq_queue_group_delivers_each_message_once() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, SubscribeOptions, handler};
+    use micro_plugins::rabbitmq::RabbitBroker;
+
+    let broker = RabbitBroker::new(env_or(
+        "MICRO_RABBIT_URL",
+        "amqp://guest:guest@127.0.0.1:5672/%2f",
+    ));
+    broker.connect().await.expect("connect");
+    let topic = unique("rabbit-queue");
+    let queue = unique("rabbit-group");
+    let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let mut subscriptions = Vec::new();
+    for _ in 0..2 {
+        let bodies = std::sync::Arc::clone(&bodies);
+        let subscription = broker
+            .subscribe_with(
+                &topic,
+                handler(move |event| {
+                    let bodies = std::sync::Arc::clone(&bodies);
+                    async move {
+                        bodies
+                            .lock()
+                            .await
+                            .push(String::from_utf8_lossy(&event.message.body).into_owned());
+                    }
+                }),
+                SubscribeOptions {
+                    queue: Some(queue.clone()),
+                    durable: true,
+                },
+            )
+            .await
+            .expect("subscribe");
+        subscriptions.push(subscription);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for index in 0..8 {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from(index.to_string()),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish");
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let received = bodies.lock().await.clone();
+    assert_eq!(received.len(), 8, "queue group delivered {received:?}");
+    let delivered: std::collections::BTreeSet<_> = received.into_iter().collect();
+    assert_eq!(delivered.len(), 8);
+    for index in 0..8 {
+        assert!(delivered.contains(&index.to_string()));
+    }
+    for subscription in subscriptions {
+        subscription.unsubscribe().await.expect("unsubscribe");
+    }
+}
+
+#[cfg(feature = "rabbitmq")]
+#[tokio::test]
+async fn rabbitmq_durable_queue_keeps_messages_across_subscriptions() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, SubscribeOptions, handler};
+    use micro_plugins::rabbitmq::RabbitBroker;
+
+    let broker = RabbitBroker::new(env_or(
+        "MICRO_RABBIT_URL",
+        "amqp://guest:guest@127.0.0.1:5672/%2f",
+    ));
+    broker.connect().await.expect("connect");
+    let topic = unique("rabbit-durable");
+    let options = SubscribeOptions {
+        queue: Some(unique("rabbit-durable-queue")),
+        durable: true,
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = broker
+        .subscribe_with(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+            options.clone(),
+        )
+        .await
+        .expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"first"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish first");
+    assert_eq!(receive(&mut rx).await.body, "first");
+    subscriber.unsubscribe().await.expect("unsubscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"second"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish second");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = broker
+        .subscribe_with(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+            options,
+        )
+        .await
+        .expect("resubscribe");
+    assert_eq!(receive(&mut rx).await.body, "second");
+    subscriber.unsubscribe().await.expect("unsubscribe");
 }
 
 #[cfg(feature = "kafka")]

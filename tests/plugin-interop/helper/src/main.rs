@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use micro_core::{
-    broker::{Broker, Message, handler},
+    broker::{Broker, Message, SubscribeOptions, handler},
     errors::{Error, Result},
     registry::{Endpoint, Node, RegisterOptions, Registry, Service, WatchOptions},
 };
@@ -101,10 +101,19 @@ fn service(args: &[String]) -> Result<Service> {
 async fn broker_subscribe(args: &[String]) -> Result<()> {
     let broker = broker(args)?;
     let topic = arg(args, "--topic")?;
+    let queue = args
+        .iter()
+        .position(|value| value == "--queue")
+        .and_then(|index| args.get(index + 1))
+        .cloned();
+    let durable = args.iter().any(|value| value == "--durable");
+    let count = optional_arg(args, "--count", "1")
+        .parse::<usize>()
+        .map_err(|err| Error::bad_request("plugin.interop", err.to_string()))?;
     broker.connect().await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let _subscription = broker
-        .subscribe(
+        .subscribe_with(
             &topic,
             handler(move |event| {
                 let tx = tx.clone();
@@ -112,23 +121,26 @@ async fn broker_subscribe(args: &[String]) -> Result<()> {
                     let _ = tx.send(event);
                 }
             }),
+            SubscribeOptions { queue, durable },
         )
         .await?;
     println!("READY");
-    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-        .await
-        .map_err(|_| Error::timeout("plugin.interop", "timed out waiting for broker event"))?
-        .ok_or_else(|| Error::service_unavailable("plugin.interop", "subscription closed"))?;
-    println!("TOPIC:{}", event.topic);
-    println!(
-        "MICRO_TOPIC:{}",
-        event.message.header_get("Micro-Topic").unwrap_or("")
-    );
-    println!(
-        "HEADER:{}",
-        event.message.header_get("X-Interop").unwrap_or("")
-    );
-    println!("BODY:{}", String::from_utf8_lossy(&event.message.body));
+    for _ in 0..count {
+        let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .map_err(|_| Error::timeout("plugin.interop", "timed out waiting for broker event"))?
+            .ok_or_else(|| Error::service_unavailable("plugin.interop", "subscription closed"))?;
+        println!("TOPIC:{}", event.topic);
+        println!(
+            "MICRO_TOPIC:{}",
+            event.message.header_get("Micro-Topic").unwrap_or("")
+        );
+        println!(
+            "HEADER:{}",
+            event.message.header_get("X-Interop").unwrap_or("")
+        );
+        println!("BODY:{}", String::from_utf8_lossy(&event.message.body));
+    }
     Ok(())
 }
 
