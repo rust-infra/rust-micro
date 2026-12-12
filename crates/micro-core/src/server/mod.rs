@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -377,8 +377,6 @@ pub(crate) use crate::trace::TraceSpan;
 pub(crate) struct ServerState {
     started: SystemTime,
     uptime: Instant,
-    requests: AtomicU64,
-    errors: AtomicU64,
 }
 
 impl ServerState {
@@ -386,17 +384,7 @@ impl ServerState {
         Self {
             started: SystemTime::now(),
             uptime: Instant::now(),
-            requests: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn request(&self) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn error(&self) {
-        self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record(&self, span: TraceSpan) {
@@ -405,13 +393,6 @@ impl ServerState {
 
     pub(crate) fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
         crate::trace::spans(trace_id)
-    }
-
-    pub(crate) fn counts(&self) -> (u64, u64) {
-        (
-            self.requests.load(Ordering::Relaxed),
-            self.errors.load(Ordering::Relaxed),
-        )
     }
 
     pub(crate) fn started_unix_secs(&self) -> u64 {
@@ -802,20 +783,22 @@ impl Server {
                                 && let Err(err) = check().await
                             {
                                 tracing::warn!(error = %err, "register check failed");
-                                if registered {
-                                    let record = build_service_record(
-                                        &options,
-                                        *bound.read(),
-                                        &handlers,
-                                        &stream_handlers,
-                                        &subscribers,
-                                    );
-                                    if let Err(err) = options.registry.deregister(record).await {
-                                        tracing::warn!(error = %err, "deregister after failed register check failed");
-                                    }
-                                    registered = false;
+                                if !registered {
+                                    continue;
                                 }
-                                continue;
+                                let record = build_service_record(
+                                    &options,
+                                    *bound.read(),
+                                    &handlers,
+                                    &stream_handlers,
+                                    &subscribers,
+                                );
+                                if let Err(err) = options.registry.deregister(record).await {
+                                    tracing::warn!(error = %err, "deregister after failed register check failed");
+                                }
+                                registered = false;
+                                // Go's registrar falls through and registers
+                                // again on the same tick after deregistering.
                             }
                             let record = build_service_record(
                                 &options,
@@ -935,16 +918,7 @@ async fn serve_socket(
         };
 
         if request_header(&frame, "Micro-Stream").is_some() {
-            serve_stream(
-                socket,
-                stream_handlers,
-                service,
-                frame,
-                local,
-                remote,
-                state,
-            )
-            .await;
+            serve_stream(socket, stream_handlers, service, frame, local, remote).await;
             return;
         }
 
@@ -981,7 +955,6 @@ async fn serve_stream(
     frame: Frame,
     local: Option<String>,
     remote: Option<String>,
-    state: Arc<ServerState>,
 ) {
     let endpoint = request_header(&frame, "Micro-Endpoint")
         .or_else(|| request_header(&frame, "Micro-Method"))
@@ -998,7 +971,6 @@ async fn serve_stream(
         .header_get("Content-Type")
         .unwrap_or(CONTENT_TYPE_PROTO)
         .to_owned();
-    state.request();
 
     let handler = stream_handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
@@ -1023,9 +995,6 @@ async fn serve_stream(
         peer_closed: false,
     };
     let result = handler.handle(&mut stream).await;
-    if result.is_err() {
-        state.error();
-    }
     if let Err(err) = result {
         tracing::warn!(
             micro.service = %stream.service,
@@ -1118,7 +1087,6 @@ async fn dispatch(
     let request_id = request_header(&frame, "Micro-Id")
         .unwrap_or_default()
         .to_owned();
-    state.request();
 
     let handler = handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
@@ -1159,9 +1127,6 @@ async fn dispatch(
             .await
     };
 
-    if result.is_err() {
-        state.error();
-    }
     if let Some(trace) = trace {
         state.record(trace.finish(result.as_ref().err()));
     }

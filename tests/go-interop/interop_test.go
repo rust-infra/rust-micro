@@ -1029,7 +1029,7 @@ func testDebugStats(t *testing.T) {
 		if err := wire.Call(ctx, request, response); err != nil {
 			t.Fatalf("Debug.Stats Go→Rust call failed: %v", err)
 		}
-		if response.Started == 0 || response.Requests == 0 {
+		if response.Started == 0 || response.Requests != 0 || response.Errors != 0 {
 			t.Fatalf("unexpected Debug.Stats response: %#v", response)
 		}
 	})

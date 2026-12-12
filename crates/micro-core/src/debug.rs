@@ -90,7 +90,6 @@ pub fn register(server: &Server) {
             let log_level = log_level.clone();
             async move {
                 if is_proto(&ctx) {
-                    let (requests, errors) = state.counts();
                     let stats = ProtoStatsResponse {
                         timestamp: unix_secs(SystemTime::now()),
                         started: state.started_unix_secs(),
@@ -100,8 +99,11 @@ pub fn register(server: &Server) {
                         memory: 0,
                         threads: 0,
                         gc: 0,
-                        requests,
-                        errors,
+                        // Go only counts requests through its internal
+                        // HandlerStats wrapper, which the default service does
+                        // not install.
+                        requests: 0,
+                        errors: 0,
                     };
                     return crate::codec::proto::encode(&stats);
                 }
@@ -458,7 +460,8 @@ mod tests {
             .expect("stats response");
         let stats = codec::proto::decode::<ProtoStatsResponse>(&stats).expect("decode stats");
         assert!(stats.started > 0);
-        assert!(stats.requests >= 1);
+        assert_eq!(stats.requests, 0);
+        assert_eq!(stats.errors, 0);
 
         let body = codec::proto::encode(&ProtoTraceRequest {
             id: "trace-1".to_owned(),

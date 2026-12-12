@@ -37,9 +37,10 @@ not blanket go-micro parity:
   adapter; Rust→Go H2C uses the raw go-micro DATA-chunk convention.
 - SQL, the HTTP gateway, the CLI, and several Rust-native modules have Rust
   tests but no Go cross-language counterpart.
-- `Debug.Stats` uses Go's protobuf shape and implements request/error counts.
-  `memory`, `threads`, and `gc` are Go-runtime-specific metrics and are
-  intentionally not adapted; they are always reported as 0.
+- `Debug.Stats` uses Go's protobuf shape. `memory`, `threads`, and `gc` are
+  Go-runtime-specific metrics and are intentionally not adapted; `requests` and
+  `errors` also stay 0 because Go only counts them through its internal
+  `HandlerStats` wrapper, which the default service does not install.
 - Go `net/rpc` codecs (`application/json-rpc`/`application/proto-rpc`) are out
   of scope; modern go-micro nodes negotiate `protocol=mucp`.
 - `Debug.Log` mirrors Go's default memory log: records carry the message and
