@@ -462,6 +462,14 @@ fn is_transport_managed_header(key: &str) -> bool {
         || key.eq_ignore_ascii_case("transfer-encoding")
 }
 
+/// HTTP/1.1 keeps an explicit `Connection: close`, unlike HTTP/2 which forbids
+/// connection-specific headers.
+fn is_http1_managed_header(key: &str) -> bool {
+    key.eq_ignore_ascii_case("content-length")
+        || key.eq_ignore_ascii_case("host")
+        || key.eq_ignore_ascii_case("transfer-encoding")
+}
+
 /// A plain TCP stream or one side of a TLS handshake.
 enum Stream {
     Plain(TcpStream),
@@ -1247,7 +1255,7 @@ async fn write_http1_request<W: tokio::io::AsyncWrite + Unpin>(
     encoded.extend_from_slice(b"POST / HTTP/1.1\r\n");
     encoded.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
     for (key, value) in &message.header {
-        if is_transport_managed_header(key) {
+        if is_http1_managed_header(key) {
             continue;
         }
         encoded.extend_from_slice(key.as_bytes());
@@ -1414,7 +1422,7 @@ async fn write_http1_response<W: tokio::io::AsyncWrite + Unpin>(
     let mut encoded = Vec::with_capacity(256 + message.body.len());
     encoded.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
     for (key, value) in &message.header {
-        if is_transport_managed_header(key) {
+        if is_http1_managed_header(key) {
             continue;
         }
         encoded.extend_from_slice(key.as_bytes());
@@ -1467,13 +1475,17 @@ pub(crate) async fn read_http1_response<R: tokio::io::AsyncBufRead + Unpin>(
             format!("unexpected response version {version}"),
         ));
     }
+    let message = read_http_message(reader).await?;
     if status != "200" {
         return Err(Error::service_unavailable(
             "go.micro.transport.http",
-            format!("HTTP response status {status}"),
+            format!(
+                "HTTP response status {status}: {}",
+                String::from_utf8_lossy(&message.body)
+            ),
         ));
     }
-    read_http_message(reader).await
+    Ok(message)
 }
 
 async fn read_http_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Message> {
@@ -1654,6 +1666,18 @@ mod tests {
         let mut reader = BufReader::new(std::io::Cursor::new(input));
         let message = read_http_message(&mut reader).await.expect("chunked frame");
         assert_eq!(message.body, Bytes::from_static(b"test"));
+    }
+
+    #[tokio::test]
+    async fn http1_writes_connection_close() {
+        let mut output = Vec::new();
+        let mut message = Message::default();
+        message.header_set("Connection", "close");
+        write_http1_request(&mut output, "127.0.0.1:8080", &message)
+            .await
+            .expect("write");
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("Connection: close\r\n"), "{text}");
     }
 
     async fn roundtrip(version: HttpVersion) {

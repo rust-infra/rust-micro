@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     broker::Broker,
-    codec::{self, CONTENT_TYPE_JSON},
+    codec::{self, CONTENT_TYPE_PROTO},
     context::Context,
     errors::{Error, Result},
     metadata::Metadata,
@@ -53,6 +53,16 @@ pub trait Handler: Send + Sync + 'static {
     fn endpoint(&self) -> &str;
     /// Invokes the handler with the already-routed request body.
     async fn handle(&self, ctx: Context, request: Bytes) -> Result<Bytes>;
+    /// Registry endpoint advertised for this handler.
+    ///
+    /// Generated handlers override this with request/response schemas, matching
+    /// Go's reflection-based registration. The default carries only the name.
+    fn registry_endpoint(&self) -> crate::registry::Endpoint {
+        crate::registry::Endpoint {
+            name: self.endpoint().to_owned(),
+            ..crate::registry::Endpoint::default()
+        }
+    }
 }
 
 /// A bidirectional server stream.
@@ -215,7 +225,9 @@ impl Stream {
         set_response_header(&mut frame, "Micro-Endpoint", &self.endpoint);
         set_response_header(&mut frame, "Micro-Method", &self.endpoint);
         set_response_header(&mut frame, "Micro-Stream", &self.id);
-        frame.header_set("Content-Type", &self.content_type);
+        if !body.is_empty() {
+            frame.header_set("Content-Type", &self.content_type);
+        }
         if let Some(error) = error {
             frame.header_set("Micro-Error", error);
         }
@@ -231,7 +243,7 @@ impl Stream {
         match error {
             Some(error) => {
                 let raw = error.to_json();
-                let frame = self.response_frame(Bytes::from(raw.clone()), Some(&raw));
+                let frame = self.response_frame(Bytes::new(), Some(&raw));
                 self.socket.send(frame).await?;
             }
             None => {
@@ -844,11 +856,8 @@ fn build_service_record(
 
     let mut endpoints: Vec<registry::Endpoint> = handlers
         .read()
-        .keys()
-        .map(|endpoint| registry::Endpoint {
-            name: endpoint.clone(),
-            ..registry::Endpoint::default()
-        })
+        .values()
+        .map(|handler| handler.registry_endpoint())
         .collect();
     endpoints.extend(
         stream_handlers
@@ -856,6 +865,7 @@ fn build_service_record(
             .keys()
             .map(|endpoint| registry::Endpoint {
                 name: endpoint.clone(),
+                metadata: BTreeMap::from([("stream".to_owned(), "true".to_owned())]),
                 ..registry::Endpoint::default()
             }),
     );
@@ -864,10 +874,16 @@ fn build_service_record(
 
     let mut node_metadata = options.metadata.clone();
     node_metadata.insert("transport".to_owned(), options.transport.string());
-    node_metadata.insert("server".to_owned(), "rpc".to_owned());
-    if let Some(broker) = &options.broker {
-        node_metadata.insert("broker".to_owned(), broker.string());
-    }
+    node_metadata.insert("server".to_owned(), "mucp".to_owned());
+    // Go always has a broker and records its driver name; the HTTP broker is
+    // the default when this server was built without one.
+    node_metadata.insert(
+        "broker".to_owned(),
+        options
+            .broker
+            .as_ref()
+            .map_or_else(|| "http".to_owned(), |b| b.string()),
+    );
     node_metadata.insert("registry".to_owned(), options.registry.string());
     node_metadata.insert("protocol".to_owned(), "mucp".to_owned());
 
@@ -932,7 +948,9 @@ async fn serve_socket(
             return;
         }
 
-        let response = dispatch(
+        let close_after = request_header(&frame, "Connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        let mut response = dispatch(
             &handlers,
             &service,
             &options,
@@ -942,8 +960,14 @@ async fn serve_socket(
             &state,
         )
         .await;
+        if close_after {
+            response.header_set("Connection", "close");
+        }
         if let Err(err) = socket.send(response).await {
             tracing::debug!(error = %err, "failed to write response");
+            break;
+        }
+        if close_after {
             break;
         }
     }
@@ -971,7 +995,7 @@ async fn serve_stream(
     let context = context_from_frame(&frame, &request_id, local.as_deref(), remote.as_deref());
     let content_type = frame
         .header_get("Content-Type")
-        .unwrap_or(CONTENT_TYPE_JSON)
+        .unwrap_or(CONTENT_TYPE_PROTO)
         .to_owned();
     state.request();
 
@@ -1114,7 +1138,7 @@ async fn dispatch(
         micro.service = %service,
         micro.endpoint = %endpoint,
         micro.id = %request_id,
-        micro.codec = %frame.header_get("Content-Type").unwrap_or(CONTENT_TYPE_JSON),
+        micro.codec = %frame.header_get("Content-Type").unwrap_or(CONTENT_TYPE_PROTO),
     );
     #[cfg(feature = "otel")]
     if let Some(parent) = crate::otel::extract_context(ctx.metadata()) {
@@ -1146,7 +1170,10 @@ async fn dispatch(
     match result {
         Ok(body) => {
             response.body = body;
-            if let Some(content_type) = frame.header_get("Content-Type") {
+            if !response.body.is_empty() {
+                let content_type = frame
+                    .header_get("Content-Type")
+                    .unwrap_or(CONTENT_TYPE_PROTO);
                 response.header_set("Content-Type", content_type);
             }
         }
@@ -1160,7 +1187,6 @@ async fn dispatch(
                 "handler failed"
             );
             set_response_header(&mut response, "Micro-Error", &err.to_json());
-            response.header_set("Content-Type", CONTENT_TYPE_JSON);
         }
     }
 
@@ -1174,8 +1200,6 @@ fn error_frame(request_id: &str, endpoint: &str, err: Error) -> Frame {
     set_response_header(&mut frame, "Micro-Endpoint", endpoint);
     set_response_header(&mut frame, "Micro-Method", endpoint);
     set_response_header(&mut frame, "Micro-Error", &err.to_json());
-    frame.header_set("Content-Type", CONTENT_TYPE_JSON);
-    frame.body = Bytes::from(err.to_json());
     frame
 }
 
@@ -1345,6 +1369,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_close_header_closes_the_socket() {
+        let (server, _, transport) = echo_server().await;
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Endpoint", "Echo.Call");
+        frame.header_set("Micro-Id", "close-1");
+        frame.header_set("Connection", "close");
+        frame.body = Bytes::from_static(b"hello");
+        client.send(frame).await.expect("send");
+
+        let response = client.recv().await.expect("recv");
+        assert_eq!(response.body, Bytes::from_static(b"hello"));
+        assert_eq!(response.header_get("Connection"), Some("close"));
+        assert!(client.recv().await.is_err());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn unknown_endpoint_returns_structured_error() {
         let (server, _, transport) = echo_server().await;
         let mut client = transport
@@ -1438,8 +1485,18 @@ mod tests {
         assert!(names.contains(&"Debug.Trace"));
         assert!(names.contains(&"Echo.Call"));
         assert!(names.contains(&"Empty.Stream"));
+        let stream = record
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == "Empty.Stream")
+            .expect("stream endpoint");
+        assert_eq!(
+            stream.metadata.get("stream").map(String::as_str),
+            Some("true")
+        );
         assert!(record.metadata.is_empty());
-        assert_eq!(record.nodes[0].metadata["server"], "rpc");
+        assert_eq!(record.nodes[0].metadata["server"], "mucp");
+        assert_eq!(record.nodes[0].metadata["broker"], "http");
         assert_eq!(record.nodes[0].metadata["registry"], "memory");
         assert_eq!(record.nodes[0].metadata["protocol"], "mucp");
         server.stop().await.expect("stop");
