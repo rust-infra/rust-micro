@@ -1,6 +1,18 @@
 //! Small helpers shared across modules.
 
-use std::net::{IpAddr, UdpSocket};
+use std::{
+    net::{IpAddr, UdpSocket},
+    time::Duration,
+};
+
+/// Go's default retry delay: `attempts^e * 100ms`, capped at two minutes.
+pub(crate) fn go_backoff(attempts: usize) -> Duration {
+    if attempts > 13 {
+        return Duration::from_secs(120);
+    }
+    let nanos = (attempts as f64).powf(std::f64::consts::E) as u64;
+    Duration::from_millis(nanos.saturating_mul(100))
+}
 
 /// Generates a unique id with the given prefix, matching the shape Go Micro uses
 /// for node ids and request ids (`prefix-uuid`).

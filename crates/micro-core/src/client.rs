@@ -16,6 +16,7 @@ use crate::{
     registry::Registry,
     selector::Selector,
     transport::{Message as Frame, Transport},
+    util::go_backoff,
 };
 
 /// Client configuration.
@@ -303,15 +304,6 @@ fn request_frame_for(
     }
     frame.body = body;
     frame
-}
-
-/// Go's default retry delay: `attempt^e * 100ms`, capped at two minutes.
-fn go_backoff(attempt: usize) -> Duration {
-    if attempt > 13 {
-        return Duration::from_secs(120);
-    }
-    let nanos = (attempt as f64).powf(std::f64::consts::E) as u64;
-    Duration::from_millis(nanos.saturating_mul(100))
 }
 
 impl std::fmt::Debug for Client {

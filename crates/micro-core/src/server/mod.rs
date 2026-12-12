@@ -210,11 +210,11 @@ impl Stream {
 
     fn response_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
         let mut frame = Frame::default();
-        frame.header_set("Micro-Id", &self.id);
-        frame.header_set("Micro-Service", &self.service);
-        frame.header_set("Micro-Endpoint", &self.endpoint);
-        frame.header_set("Micro-Method", &self.endpoint);
-        frame.header_set("Micro-Stream", &self.id);
+        set_response_header(&mut frame, "Micro-Id", &self.id);
+        set_response_header(&mut frame, "Micro-Service", &self.service);
+        set_response_header(&mut frame, "Micro-Endpoint", &self.endpoint);
+        set_response_header(&mut frame, "Micro-Method", &self.endpoint);
+        set_response_header(&mut frame, "Micro-Stream", &self.id);
         frame.header_set("Content-Type", &self.content_type);
         if let Some(error) = error {
             frame.header_set("Micro-Error", error);
@@ -627,12 +627,27 @@ impl Server {
             micro.node = %record.nodes.first().map(|n| n.address.clone()).unwrap_or_default(),
             "registering service"
         );
-        self.options
-            .registry
-            .register(record, self.register_options())
-            .await?;
-        self.ensure_renewal();
-        Ok(())
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self
+                .options
+                .registry
+                .register(record.clone(), self.register_options())
+                .await
+            {
+                Ok(()) => {
+                    self.ensure_renewal();
+                    return Ok(());
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                    tokio::time::sleep(crate::util::go_backoff(attempt + 1)).await;
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::service_unavailable("go.micro.server", "registration failed")
+        }))
     }
 
     /// Deregisters this server's node.
@@ -732,22 +747,24 @@ fn build_service_record(
     );
     endpoints.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let mut metadata = options.metadata.clone();
-    metadata.insert("transport".to_owned(), options.transport.string());
-    metadata.insert("server".to_owned(), "rpc".to_owned());
+    let mut node_metadata = options.metadata.clone();
+    node_metadata.insert("transport".to_owned(), options.transport.string());
+    node_metadata.insert("server".to_owned(), "rpc".to_owned());
     if let Some(broker) = &options.broker {
-        metadata.insert("broker".to_owned(), broker.string());
+        node_metadata.insert("broker".to_owned(), broker.string());
     }
+    node_metadata.insert("registry".to_owned(), options.registry.string());
+    node_metadata.insert("protocol".to_owned(), "mucp".to_owned());
 
     registry::Service {
         name: options.name.clone(),
         version: options.version.clone(),
-        metadata,
+        metadata: BTreeMap::new(),
         endpoints,
         nodes: vec![registry::Node {
             id: options.id.clone(),
             address,
-            metadata: BTreeMap::from([("protocol".to_owned(), "mucp".to_owned())]),
+            metadata: node_metadata,
         }],
     }
 }
@@ -785,7 +802,7 @@ async fn serve_socket(
             }
         };
 
-        if frame.header_get("Micro-Stream").is_some() {
+        if request_header(&frame, "Micro-Stream").is_some() {
             serve_stream(socket, stream_handlers, service, frame, local, remote).await;
             return;
         }
@@ -815,16 +832,13 @@ async fn serve_stream(
     local: Option<String>,
     remote: Option<String>,
 ) {
-    let endpoint = frame
-        .header_get("Micro-Endpoint")
-        .or_else(|| frame.header_get("Micro-Method"))
+    let endpoint = request_header(&frame, "Micro-Endpoint")
+        .or_else(|| request_header(&frame, "Micro-Method"))
         .unwrap_or_default()
         .to_owned();
-    let request_id = frame
-        .header_get("Micro-Id")
+    let request_id = request_header(&frame, "Micro-Id")
         .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
-    let stream_id = frame
-        .header_get("Micro-Stream")
+    let stream_id = request_header(&frame, "Micro-Stream")
         .unwrap_or(&request_id)
         .to_owned();
     let context = context_from_frame(&frame, &request_id, local.as_deref(), remote.as_deref());
@@ -837,8 +851,8 @@ async fn serve_stream(
     let Some(handler) = handler else {
         let error = Error::not_found("go.micro.server", format!("endpoint {endpoint} not found"));
         let mut response = error_frame(&request_id, &endpoint, error);
-        response.header_set("Micro-Service", &service);
-        response.header_set("Micro-Stream", stream_id);
+        set_response_header(&mut response, "Micro-Service", &service);
+        set_response_header(&mut response, "Micro-Stream", &stream_id);
         let _ = socket.send(response).await;
         let _ = socket.close().await;
         return;
@@ -871,6 +885,17 @@ async fn serve_stream(
     } else if stream.finish(None).await.is_err() {
         tracing::debug!("failed to write stream EOS");
     }
+}
+
+fn request_header<'a>(frame: &'a Frame, name: &str) -> Option<&'a str> {
+    frame
+        .header_get(name)
+        .or_else(|| frame.header_get(&format!("X-{name}")))
+}
+
+fn set_response_header(frame: &mut Frame, name: &str, value: &str) {
+    frame.header_set(name, value);
+    frame.header_set(format!("X-{name}"), value);
 }
 
 fn context_from_frame(
@@ -907,11 +932,10 @@ fn context_from_frame(
     skip(handlers, options, frame, local, remote),
     fields(
         micro.service = %service,
-        micro.endpoint = %frame
-            .header_get("Micro-Endpoint")
-            .or_else(|| frame.header_get("Micro-Method"))
+        micro.endpoint = %request_header(&frame, "Micro-Endpoint")
+            .or_else(|| request_header(&frame, "Micro-Method"))
             .unwrap_or_default(),
-        micro.id = %frame.header_get("Micro-Id").unwrap_or_default(),
+        micro.id = %request_header(&frame, "Micro-Id").unwrap_or_default(),
         micro.traceparent = %frame.header_get("traceparent").unwrap_or_default()
     )
 )]
@@ -923,13 +947,11 @@ async fn dispatch(
     local: Option<&str>,
     remote: Option<&str>,
 ) -> Frame {
-    let endpoint = frame
-        .header_get("Micro-Endpoint")
-        .or_else(|| frame.header_get("Micro-Method"))
+    let endpoint = request_header(&frame, "Micro-Endpoint")
+        .or_else(|| request_header(&frame, "Micro-Method"))
         .unwrap_or_default()
         .to_owned();
-    let request_id = frame
-        .header_get("Micro-Id")
+    let request_id = request_header(&frame, "Micro-Id")
         .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
 
     let handler = handlers.read().get(&endpoint).cloned();
@@ -957,10 +979,10 @@ async fn dispatch(
     };
 
     let mut response = Frame::default();
-    response.header_set("Micro-Id", &request_id);
-    response.header_set("Micro-Service", service);
-    response.header_set("Micro-Endpoint", &endpoint);
-    response.header_set("Micro-Method", &endpoint);
+    set_response_header(&mut response, "Micro-Id", &request_id);
+    set_response_header(&mut response, "Micro-Service", service);
+    set_response_header(&mut response, "Micro-Endpoint", &endpoint);
+    set_response_header(&mut response, "Micro-Method", &endpoint);
 
     match result {
         Ok(body) => {
@@ -978,7 +1000,7 @@ async fn dispatch(
                 detail = %err.detail,
                 "handler failed"
             );
-            response.header_set("Micro-Error", err.to_json());
+            set_response_header(&mut response, "Micro-Error", &err.to_json());
             response.header_set("Content-Type", CONTENT_TYPE_JSON);
         }
     }
@@ -989,10 +1011,10 @@ async fn dispatch(
 
 fn error_frame(request_id: &str, endpoint: &str, err: Error) -> Frame {
     let mut frame = Frame::default();
-    frame.header_set("Micro-Id", request_id);
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Error", err.to_json());
+    set_response_header(&mut frame, "Micro-Id", request_id);
+    set_response_header(&mut frame, "Micro-Endpoint", endpoint);
+    set_response_header(&mut frame, "Micro-Method", endpoint);
+    set_response_header(&mut frame, "Micro-Error", &err.to_json());
     frame.header_set("Content-Type", CONTENT_TYPE_JSON);
     frame.body = Bytes::from(err.to_json());
     frame
@@ -1011,8 +1033,8 @@ pub fn json_response<T: serde::Serialize>(value: &T) -> Result<Bytes> {
 #[must_use]
 pub fn frame_for(endpoint: &str, body: Bytes) -> Frame {
     let mut frame = Frame::default();
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
+    set_response_header(&mut frame, "Micro-Endpoint", endpoint);
+    set_response_header(&mut frame, "Micro-Method", endpoint);
     frame.body = body;
     frame
 }
@@ -1061,6 +1083,7 @@ mod tests {
         inner: MemoryRegistry,
         registers: Arc<AtomicUsize>,
         ttl: Arc<AtomicU64>,
+        failures: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -1076,6 +1099,10 @@ mod tests {
         ) -> Result<()> {
             self.registers.fetch_add(1, Ordering::SeqCst);
             self.ttl.store(opts.ttl, Ordering::SeqCst);
+            if self.failures.load(Ordering::SeqCst) > 0 {
+                self.failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(Error::service_unavailable("test", "registration failed"));
+            }
             self.inner.register(service, opts).await
         }
 
@@ -1120,10 +1147,38 @@ mod tests {
         let response = client.recv().await.expect("recv");
         assert_eq!(response.body, Bytes::from_static(b"hello"));
         assert_eq!(response.header_get("Micro-Id"), Some("1"));
+        assert_eq!(response.header_get("X-Micro-Id"), Some("1"));
         assert_eq!(response.header_get("Micro-Service"), Some("echo"));
+        assert_eq!(response.header_get("X-Micro-Service"), Some("echo"));
         assert_eq!(response.header_get("Micro-Endpoint"), Some("Echo.Call"));
+        assert_eq!(response.header_get("X-Micro-Endpoint"), Some("Echo.Call"));
         assert_eq!(response.header_get("Micro-Method"), Some("Echo.Call"));
+        assert_eq!(response.header_get("X-Micro-Method"), Some("Echo.Call"));
         assert!(response.header_get("Micro-Error").is_none());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn legacy_x_micro_headers_route_requests() {
+        let (server, _, transport) = echo_server().await;
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+
+        let mut frame = Frame::default();
+        frame.header_set("X-Micro-Endpoint", "Echo.Call");
+        frame.header_set("X-Micro-Id", "legacy-1");
+        frame.body = Bytes::from_static(b"hello");
+        client.send(frame).await.expect("send");
+
+        let response = client.recv().await.expect("recv");
+        assert_eq!(response.body, Bytes::from_static(b"hello"));
+        assert_eq!(response.header_get("Micro-Id"), Some("legacy-1"));
+        assert_eq!(response.header_get("X-Micro-Id"), Some("legacy-1"));
+        assert_eq!(response.header_get("Micro-Method"), Some("Echo.Call"));
+        assert_eq!(response.header_get("X-Micro-Method"), Some("Echo.Call"));
 
         server.stop().await.expect("stop");
     }
@@ -1142,7 +1197,10 @@ mod tests {
 
         let response = client.recv().await.expect("recv");
         assert_eq!(response.header_get("Micro-Endpoint"), Some("Nope.Call"));
+        assert_eq!(response.header_get("X-Micro-Endpoint"), Some("Nope.Call"));
         assert_eq!(response.header_get("Micro-Method"), Some("Nope.Call"));
+        assert_eq!(response.header_get("X-Micro-Method"), Some("Nope.Call"));
+        assert!(response.header_get("X-Micro-Error").is_some());
         let error = Error::parse(response.header_get("Micro-Error").expect("error header"));
         assert_eq!(error.code, 404);
 
@@ -1219,7 +1277,25 @@ mod tests {
         assert!(names.contains(&"Debug.Trace"));
         assert!(names.contains(&"Echo.Call"));
         assert!(names.contains(&"Empty.Stream"));
+        assert!(record.metadata.is_empty());
+        assert_eq!(record.nodes[0].metadata["server"], "rpc");
+        assert_eq!(record.nodes[0].metadata["registry"], "memory");
+        assert_eq!(record.nodes[0].metadata["protocol"], "mucp");
         server.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn service_metadata_is_advertised_on_the_node() {
+        let mut options = Options::new("meta");
+        options
+            .metadata
+            .insert("region".to_owned(), "eu".to_owned());
+        let server = Server::new(options);
+        let record = server.service_record();
+        assert!(record.metadata.is_empty());
+        assert_eq!(record.nodes[0].metadata["region"], "eu");
+        assert_eq!(record.nodes[0].metadata["protocol"], "mucp");
+        assert_eq!(record.nodes[0].metadata["registry"], "memory");
     }
 
     #[tokio::test]
@@ -1230,6 +1306,7 @@ mod tests {
             inner: MemoryRegistry::new(),
             registers: Arc::clone(&registers),
             ttl: Arc::clone(&ttl),
+            failures: Arc::new(AtomicUsize::new(0)),
         });
         let server = Server::new(Options {
             address: "127.0.0.1:0".to_owned(),
@@ -1244,6 +1321,32 @@ mod tests {
         assert_eq!(ttl.load(Ordering::SeqCst), 90);
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(registers.load(Ordering::SeqCst) >= 2);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn retries_registration_like_go() {
+        let registers = Arc::new(AtomicUsize::new(0));
+        let ttl = Arc::new(AtomicU64::new(0));
+        let failures = Arc::new(AtomicUsize::new(1));
+        let registry = Arc::new(RecordingRegistry {
+            inner: MemoryRegistry::new(),
+            registers: Arc::clone(&registers),
+            ttl: Arc::clone(&ttl),
+            failures: Arc::clone(&failures),
+        });
+        let server = Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::new(MemoryTransport::new()),
+            registry: registry as Arc<dyn Registry>,
+            register_interval: Duration::ZERO,
+            register_ttl: Duration::from_secs(90),
+            ..Options::new("retry-register")
+        });
+        server.start().await.expect("start");
+        server.register().await.expect("registration retry");
+        assert_eq!(registers.load(Ordering::SeqCst), 2);
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
         server.stop().await.expect("stop");
     }
 }

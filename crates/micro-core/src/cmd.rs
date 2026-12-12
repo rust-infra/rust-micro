@@ -124,6 +124,10 @@ pub struct Config {
     pub server_address: String,
     /// Address advertised to the registry.
     pub server_advertise: String,
+    /// Registration TTL in seconds.
+    pub register_ttl: u64,
+    /// Re-registration interval in seconds.
+    pub register_interval: u64,
     /// Log filter.
     pub log_level: String,
     /// Store driver name.
@@ -150,6 +154,8 @@ impl Default for Config {
             http_version: "http1".to_owned(),
             server_address: ":0".to_owned(),
             server_advertise: String::new(),
+            register_ttl: 60,
+            register_interval: 30,
             log_level: "info".to_owned(),
             store: "memory".to_owned(),
             store_address: Vec::new(),
@@ -248,6 +254,22 @@ impl Config {
             "http_version" => self.http_version = value.to_owned(),
             "server_address" => self.server_address = value.to_owned(),
             "server_advertise" => self.server_advertise = value.to_owned(),
+            "register_ttl" => {
+                self.register_ttl = value.parse().map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.cmd",
+                        format!("invalid register_ttl {value}: {err}"),
+                    )
+                })?;
+            }
+            "register_interval" => {
+                self.register_interval = value.parse().map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.cmd",
+                        format!("invalid register_interval {value}: {err}"),
+                    )
+                })?;
+            }
             "log_level" => self.log_level = value.to_owned(),
             "store" => self.store = value.to_owned(),
             "store_address" => self.store_address = split_addresses(value),
@@ -428,6 +450,17 @@ mod tests {
             config.metadata.get("region").map(String::as_str),
             Some("eu")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_registration_options() -> Result<()> {
+        let config = Config::from_parts(
+            &args(&["--register_ttl", "15"]),
+            &[("MICRO_REGISTER_INTERVAL".to_owned(), "5".to_owned())],
+        )?;
+        assert_eq!(config.register_ttl, 15);
+        assert_eq!(config.register_interval, 5);
         Ok(())
     }
 

@@ -351,6 +351,8 @@ pub struct Builder {
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
     subscriber_wrappers: Vec<SubscriberWrapper>,
+    register_ttl: Option<Duration>,
+    register_interval: Option<Duration>,
 }
 
 impl Default for Builder {
@@ -372,6 +374,8 @@ impl Default for Builder {
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
             subscriber_wrappers: Vec::new(),
+            register_ttl: None,
+            register_interval: None,
         }
     }
 }
@@ -447,6 +451,8 @@ impl Builder {
             self.transport = Some(transport);
         }
         self.metadata.extend(config.metadata.clone());
+        self.register_ttl = Some(Duration::from_secs(config.register_ttl));
+        self.register_interval = Some(Duration::from_secs(config.register_interval));
         self.config = Some(config);
         self
     }
@@ -469,6 +475,20 @@ impl Builder {
     #[must_use]
     pub fn wrap_handler(mut self, wrapper: HandlerWrapper) -> Self {
         self.wrappers.push(wrapper);
+        self
+    }
+
+    /// Registration TTL, matching Go's `RegisterTTL`.
+    #[must_use]
+    pub fn register_ttl(mut self, ttl: Duration) -> Self {
+        self.register_ttl = Some(ttl);
+        self
+    }
+
+    /// Re-registration interval, matching Go's `RegisterInterval`.
+    #[must_use]
+    pub fn register_interval(mut self, interval: Duration) -> Self {
+        self.register_interval = Some(interval);
         self
     }
 
@@ -517,6 +537,12 @@ impl Builder {
             Some(config) => config,
             None => Config::from_env_and_args()?,
         };
+        let register_ttl = self
+            .register_ttl
+            .unwrap_or_else(|| Duration::from_secs(config.register_ttl));
+        let register_interval = self
+            .register_interval
+            .unwrap_or_else(|| Duration::from_secs(config.register_interval));
         let registry = match self.registry {
             Some(registry) => registry,
             None => config.build_registry()?,
@@ -554,8 +580,8 @@ impl Builder {
             registry: Arc::clone(&registry),
             broker: broker.clone(),
             wrappers: self.wrappers,
-            register_ttl: Duration::from_secs(90),
-            register_interval: Duration::from_secs(30),
+            register_ttl,
+            register_interval,
         }));
 
         for handler in self.handlers {
@@ -595,6 +621,46 @@ mod tests {
     use crate::{
         registry::memory::MemoryRegistry, server::HandlerFunc, transport::memory::MemoryTransport,
     };
+
+    #[test]
+    fn builder_sets_registration_options() {
+        let service = Service::builder()
+            .name("registration")
+            .register_ttl(Duration::from_secs(10))
+            .register_interval(Duration::from_secs(5))
+            .build()
+            .expect("build");
+        assert_eq!(
+            service.server().options().register_ttl,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            service.server().options().register_interval,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn config_sets_registration_options() {
+        let config = crate::cmd::Config {
+            register_ttl: 15,
+            register_interval: 5,
+            ..crate::cmd::Config::default()
+        };
+        let service = Service::builder()
+            .name("registration-config")
+            .from_config(config)
+            .build()
+            .expect("build");
+        assert_eq!(
+            service.server().options().register_ttl,
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            service.server().options().register_interval,
+            Duration::from_secs(5)
+        );
+    }
 
     #[tokio::test]
     async fn builds_starts_and_stops() {
