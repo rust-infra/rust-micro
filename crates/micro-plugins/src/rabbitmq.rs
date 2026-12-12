@@ -19,7 +19,7 @@ use lapin::{
     message::Delivery, options::*, types::FieldTable,
 };
 use micro_core::{
-    broker::{Broker, Event, Handler, Message, Subscriber},
+    broker::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber},
     errors::{Error, Result},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -345,6 +345,22 @@ impl Broker for RabbitBroker {
         err
     )]
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        self.subscribe_with(topic, handler, SubscribeOptions::default())
+            .await
+    }
+
+    #[tracing::instrument(
+        name = "broker.subscribe",
+        skip(self, handler, options),
+        fields(micro.broker = "rabbitmq", micro.topic = %topic, micro.queue = options.queue.as_deref().unwrap_or(""), micro.durable = options.durable),
+        err
+    )]
+    async fn subscribe_with(
+        &self,
+        topic: &str,
+        handler: Handler,
+        options: SubscribeOptions,
+    ) -> Result<Box<dyn Subscriber>> {
         let closed = Arc::clone(&self.closed);
         let broker = RabbitBroker {
             url: self.url.clone(),
@@ -352,7 +368,7 @@ impl Broker for RabbitBroker {
             channel: Mutex::new(None),
             closed: Arc::clone(&closed),
         };
-        let (channel, consumer) = open_consumer(&broker, topic).await?;
+        let (channel, consumer) = open_consumer(&broker, topic, &options).await?;
         let topic_owned = topic.to_owned();
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
@@ -363,7 +379,7 @@ impl Broker for RabbitBroker {
                     }
                     let (channel, mut consumer) = match current.take() {
                         Some(pair) => pair,
-                        None => match open_consumer(&broker, &topic_owned).await {
+                        None => match open_consumer(&broker, &topic_owned, &options).await {
                             Ok(pair) => pair,
                             Err(err) => {
                                 tracing::warn!(
@@ -395,16 +411,25 @@ impl Broker for RabbitBroker {
     }
 }
 
-async fn open_consumer(broker: &RabbitBroker, topic: &str) -> Result<(Channel, Consumer)> {
+fn queue_declare_options(options: &SubscribeOptions) -> QueueDeclareOptions {
+    QueueDeclareOptions {
+        durable: options.durable,
+        exclusive: false,
+        auto_delete: !options.durable,
+        ..QueueDeclareOptions::default()
+    }
+}
+
+async fn open_consumer(
+    broker: &RabbitBroker,
+    topic: &str,
+    options: &SubscribeOptions,
+) -> Result<(Channel, Consumer)> {
     let channel = broker.channel().await?;
     let queue = channel
         .queue_declare(
-            "".into(),
-            QueueDeclareOptions {
-                exclusive: false,
-                auto_delete: true,
-                ..QueueDeclareOptions::default()
-            },
+            options.queue.clone().unwrap_or_default().into(),
+            queue_declare_options(options),
             FieldTable::default(),
         )
         .await
@@ -573,5 +598,21 @@ mod tests {
         let event = delivery_event(&mock_delivery("orders.created", headers, b"ok"));
         assert_eq!(event.message.header_get("X-Array"), Some("[a 1]"));
         assert_eq!(event.message.header_get("X-Table"), Some("map[k:v]"));
+    }
+
+    #[test]
+    fn durable_option_maps_to_queue_declare_flags() {
+        let durable = queue_declare_options(&SubscribeOptions {
+            queue: Some("workers".to_owned()),
+            durable: true,
+        });
+        assert!(durable.durable);
+        assert!(!durable.auto_delete);
+        assert!(!durable.exclusive);
+
+        let transient = queue_declare_options(&SubscribeOptions::default());
+        assert!(!transient.durable);
+        assert!(transient.auto_delete);
+        assert!(!transient.exclusive);
     }
 }

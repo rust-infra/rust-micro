@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt as _;
 use micro_core::{
-    broker::{Broker, Event, Handler, Message, Subscriber},
+    broker::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber},
     errors::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -156,18 +156,29 @@ impl Broker for NatsBroker {
             .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
     }
 
+    async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        self.subscribe_with(topic, handler, SubscribeOptions::default())
+            .await
+    }
+
     #[tracing::instrument(
         name = "broker.subscribe",
-        skip(self, handler),
-        fields(micro.broker = "nats", micro.topic = %topic),
+        skip(self, handler, options),
+        fields(micro.broker = "nats", micro.topic = %topic, micro.queue = options.queue.as_deref().unwrap_or("")),
         err
     )]
-    async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+    async fn subscribe_with(
+        &self,
+        topic: &str,
+        handler: Handler,
+        options: SubscribeOptions,
+    ) -> Result<Box<dyn Subscriber>> {
         let client = self.client().await?;
-        let mut subscriber = client
-            .subscribe(topic.to_owned())
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        let mut subscriber = match options.queue.filter(|queue| !queue.is_empty()) {
+            Some(queue) => client.queue_subscribe(topic.to_owned(), queue).await,
+            None => client.subscribe(topic.to_owned()).await,
+        }
+        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
         client
             .flush()
             .await
