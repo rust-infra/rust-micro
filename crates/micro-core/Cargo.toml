@@ -25,24 +25,35 @@ notify = "7"
 parking_lot.workspace = true
 prost.workspace = true
 rand.workspace = true
+rcgen = { workspace = true, optional = true }
 reqwest.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
 serde.workspace = true
 serde_bytes = "0.11"
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 socket2 = "0.6"
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
 
 [lints]
 workspace = true
 
 [features]
 default = ["http-transport", "mdns"]
-http-transport = []
+http-transport = [
+    "dep:rcgen",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+]
 mdns = ["dep:flate2", "dep:hex"]
 jwt = ["dep:base64", "dep:hmac", "dep:sha2"]

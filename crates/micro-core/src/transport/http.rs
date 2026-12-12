@@ -5,7 +5,16 @@
 //! chunk convention; `HttpVersion::H2cFramed` adds length-prefixed frames for
 //! Rust peers and the test adapter, including empty messages and structured EOS.
 
-use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -15,14 +24,16 @@ use h2::{
     server::{self, SendResponse},
 };
 use http::{HeaderMap, Request, Response, StatusCode};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpListener, TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 use super::{Listener, Message, Socket, Transport};
@@ -61,10 +72,38 @@ impl FromStr for HttpVersion {
     }
 }
 
+/// TLS configuration for [`HttpTransport`], mirroring Go's `Secure` and
+/// `TLSConfig` transport options.
+#[derive(Clone, Debug, Default)]
+pub struct TlsOptions {
+    /// PEM certificate chain served by the listener. When `None`, a
+    /// self-signed certificate for the bound host is generated.
+    pub certificate_pem: Option<Vec<u8>>,
+    /// PEM private key matching [`Self::certificate_pem`].
+    pub private_key_pem: Option<Vec<u8>>,
+    /// PEM CA certificates trusted by outbound dials. When `None`, the
+    /// Mozilla root store is used.
+    pub trusted_ca_pem: Option<Vec<u8>>,
+    /// Skip server certificate verification, like Go's `InsecureSkipVerify`.
+    pub insecure_skip_verify: bool,
+}
+
+impl TlsOptions {
+    /// Client-side options that accept any server certificate.
+    #[must_use]
+    pub fn insecure() -> Self {
+        Self {
+            insecure_skip_verify: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// HTTP transport. The listener accepts both versions; `version` controls dials.
 #[derive(Clone, Debug, Default)]
 pub struct HttpTransport {
     version: HttpVersion,
+    tls: Option<Arc<TlsOptions>>,
 }
 
 impl HttpTransport {
@@ -77,13 +116,37 @@ impl HttpTransport {
     /// Creates a transport with an explicit outbound version.
     #[must_use]
     pub fn with_version(version: HttpVersion) -> Self {
-        Self { version }
+        Self { version, tls: None }
+    }
+
+    /// Creates an HTTP/1.1 transport with TLS.
+    #[must_use]
+    pub fn with_tls(tls: TlsOptions) -> Self {
+        Self {
+            version: HttpVersion::Http1,
+            tls: Some(Arc::new(tls)),
+        }
+    }
+
+    /// Creates a transport with an explicit outbound version and TLS.
+    #[must_use]
+    pub fn with_version_and_tls(version: HttpVersion, tls: TlsOptions) -> Self {
+        Self {
+            version,
+            tls: Some(Arc::new(tls)),
+        }
     }
 
     /// Outbound protocol.
     #[must_use]
     pub fn version(&self) -> HttpVersion {
         self.version
+    }
+
+    /// TLS options, when enabled.
+    #[must_use]
+    pub fn tls(&self) -> Option<&TlsOptions> {
+        self.tls.as_deref()
     }
 }
 
@@ -103,16 +166,38 @@ impl Transport for HttpTransport {
 
     async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
         let address = super::normalize_address(strip_scheme(address), 8080);
-        let stream = TcpStream::connect(&address).await.map_err(|err| {
+        let tcp = TcpStream::connect(&address).await.map_err(|err| {
             Error::service_unavailable("go.micro.transport.http", format!("dial {address}: {err}"))
         })?;
+        let local = tcp.local_addr()?.to_string();
+        let remote = tcp.peer_addr()?.to_string();
+        let stream = if let Some(options) = &self.tls {
+            let config = client_tls_config(options, self.version)?;
+            let connector = TlsConnector::from(Arc::new(config));
+            let server_name =
+                ServerName::try_from(host_part(&address).to_owned()).map_err(|_| {
+                    Error::bad_request(
+                        "go.micro.transport.http",
+                        format!("invalid TLS server name for {address}"),
+                    )
+                })?;
+            let stream = connector.connect(server_name, tcp).await.map_err(|err| {
+                Error::service_unavailable(
+                    "go.micro.transport.http",
+                    format!("TLS handshake {address}: {err}"),
+                )
+            })?;
+            Stream::ClientTls(stream)
+        } else {
+            Stream::Plain(tcp)
+        };
         match self.version {
-            HttpVersion::Http1 => Ok(Box::new(Http1ClientSocket::new(stream).await?)),
+            HttpVersion::Http1 => Ok(Box::new(Http1ClientSocket::new(stream, local, remote))),
             HttpVersion::H2c => Ok(Box::new(
-                Http2ClientSocket::new(stream, address, false).await?,
+                Http2ClientSocket::new(stream, address, false, local, remote).await?,
             )),
             HttpVersion::H2cFramed => Ok(Box::new(
-                Http2ClientSocket::new(stream, address, true).await?,
+                Http2ClientSocket::new(stream, address, true, local, remote).await?,
             )),
         }
     }
@@ -126,6 +211,13 @@ impl Transport for HttpTransport {
             )
         })?;
         let bound = listener.local_addr()?;
+        let acceptor = match &self.tls {
+            Some(options) => Some(TlsAcceptor::from(Arc::new(server_tls_config(
+                options,
+                &bound.to_string(),
+            )?))),
+            None => None,
+        };
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel::<Box<dyn Socket>>(64);
         let token = cancel.clone();
@@ -145,19 +237,53 @@ impl Transport for HttpTransport {
                             };
                             let tx = tx.clone();
                             let local = bound.to_string();
+                            let remote = peer.to_string();
+                            let acceptor = acceptor.clone();
                             tokio::spawn(tracing::Instrument::instrument(async move {
-                                let protocol = detect_protocol(&stream).await;
-                                match protocol {
-                                    Ok(HttpVersion::Http1) => {
+                                if let Some(acceptor) = acceptor {
+                                    let tls = match acceptor.accept(stream).await {
+                                        Ok(stream) => stream,
+                                        Err(err) => {
+                                            tracing::debug!(error = %err, "TLS handshake failed");
+                                            return;
+                                        }
+                                    };
+                                    let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+                                    let stream = Stream::ServerTls(tls);
+                                    if h2 {
                                         if let Err(err) =
-                                            send_http1_socket(stream, local, peer.to_string(), tx).await
+                                            accept_h2c(stream, local, remote, tx).await
+                                        {
+                                            tracing::debug!(error = %err, "h2 TLS handshake failed");
+                                        }
+                                    } else if let Err(err) =
+                                        send_http1_socket(stream, local, remote, tx).await
+                                    {
+                                        tracing::debug!(error = %err, "https handshake failed");
+                                    }
+                                    return;
+                                }
+                                match detect_protocol(&stream).await {
+                                    Ok(HttpVersion::Http1) => {
+                                        if let Err(err) = send_http1_socket(
+                                            Stream::Plain(stream),
+                                            local,
+                                            remote,
+                                            tx,
+                                        )
+                                        .await
                                         {
                                             tracing::debug!(error = %err, "http/1.1 handshake failed");
                                         }
                                     }
                                     Ok(HttpVersion::H2c | HttpVersion::H2cFramed) => {
-                                        if let Err(err) =
-                                            accept_h2c(stream, local, peer.to_string(), tx).await
+                                        if let Err(err) = accept_h2c(
+                                            Stream::Plain(stream),
+                                            local,
+                                            remote,
+                                            tx,
+                                        )
+                                        .await
                                         {
                                             tracing::debug!(error = %err, "h2c handshake failed");
                                         }
@@ -211,7 +337,7 @@ async fn detect_protocol(stream: &TcpStream) -> Result<HttpVersion> {
 }
 
 async fn send_http1_socket(
-    stream: TcpStream,
+    stream: Stream,
     local: String,
     remote: String,
     tx: mpsc::Sender<Box<dyn Socket>>,
@@ -224,7 +350,7 @@ async fn send_http1_socket(
 }
 
 async fn accept_h2c(
-    stream: TcpStream,
+    stream: Stream,
     local: String,
     remote: String,
     tx: mpsc::Sender<Box<dyn Socket>>,
@@ -309,24 +435,263 @@ fn is_transport_managed_header(key: &str) -> bool {
         || key.eq_ignore_ascii_case("transfer-encoding")
 }
 
+/// A plain TCP stream or one side of a TLS handshake.
+enum Stream {
+    Plain(TcpStream),
+    ClientTls(tokio_rustls::client::TlsStream<TcpStream>),
+    ServerTls(tokio_rustls::server::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::ClientTls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::ServerTls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::ClientTls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::ServerTls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::ClientTls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::ServerTls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::ClientTls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::ServerTls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let mut reader = io::BufReader::new(pem);
+    rustls_pemfile::certs(&mut reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| {
+            Error::bad_request(
+                "go.micro.transport.http",
+                format!("parse certificate PEM: {err}"),
+            )
+        })
+}
+
+fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
+    let mut reader = io::BufReader::new(pem);
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|err| {
+            Error::bad_request(
+                "go.micro.transport.http",
+                format!("parse private key PEM: {err}"),
+            )
+        })?
+        .ok_or_else(|| {
+            Error::bad_request(
+                "go.micro.transport.http",
+                "PEM contains no private key".to_owned(),
+            )
+        })
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn client_tls_config(options: &TlsOptions, version: HttpVersion) -> Result<ClientConfig> {
+    let mut config = if options.insecure_skip_verify {
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = Arc::new(NoCertificateVerification(Arc::new(provider.clone())));
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| {
+                Error::internal_server_error(
+                    "go.micro.transport.http",
+                    format!("TLS provider: {err}"),
+                )
+            })?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        if let Some(pem) = &options.trusted_ca_pem {
+            for cert in parse_certificates(pem)? {
+                roots.add(cert).map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.transport.http",
+                        format!("TLS trust certificate: {err}"),
+                    )
+                })?;
+            }
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    config.alpn_protocols = match version {
+        HttpVersion::Http1 => vec![b"http/1.1".to_vec()],
+        HttpVersion::H2c | HttpVersion::H2cFramed => vec![b"h2".to_vec()],
+    };
+    Ok(config)
+}
+
+fn server_tls_config(options: &TlsOptions, address: &str) -> Result<ServerConfig> {
+    let (certificates, key) = match (&options.certificate_pem, &options.private_key_pem) {
+        (Some(certificate), Some(key)) => {
+            (parse_certificates(certificate)?, parse_private_key(key)?)
+        }
+        (None, None) => {
+            let generated = rcgen::generate_simple_self_signed(certificate_names(address))
+                .map_err(|err| {
+                    Error::internal_server_error(
+                        "go.micro.transport.http",
+                        format!("generate self-signed TLS certificate: {err}"),
+                    )
+                })?;
+            (
+                vec![generated.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into()),
+            )
+        }
+        _ => {
+            return Err(Error::bad_request(
+                "go.micro.transport.http",
+                "TLS certificate and private key must be provided together",
+            ));
+        }
+    };
+    if certificates.is_empty() {
+        return Err(Error::bad_request(
+            "go.micro.transport.http",
+            "TLS certificate chain is empty",
+        ));
+    }
+    let mut config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|err| {
+            Error::bad_request(
+                "go.micro.transport.http",
+                format!("TLS server certificate: {err}"),
+            )
+        })?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn host_part(address: &str) -> &str {
+    if let Some(rest) = address.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once("]:")
+    {
+        return host;
+    }
+    address.rsplit_once(':').map_or(address, |(host, _)| host)
+}
+
+fn certificate_names(address: &str) -> Vec<String> {
+    let host = host_part(address);
+    let mut names = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        if let Some(ip) = crate::util::local_ip() {
+            names.push(ip.to_string());
+        }
+    } else if !names.iter().any(|name| name == host) {
+        names.push(host.to_owned());
+    }
+    names
+}
+
+type StreamRead = tokio::io::ReadHalf<Stream>;
+type StreamWrite = tokio::io::WriteHalf<Stream>;
+
 struct Http1ClientSocket {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<StreamRead>,
+    writer: StreamWrite,
     local: String,
     remote: String,
 }
 
 impl Http1ClientSocket {
-    async fn new(stream: TcpStream) -> Result<Self> {
-        let local = stream.local_addr()?.to_string();
-        let remote = stream.peer_addr()?.to_string();
-        let (read, write) = stream.into_split();
-        Ok(Self {
+    fn new(stream: Stream, local: String, remote: String) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
             reader: BufReader::new(read),
             writer: write,
             local,
             remote,
-        })
+        }
     }
 }
 
@@ -355,15 +720,15 @@ impl Socket for Http1ClientSocket {
 }
 
 struct Http1ServerSocket {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<StreamRead>,
+    writer: StreamWrite,
     local: String,
     remote: String,
 }
 
 impl Http1ServerSocket {
-    fn new(stream: TcpStream, local: String, remote: String) -> Self {
-        let (read, write) = stream.into_split();
+    fn new(stream: Stream, local: String, remote: String) -> Self {
+        let (read, write) = tokio::io::split(stream);
         Self {
             reader: BufReader::new(read),
             writer: write,
@@ -414,9 +779,13 @@ struct Http2ClientSocket {
 type Http2ClientResponse = std::result::Result<(StatusCode, HeaderMap, RecvStream), String>;
 
 impl Http2ClientSocket {
-    async fn new(stream: TcpStream, address: String, framed: bool) -> Result<Self> {
-        let local = stream.local_addr()?.to_string();
-        let remote = stream.peer_addr()?.to_string();
+    async fn new(
+        stream: Stream,
+        address: String,
+        framed: bool,
+        local: String,
+        remote: String,
+    ) -> Result<Self> {
         let (sender, connection) = client::handshake(stream).await.map_err(|err| {
             Error::service_unavailable(
                 "go.micro.transport.http",
@@ -1190,6 +1559,116 @@ mod tests {
     async fn h2c_large_and_empty_frames_roundtrip() {
         large_frame_roundtrip(HttpVersion::H2cFramed, Bytes::from(vec![7_u8; 100_000])).await;
         large_frame_roundtrip(HttpVersion::H2cFramed, Bytes::new()).await;
+    }
+
+    fn self_signed_pem() -> (String, String) {
+        let generated = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+        ])
+        .expect("generate certificate");
+        (generated.cert.pem(), generated.signing_key.serialize_pem())
+    }
+
+    async fn tls_roundtrip(version: HttpVersion) {
+        let (certificate, key) = self_signed_pem();
+        let server_transport = HttpTransport::with_version_and_tls(
+            version,
+            TlsOptions {
+                certificate_pem: Some(certificate.clone().into_bytes()),
+                private_key_pem: Some(key.into_bytes()),
+                ..TlsOptions::default()
+            },
+        );
+        let client_transport = HttpTransport::with_version_and_tls(
+            version,
+            TlsOptions {
+                trusted_ca_pem: Some(certificate.into_bytes()),
+                ..TlsOptions::default()
+            },
+        );
+        let mut listener = server_transport
+            .listen("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.addr().to_string();
+
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.header_set("Micro-Endpoint", "Greeter.Hello");
+                frame.body = Bytes::from_static(b"ping");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
+
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"ping"));
+        assert_eq!(frame.header_get("Micro-Endpoint"), Some("Greeter.Hello"));
+
+        let mut reply = Message::default();
+        reply.body = Bytes::from_static(b"pong");
+        server_socket.send(reply).await.expect("server send");
+
+        let response = client.await.expect("join");
+        assert_eq!(response.body, Bytes::from_static(b"pong"));
+    }
+
+    #[tokio::test]
+    async fn tls_http1_roundtrip() {
+        tls_roundtrip(HttpVersion::Http1).await;
+    }
+
+    #[tokio::test]
+    async fn tls_h2c_roundtrip() {
+        tls_roundtrip(HttpVersion::H2c).await;
+    }
+
+    #[tokio::test]
+    async fn tls_insecure_skip_verify_accepts_a_generated_certificate() {
+        let transport =
+            HttpTransport::with_version_and_tls(HttpVersion::Http1, TlsOptions::insecure());
+        let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
+        let address = listener.addr().to_string();
+        let client_transport = transport.clone();
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.body = Bytes::from_static(b"secure");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"secure"));
+        let mut reply = Message::default();
+        reply.body = Bytes::from_static(b"ok");
+        server_socket.send(reply).await.expect("server send");
+        assert_eq!(client.await.expect("join").body, Bytes::from_static(b"ok"));
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_an_untrusted_certificate() {
+        let (certificate, key) = self_signed_pem();
+        let server_transport = HttpTransport::with_tls(TlsOptions {
+            certificate_pem: Some(certificate.into_bytes()),
+            private_key_pem: Some(key.into_bytes()),
+            ..TlsOptions::default()
+        });
+        let listener = server_transport
+            .listen("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.addr().to_string();
+        let client = HttpTransport::with_tls(TlsOptions::default());
+        assert!(client.dial(&address).await.is_err());
     }
 
     #[tokio::test]
