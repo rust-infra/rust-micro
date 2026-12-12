@@ -95,6 +95,8 @@ pub fn register(server: &Server) {
                         timestamp: unix_secs(SystemTime::now()),
                         started: state.started_unix_secs(),
                         uptime: state.uptime_secs(),
+                        // Go-runtime memory/threads/gc metrics are explicitly
+                        // out of scope; only the wire fields are preserved.
                         memory: 0,
                         threads: 0,
                         gc: 0,
