@@ -93,6 +93,39 @@ pub trait CallHandler: Send + Sync {
 /// Middleware around a unary call; the first wrapper is outermost.
 pub type CallWrapper = Arc<dyn Fn(Arc<dyn CallHandler>) -> Arc<dyn CallHandler> + Send + Sync>;
 
+/// Returns a call wrapper that records outbound spans in the process-wide
+/// trace ring, mirroring Go's `wrapper.TraceCall`.
+#[must_use]
+pub fn trace_call() -> CallWrapper {
+    Arc::new(|inner| Arc::new(TracedCall { inner }))
+}
+
+struct TracedCall {
+    inner: Arc<dyn CallHandler>,
+}
+
+#[async_trait]
+impl CallHandler for TracedCall {
+    async fn call(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes> {
+        let trace = crate::trace::TraceStart::outbound(ctx, service, endpoint);
+        let mut context = ctx.clone();
+        trace.apply(&mut context);
+        let result = self
+            .inner
+            .call(&context, service, endpoint, body, content_type)
+            .await;
+        crate::trace::record(trace.finish(result.as_ref().err()));
+        result
+    }
+}
+
 /// One stream open as seen by a [`StreamWrapper`].
 #[async_trait]
 pub trait StreamOpener: Send + Sync {
@@ -413,6 +446,16 @@ impl Client {
     #[must_use]
     pub fn with_call_wrapper(mut self, wrapper: CallWrapper) -> Self {
         self.call_wrappers.push(wrapper);
+        self
+    }
+
+    /// Records outbound spans for unary calls, like Go's `wrapper.TraceCall`.
+    ///
+    /// The wrapper is opt-in, matching go-micro v5, which does not install a
+    /// tracing wrapper by default.
+    #[must_use]
+    pub fn with_tracing(mut self) -> Self {
+        self.call_wrappers.push(trace_call());
         self
     }
 
@@ -1328,6 +1371,70 @@ mod tests {
             .expect("call");
         assert_eq!(echoed["name"], "rust");
         assert_eq!(*count.lock(), 1);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn outbound_tracing_joins_the_server_span() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("outbound-trace")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |ctx, _body| async move {
+                    codec::json::encode(&(
+                        ctx.value("Micro-Trace-Id").unwrap_or_default().to_owned(),
+                        ctx.value("Micro-Span-Id").unwrap_or_default().to_owned(),
+                    ))
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_tracing();
+        let mut context = Context::new("outbound-request");
+        context.set_value("Micro-Trace-Id", "trace-out");
+        context.set_value("Micro-Span-Id", "parent-out");
+        let (trace, span): (String, String) = client
+            .call_with_context(
+                &context,
+                "outbound-trace",
+                "Echo.Call",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("call");
+        assert_eq!(trace, "trace-out");
+        assert!(!span.is_empty());
+
+        let spans = crate::trace::spans("trace-out");
+        assert_eq!(spans.len(), 2);
+        let outbound = spans
+            .iter()
+            .find(|span| span.span_type == 1)
+            .expect("outbound span");
+        let inbound = spans
+            .iter()
+            .find(|span| span.span_type == 0)
+            .expect("inbound span");
+        assert_eq!(outbound.name, "outbound-trace.Echo.Call");
+        assert_eq!(outbound.parent, "parent-out");
+        assert_eq!(inbound.name, "outbound-trace.Echo.Call");
+        assert_eq!(inbound.parent, outbound.id);
+        assert_eq!(inbound.id, span);
 
         server.stop().await.expect("stop");
     }

@@ -9,7 +9,7 @@
 //! keeps the kernel free of generics and the routing table object-safe.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -360,103 +360,13 @@ impl Options {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct TraceSpan {
-    pub(crate) trace: String,
-    pub(crate) id: String,
-    pub(crate) parent: String,
-    pub(crate) name: String,
-    pub(crate) started: u64,
-    pub(crate) duration: u64,
-    pub(crate) span_type: i32,
-    pub(crate) metadata: BTreeMap<String, String>,
-}
+pub(crate) use crate::trace::TraceSpan;
 
 pub(crate) struct ServerState {
     started: SystemTime,
     uptime: Instant,
     requests: AtomicU64,
     errors: AtomicU64,
-    traces: Mutex<VecDeque<TraceSpan>>,
-}
-
-fn unix_nanos(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |duration| {
-        u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-    })
-}
-
-/// Go's default tracer keeps the last 256 spans.
-const TRACE_BUFFER: usize = 256;
-
-/// Inbound span created the same way as Go's `TraceHandler`.
-struct InboundTrace {
-    trace: String,
-    span: String,
-    parent: String,
-    name: String,
-    started: u64,
-    instant: Instant,
-    metadata: BTreeMap<String, String>,
-}
-
-impl InboundTrace {
-    /// Starts a span and writes its ids into `context`, mirroring Go's
-    /// `trace.Start` plus `trace.ToContext`.
-    fn begin(frame: &Frame, context: &mut Context, service: &str, endpoint: &str) -> Option<Self> {
-        // Go's TraceHandler skips debug endpoints so Debug.Trace does not
-        // observe itself.
-        if endpoint.starts_with("Debug.") {
-            return None;
-        }
-
-        let trace_header = frame
-            .header_get("Micro-Trace-Id")
-            .filter(|value| !value.is_empty());
-        let span_header = frame
-            .header_get("Micro-Span-Id")
-            .filter(|value| !value.is_empty());
-        let micro_id = frame
-            .header_get("Micro-Id")
-            .filter(|value| !value.is_empty());
-
-        // Go only treats the request as part of an existing trace when the
-        // span id is present; the trace id falls back to Micro-Id.
-        let (trace, parent) = match (span_header, trace_header, micro_id) {
-            (Some(span), Some(trace), _) => (trace.to_owned(), span.to_owned()),
-            (Some(span), None, Some(id)) => (id.to_owned(), span.to_owned()),
-            _ => (crate::util::unique_id(""), String::new()),
-        };
-        let span = crate::util::unique_id("");
-        context.set_value("Micro-Trace-Id", &trace);
-        context.set_value("Micro-Span-Id", &span);
-
-        Some(Self {
-            trace,
-            span,
-            parent,
-            name: format!("{service}.{endpoint}"),
-            started: unix_nanos(SystemTime::now()),
-            instant: Instant::now(),
-            metadata: BTreeMap::new(),
-        })
-    }
-
-    fn finish(mut self, error: Option<&Error>) -> TraceSpan {
-        if let Some(error) = error {
-            self.metadata.insert("error".to_owned(), error.to_json());
-        }
-        TraceSpan {
-            trace: self.trace,
-            id: self.span,
-            parent: self.parent,
-            name: self.name,
-            started: self.started,
-            duration: self.instant.elapsed().as_nanos() as u64,
-            span_type: 0,
-            metadata: self.metadata,
-        }
-    }
 }
 
 impl ServerState {
@@ -466,7 +376,6 @@ impl ServerState {
             uptime: Instant::now(),
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
-            traces: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -479,20 +388,11 @@ impl ServerState {
     }
 
     pub(crate) fn record(&self, span: TraceSpan) {
-        let mut traces = self.traces.lock();
-        traces.push_back(span);
-        while traces.len() > TRACE_BUFFER {
-            traces.pop_front();
-        }
+        crate::trace::record(span);
     }
 
     pub(crate) fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
-        self.traces
-            .lock()
-            .iter()
-            .filter(|span| trace_id.is_empty() || span.trace == trace_id)
-            .cloned()
-            .collect()
+        crate::trace::spans(trace_id)
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {
@@ -1190,7 +1090,16 @@ async fn dispatch(
     };
 
     let mut ctx = context_from_frame(&frame, &request_id, local, remote);
-    let trace = InboundTrace::begin(&frame, &mut ctx, service, &endpoint);
+    let trace = crate::trace::TraceStart::inbound(
+        request_header(&frame, "Micro-Trace-Id"),
+        request_header(&frame, "Micro-Span-Id"),
+        request_header(&frame, "Micro-Id"),
+        service,
+        &endpoint,
+    );
+    if let Some(trace) = &trace {
+        trace.apply(&mut ctx);
+    }
 
     let span = tracing::info_span!(
         "rpc.call",
@@ -1651,17 +1560,17 @@ mod tests {
         let mut frame = Frame::default();
         frame.header_set("Micro-Endpoint", "Echo.Call");
         frame.header_set("Micro-Id", "req-1");
-        frame.header_set("Micro-Trace-Id", "trace-1");
+        frame.header_set("Micro-Trace-Id", "server-inbound-trace");
         frame.header_set("Micro-Span-Id", "span-1");
         client.send(frame).await.expect("send");
         let response = client.recv().await.expect("recv");
         let (trace, span): (String, String) =
             crate::codec::json::decode(&response.body).expect("decode");
-        assert_eq!(trace, "trace-1");
+        assert_eq!(trace, "server-inbound-trace");
         assert_ne!(span, "span-1");
         assert!(!span.is_empty());
 
-        let spans = server.state.spans("trace-1");
+        let spans = server.state.spans("server-inbound-trace");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].name, "traced.Echo.Call");
         assert_eq!(spans[0].parent, "span-1");
@@ -1695,12 +1604,14 @@ mod tests {
         let mut frame = Frame::default();
         frame.header_set("Micro-Endpoint", "Echo.Call");
         frame.header_set("Micro-Id", "req-2");
+        frame.header_set("Micro-Trace-Id", "failed-handler-trace");
+        frame.header_set("Micro-Span-Id", "failed-parent");
         client.send(frame).await.expect("send");
         let _ = client.recv().await.expect("recv");
 
-        let spans = server.state.spans("");
+        let spans = server.state.spans("failed-handler-trace");
         assert_eq!(spans.len(), 1);
-        assert!(!spans[0].trace.is_empty());
+        assert_eq!(spans[0].parent, "failed-parent");
         let expected = Error::forbidden("test", "denied").to_json();
         assert_eq!(
             spans[0].metadata.get("error").map(String::as_str),
@@ -1722,7 +1633,11 @@ mod tests {
         frame.header_set("Content-Type", crate::codec::CONTENT_TYPE_PROTO);
         client.send(frame).await.expect("send");
         let _ = client.recv().await.expect("recv");
-        assert!(server.state.spans("").is_empty());
+        assert!(
+            crate::trace::spans("")
+                .iter()
+                .all(|span| !span.name.ends_with("Debug.Stats"))
+        );
         server.stop().await.expect("stop");
     }
 }

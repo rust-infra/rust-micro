@@ -66,6 +66,7 @@ pub mod selector;
 pub mod server;
 pub mod service;
 pub mod store;
+mod trace;
 pub mod transport;
 pub mod util;
 pub mod web;

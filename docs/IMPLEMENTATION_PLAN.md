@@ -150,7 +150,7 @@ rust-micro/
 每个 `Server` 启动时挂载内置调试处理器：
 - `Debug.Health`：返回 `status=ok`，支持 JSON 与 Protobuf。
 - `Debug.Stats`：Protobuf 返回 Go `StatsResponse` 的 timestamp/started/uptime/memory/threads/gc/requests/errors 字段；请求与错误计数来自 server。memory/threads/gc 是 Go runtime 专有指标，明确不适配，固定为 0。JSON 分支保留服务、节点、uptime、endpoint 列表、transport 和 log level。
-- `Debug.Trace`：Protobuf 返回 Go `TraceResponse`/`Span`，读取 server 的 256 条 inbound span ring buffer；span 名称是 `service.Endpoint`，按 Go tracer 规则生成 trace/span id，失败时带 `error` metadata。`Debug.*` 请求自身不记录 span。
+- `Debug.Trace`：Protobuf 返回 Go `TraceResponse`/`Span`，读取进程级 256 条 span ring buffer；server 记录 inbound span，client 可通过 `with_tracing()` 记录 outbound span。span 名称是 `service.Endpoint`，按 Go tracer 规则生成 trace/span id，失败时带 `error` metadata。`Debug.*` 请求自身不记录 span。
 - `Debug.Log`：从 1024 条 tracing 日志 ring buffer 读取或流式推送 Go `Record`。
 - `Debug.MessageBus`：双向流，对每条 `BusMsg` 回复 `Request received!`。
 
@@ -230,11 +230,11 @@ async fn main() -> Result<()> {
 | **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
-| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点与 inbound trace ring buffer | OpenTelemetry propagator、outbound client span |
+| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring | OpenTelemetry propagator |
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
 | **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
 
-`Debug.Trace` 按 Go 默认 tracer 的语义维护 256 条 inbound span；`Debug.Stats` 提供请求/错误计数，memory/threads/gc 作为 Go runtime 指标明确不适配并固定为 0。
+`Debug.Trace` 按 Go 默认 tracer 的语义维护进程级 256 条 span；client 的 `with_tracing()` 记录 outbound span。`Debug.Stats` 提供请求/错误计数，memory/threads/gc 作为 Go runtime 指标明确不适配并固定为 0。
 
 ---
 

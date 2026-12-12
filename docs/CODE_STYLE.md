@@ -293,8 +293,8 @@ tracing::info!(
   `Micro-Id`; an explicitly supplied `traceparent` is forwarded with request metadata.
 - `Server` extracts incoming metadata, including `traceparent`, into request `Context`. The alpha
   does not create W3C trace IDs from tracing spans or install an OpenTelemetry propagator.
-- `Debug.Trace` returns Go-shaped spans from the server's 256-entry inbound trace ring buffer; it
-  does not export to OpenTelemetry, and outbound client spans are not recorded yet.
+- `Debug.Trace` returns Go-shaped spans from the process-wide 256-entry trace ring. Inbound spans are
+  always recorded; outbound client spans are recorded when the client opts into `with_tracing()`.
 
 ### 4.6 Required span fields by module
 
