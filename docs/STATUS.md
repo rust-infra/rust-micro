@@ -14,7 +14,7 @@ cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
 cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-./tests/go-interop/run.sh                          pass, 21 leaf cases, 0 skipped
+./tests/go-interop/run.sh                          pass, 23 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
 ./tests/plugin-interop/run.sh                      pass, Rust 18/18 + Go cross-language
 ```
@@ -161,10 +161,10 @@ plugin module.
 
 ## Go interop
 
-Run `./tests/go-interop/run.sh`. The report contains 21 leaf cases:
+Run `./tests/go-interop/run.sh`. The report contains 23 leaf cases:
 
 * two-node mDNS discovery on the configured multicast interface;
-* `Debug.Health` in both directions;
+* `Debug.Health` in both directions and Go→Rust `Debug.Stats`/`Debug.Trace` over the Go protobuf wire;
 * JSON and protobuf calls in both directions;
 * request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`);
 * bidirectional streaming over HTTP/1.1 and H2C in both directions;

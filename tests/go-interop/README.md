@@ -17,8 +17,9 @@ harness auto-selects an interface; set `INTEROP_MDNS_INTERFACE` to pin one.
 The suite covers both call directions for JSON and protobuf over HTTP/1.1,
 request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`),
 bidirectional streaming over HTTP/1.1 and H2C, structured errors, HTTP broker
-events, `Debug.Health`, and the `go-micro.dev/v5` gRPC transport. The test binary
-uses the Go transport package from `go-micro.dev/v5` v5.30.1 for gRPC.
+events, `Debug.Health`, Go→Rust `Debug.Stats`/`Debug.Trace` over the Go protobuf
+wire, and the `go-micro.dev/v5` gRPC transport. The test binary uses the Go
+transport package from `go-micro.dev/v5` v5.30.1 for gRPC.
 
 The suite also checks mDNS records and Go/Rust discovery using a test-local Go
 `interfaceRegistry` that emits and parses the Go TXT encoding. It does not

@@ -9,15 +9,15 @@
 //! keeps the kernel free of generics and the routing table object-safe.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -353,6 +353,86 @@ impl Options {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct TraceSpan {
+    pub(crate) trace: String,
+    pub(crate) id: String,
+    pub(crate) parent: String,
+    pub(crate) name: String,
+    pub(crate) started: u64,
+    pub(crate) duration: u64,
+    pub(crate) span_type: i32,
+    pub(crate) metadata: BTreeMap<String, String>,
+}
+
+pub(crate) struct ServerState {
+    started: SystemTime,
+    uptime: Instant,
+    requests: AtomicU64,
+    errors: AtomicU64,
+    traces: Mutex<VecDeque<TraceSpan>>,
+}
+
+fn unix_nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |duration| {
+        u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+impl ServerState {
+    fn new() -> Self {
+        Self {
+            started: SystemTime::now(),
+            uptime: Instant::now(),
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            traces: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record(&self, span: TraceSpan) {
+        let mut traces = self.traces.lock();
+        traces.push_back(span);
+        while traces.len() > 1024 {
+            traces.pop_front();
+        }
+    }
+
+    pub(crate) fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
+        self.traces
+            .lock()
+            .iter()
+            .filter(|span| trace_id.is_empty() || span.trace == trace_id)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (
+            self.requests.load(Ordering::Relaxed),
+            self.errors.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn started_unix_secs(&self) -> u64 {
+        self.started
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs())
+    }
+
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.uptime.elapsed().as_secs()
+    }
+}
+
 /// RPC server.
 pub struct Server {
     options: Arc<Options>,
@@ -363,6 +443,7 @@ pub struct Server {
     running: AtomicBool,
     cancel: Mutex<CancellationToken>,
     renewal: Mutex<Option<JoinHandle<()>>>,
+    state: Arc<ServerState>,
 }
 
 impl std::fmt::Debug for Server {
@@ -387,6 +468,7 @@ impl Server {
             running: AtomicBool::new(false),
             cancel: Mutex::new(CancellationToken::new()),
             renewal: Mutex::new(None),
+            state: Arc::new(ServerState::new()),
         };
         crate::debug::register(&server);
         server
@@ -396,6 +478,10 @@ impl Server {
     #[must_use]
     pub fn options(&self) -> &Options {
         &self.options
+    }
+
+    pub(crate) fn state(&self) -> Arc<ServerState> {
+        Arc::clone(&self.state)
     }
 
     /// Service name.
@@ -537,6 +623,7 @@ impl Server {
         let stream_handlers = Arc::clone(&self.stream_handlers);
         let name = self.options.name.clone();
         let options = Arc::clone(&self.options);
+        let state = Arc::clone(&self.state);
         let mut listener = self.listener.lock().take();
 
         tokio::spawn(tracing::Instrument::instrument(
@@ -556,6 +643,7 @@ impl Server {
                                     let name = name.clone();
                                     let options = Arc::clone(&options);
                                     let token = cancel.clone();
+                                    let state = Arc::clone(&state);
                                     tasks.spawn(async move {
                                         serve_socket(
                                             socket,
@@ -564,6 +652,7 @@ impl Server {
                                             name,
                                             options,
                                             token,
+                                            state,
                                         )
                                         .await;
                                     });
@@ -771,7 +860,7 @@ fn build_service_record(
 
 #[tracing::instrument(
     name = "rpc.server.socket",
-    skip(socket, handlers, stream_handlers, options),
+    skip(socket, handlers, stream_handlers, options, state),
     fields(micro.service = %options.name, micro.node = %options.id)
 )]
 async fn serve_socket(
@@ -781,6 +870,7 @@ async fn serve_socket(
     service: String,
     options: Arc<Options>,
     cancel: CancellationToken,
+    state: Arc<ServerState>,
 ) {
     let local = socket.local();
     let remote = socket.remote();
@@ -803,7 +893,16 @@ async fn serve_socket(
         };
 
         if request_header(&frame, "Micro-Stream").is_some() {
-            serve_stream(socket, stream_handlers, service, frame, local, remote).await;
+            serve_stream(
+                socket,
+                stream_handlers,
+                service,
+                frame,
+                local,
+                remote,
+                state,
+            )
+            .await;
             return;
         }
 
@@ -814,6 +913,7 @@ async fn serve_socket(
             frame,
             local.as_deref(),
             remote.as_deref(),
+            &state,
         )
         .await;
         if let Err(err) = socket.send(response).await {
@@ -831,6 +931,7 @@ async fn serve_stream(
     frame: Frame,
     local: Option<String>,
     remote: Option<String>,
+    state: Arc<ServerState>,
 ) {
     let endpoint = request_header(&frame, "Micro-Endpoint")
         .or_else(|| request_header(&frame, "Micro-Method"))
@@ -846,6 +947,20 @@ async fn serve_stream(
         .header_get("Content-Type")
         .unwrap_or(CONTENT_TYPE_JSON)
         .to_owned();
+    let trace_id = request_header(&frame, "Micro-Trace-Id")
+        .unwrap_or(&request_id)
+        .to_owned();
+    let span_id = request_header(&frame, "Micro-Span-Id")
+        .unwrap_or(&request_id)
+        .to_owned();
+    let parent = request_header(&frame, "Micro-Parent-Span-Id")
+        .unwrap_or_default()
+        .to_owned();
+    let trace_metadata = context.metadata().to_map();
+    let trace_name = endpoint.clone();
+    let trace_started = unix_nanos(SystemTime::now());
+    let trace_instant = Instant::now();
+    state.request();
 
     let handler = stream_handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
@@ -870,6 +985,19 @@ async fn serve_stream(
         peer_closed: false,
     };
     let result = handler.handle(&mut stream).await;
+    if result.is_err() {
+        state.error();
+    }
+    state.record(TraceSpan {
+        trace: trace_id,
+        id: span_id,
+        parent,
+        name: trace_name,
+        started: trace_started,
+        duration: trace_instant.elapsed().as_nanos() as u64,
+        span_type: 0,
+        metadata: trace_metadata,
+    });
     if let Err(err) = result {
         tracing::warn!(
             micro.service = %stream.service,
@@ -925,7 +1053,7 @@ fn context_from_frame(
 
 #[tracing::instrument(
     name = "rpc.server.dispatch",
-    skip(handlers, options, frame, local, remote),
+    skip(handlers, options, frame, local, remote, state),
     fields(
         micro.service = %service,
         micro.endpoint = %request_header(&frame, "Micro-Endpoint")
@@ -942,6 +1070,7 @@ async fn dispatch(
     frame: Frame,
     local: Option<&str>,
     remote: Option<&str>,
+    state: &ServerState,
 ) -> Frame {
     let endpoint = request_header(&frame, "Micro-Endpoint")
         .or_else(|| request_header(&frame, "Micro-Method"))
@@ -949,6 +1078,18 @@ async fn dispatch(
         .to_owned();
     let request_id = request_header(&frame, "Micro-Id")
         .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+    state.request();
+    let trace_id = request_header(&frame, "Micro-Trace-Id")
+        .unwrap_or(&request_id)
+        .to_owned();
+    let span_id = request_header(&frame, "Micro-Span-Id")
+        .unwrap_or(&request_id)
+        .to_owned();
+    let parent = request_header(&frame, "Micro-Parent-Span-Id")
+        .unwrap_or_default()
+        .to_owned();
+    let trace_started = unix_nanos(SystemTime::now());
+    let trace_instant = Instant::now();
 
     let handler = handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
@@ -957,6 +1098,7 @@ async fn dispatch(
     };
 
     let ctx = context_from_frame(&frame, &request_id, local, remote);
+    let trace_metadata = ctx.metadata().to_map();
 
     let span = tracing::info_span!(
         "rpc.call",
@@ -973,6 +1115,20 @@ async fn dispatch(
             .instrument(span)
             .await
     };
+
+    if result.is_err() {
+        state.error();
+    }
+    state.record(TraceSpan {
+        trace: trace_id,
+        id: span_id,
+        parent,
+        name: endpoint.clone(),
+        started: trace_started,
+        duration: trace_instant.elapsed().as_nanos() as u64,
+        span_type: 0,
+        metadata: trace_metadata,
+    });
 
     let mut response = Frame::default();
     set_response_header(&mut response, "Micro-Id", &request_id);

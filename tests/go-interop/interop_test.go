@@ -933,6 +933,8 @@ func (greeter *Greeter) StreamError(_ context.Context, stream server.Stream) err
 func TestM1Interop(t *testing.T) {
 	t.Run("Discovery", testDiscovery)
 	t.Run("DebugHealth", testDebugHealth)
+	t.Run("DebugStats", testDebugStats)
+	t.Run("DebugTrace", testDebugTrace)
 	t.Run("JSON_HTTP1", testJSONHTTP1)
 	t.Run("Headers", testHeaderParity)
 	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
@@ -1008,6 +1010,55 @@ func testGrpcTransport(t *testing.T) {
 		decodeRustJSON(t, output, &response)
 		if response.Greeting != "hello go from go" {
 			t.Fatalf("unexpected gRPC response: %#v", response)
+		}
+	})
+}
+
+func testDebugStats(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("stats-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		request := wire.NewRequest(name, "Debug.Stats", &debugproto.StatsRequest{}, client.WithContentType(protoContentType))
+		response := new(debugproto.StatsResponse)
+		if err := wire.Call(ctx, request, response); err != nil {
+			t.Fatalf("Debug.Stats Go→Rust call failed: %v", err)
+		}
+		if response.Started == 0 || response.Requests == 0 {
+			t.Fatalf("unexpected Debug.Stats response: %#v", response)
+		}
+	})
+}
+
+func testDebugTrace(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("trace-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		ctx = metadata.Set(ctx, "Micro-Trace-Id", "trace-go-rust")
+		wire := goClient(reg, false)
+		helloRequest := wire.NewRequest(name, "Greeter.Hello", &HelloRequest{Name: "go"}, client.WithContentType(jsonContentType))
+		if err := wire.Call(ctx, helloRequest, new(HelloResponse)); err != nil {
+			t.Fatalf("trace seed call failed: %v", err)
+		}
+		request := wire.NewRequest(name, "Debug.Trace", &debugproto.TraceRequest{Id: "trace-go-rust"}, client.WithContentType(protoContentType))
+		response := new(debugproto.TraceResponse)
+		if err := wire.Call(ctx, request, response); err != nil {
+			t.Fatalf("Debug.Trace Go→Rust call failed: %v", err)
+		}
+		found := false
+		for _, span := range response.Spans {
+			if span.Trace == "trace-go-rust" && span.Name == "Greeter.Hello" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("Debug.Trace spans missing Greeter.Hello: %#v", response.Spans)
 		}
 	})
 }
