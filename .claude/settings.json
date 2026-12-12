@@ -1,0 +1,9 @@
+{
+  "autoMemory": {
+    "primaryProject": "1m",
+    "captureFolder": "codex/rust-micro",
+    "sessionProfile": "coding",
+    "repository": "rust-infra/rust-micro",
+    "placementConventions": "Put checkpoints in codex/rust-micro/, decisions in codex/decisions/, and tasks in codex/tasks/."
+  }
+}
