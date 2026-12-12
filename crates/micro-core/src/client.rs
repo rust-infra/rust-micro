@@ -49,6 +49,13 @@ pub struct Options {
     /// Sends `Connection: close` on unary requests, matching Go's
     /// `WithConnClose`.
     pub conn_close: bool,
+    /// Maximum idle connections kept per address, matching Go's `PoolSize`.
+    pub pool_size: usize,
+    /// Maximum age of an idle connection, matching Go's `PoolTTL`.
+    pub pool_ttl: Duration,
+    /// Bound on closing an idle connection, matching Go's
+    /// `PoolCloseTimeout`.
+    pub pool_close_timeout: Duration,
 }
 
 impl Default for Options {
@@ -62,6 +69,9 @@ impl Default for Options {
             address: Vec::new(),
             dial_timeout: Duration::from_secs(5),
             conn_close: false,
+            pool_size: 100,
+            pool_ttl: Duration::from_secs(60),
+            pool_close_timeout: Duration::from_secs(1),
         }
     }
 }
@@ -100,6 +110,31 @@ pub trait StreamOpener: Send + Sync {
 /// Middleware around stream creation; the first wrapper is outermost.
 pub type StreamWrapper = Arc<dyn Fn(Arc<dyn StreamOpener>) -> Arc<dyn StreamOpener> + Send + Sync>;
 
+/// One idle connection, with the time it was returned to the pool.
+struct IdleSocket {
+    socket: Box<dyn crate::transport::Socket>,
+    created: Instant,
+}
+
+/// Idle connection pool, matching Go's `internal/util/pool`.
+struct ConnectionPool {
+    size: usize,
+    ttl: Duration,
+    close_timeout: Duration,
+    idle: std::collections::HashMap<String, Vec<IdleSocket>>,
+}
+
+impl ConnectionPool {
+    fn new(options: &Options) -> Self {
+        Self {
+            size: options.pool_size,
+            ttl: options.pool_ttl,
+            close_timeout: options.pool_close_timeout,
+            idle: std::collections::HashMap::new(),
+        }
+    }
+}
+
 /// RPC client: resolves a service through the registry, picks a node with the
 /// selector, and exchanges one frame over the transport.
 #[derive(Clone)]
@@ -109,6 +144,7 @@ pub struct Client {
     transport: Arc<dyn Transport>,
     codecs: Codecs,
     options: Options,
+    pool: Arc<tokio::sync::Mutex<ConnectionPool>>,
     next_address: Arc<AtomicUsize>,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
@@ -356,6 +392,9 @@ impl Client {
             transport,
             codecs: Codecs::new(),
             options: Options::default(),
+            pool: Arc::new(tokio::sync::Mutex::new(ConnectionPool::new(
+                &Options::default(),
+            ))),
             next_address: Arc::new(AtomicUsize::new(0)),
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
@@ -365,6 +404,7 @@ impl Client {
     /// Overrides the options.
     #[must_use]
     pub fn with_options(mut self, options: Options) -> Self {
+        self.pool = Arc::new(tokio::sync::Mutex::new(ConnectionPool::new(&options)));
         self.options = options;
         self
     }
@@ -703,23 +743,94 @@ impl Client {
             frame.header_set("Connection", "close");
         }
 
+        let mut socket = self.acquire_socket(&node.address).await?;
         let exchange = async {
-            let mut socket = self.dial_socket(&node.address).await?;
             socket.send(frame).await?;
             socket.recv().await
         };
 
-        let response = exchange.await?;
+        let response = match exchange.await {
+            Ok(response) => response,
+            Err(err) => {
+                self.release_socket(&node.address, socket, false).await;
+                return Err(err);
+            }
+        };
 
-        if let Some(raw) = response.header_get("Micro-Error")
+        let result = if let Some(raw) = response.header_get("Micro-Error")
             && !raw.is_empty()
         {
             self.selector.mark(&node, false).await;
-            return Err(Error::parse(raw));
-        }
+            Err(Error::parse(raw))
+        } else {
+            self.selector.mark(&node, true).await;
+            Ok(response.body)
+        };
+        self.release_socket(&node.address, socket, result.is_ok())
+            .await;
+        result
+    }
 
-        self.selector.mark(&node, true).await;
-        Ok(response.body)
+    /// Takes an idle connection or dials a new one.
+    async fn acquire_socket(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+        loop {
+            let expired = {
+                let mut pool = self.pool.lock().await;
+                let ttl = pool.ttl;
+                match pool.idle.get_mut(address).and_then(Vec::pop) {
+                    Some(idle) if idle.created.elapsed() <= ttl => return Ok(idle.socket),
+                    Some(idle) => Some(idle.socket),
+                    None => None,
+                }
+            };
+            match expired {
+                Some(socket) => self.close_socket(socket).await,
+                None => break,
+            }
+        }
+        self.dial_socket(address).await
+    }
+
+    /// Returns a connection to the pool, or closes it like Go's `Release`.
+    async fn release_socket(
+        &self,
+        address: &str,
+        socket: Box<dyn crate::transport::Socket>,
+        ok: bool,
+    ) {
+        if !ok || self.options.conn_close || !socket.reusable() {
+            self.close_socket(socket).await;
+            return;
+        }
+        let mut pool = self.pool.lock().await;
+        let full = pool
+            .idle
+            .get(address)
+            .is_some_and(|list| list.len() >= pool.size);
+        if full {
+            drop(pool);
+            self.close_socket(socket).await;
+            return;
+        }
+        pool.idle
+            .entry(address.to_owned())
+            .or_default()
+            .push(IdleSocket {
+                socket,
+                created: Instant::now(),
+            });
+    }
+
+    async fn close_socket(&self, mut socket: Box<dyn crate::transport::Socket>) {
+        let timeout = self.pool.lock().await.close_timeout;
+        let timeout = if timeout.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            timeout
+        };
+        if tokio::time::timeout(timeout, socket.close()).await.is_err() {
+            tracing::debug!("timed out closing a pooled connection");
+        }
     }
 
     fn connection_timeout(&self) -> Duration {
@@ -1325,6 +1436,9 @@ mod tests {
         assert_eq!(options.retries, 5);
         assert!(options.address.is_empty());
         assert!(!options.conn_close);
+        assert_eq!(options.pool_size, 100);
+        assert_eq!(options.pool_ttl, Duration::from_secs(60));
+        assert_eq!(options.pool_close_timeout, Duration::from_secs(1));
         assert_eq!(go_backoff(1), Duration::from_millis(100));
         assert_eq!(go_backoff(2), Duration::from_millis(600));
         assert_eq!(go_backoff(14), Duration::from_secs(120));
@@ -1717,6 +1831,115 @@ mod tests {
             .expect("call");
         assert_eq!(header, "close");
 
+        server.stop().await.expect("stop");
+    }
+
+    struct CountingTransport {
+        inner: Arc<MemoryTransport>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Transport for CountingTransport {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn dial(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            self.inner.dial(address).await
+        }
+
+        async fn listen(&self, address: &str) -> Result<Box<dyn crate::transport::Listener>> {
+            self.inner.listen(address).await
+        }
+
+        fn string(&self) -> String {
+            "counting".to_owned()
+        }
+    }
+
+    async fn pooled_client(
+        options: Options,
+    ) -> (Arc<Server>, Client, Arc<AtomicUsize>, Arc<MemoryTransport>) {
+        let registry = Arc::new(MemoryRegistry::new());
+        let server_transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&server_transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("pooled")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::new(CountingTransport {
+                inner: Arc::clone(&server_transport),
+                dials: Arc::clone(&dials),
+            }) as Arc<dyn Transport>,
+        )
+        .with_options(options);
+        (server, client, dials, server_transport)
+    }
+
+    #[tokio::test]
+    async fn reuses_idle_unary_connections() {
+        let (server, client, dials, _) = pooled_client(Options::default()).await;
+        for _ in 0..3 {
+            let echoed: serde_json::Value = client
+                .call("pooled", "Echo.Call", &serde_json::json!({"ok": true}))
+                .await
+                .expect("call");
+            assert_eq!(echoed["ok"], true);
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn conn_close_prevents_connection_reuse() {
+        let (server, client, dials, _) = pooled_client(Options {
+            conn_close: true,
+            ..Options::default()
+        })
+        .await;
+        for _ in 0..2 {
+            client
+                .call::<_, serde_json::Value>("pooled", "Echo.Call", &serde_json::json!({}))
+                .await
+                .expect("call");
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn expired_pool_entries_are_replaced() {
+        let (server, client, dials, _) = pooled_client(Options {
+            pool_ttl: Duration::from_millis(10),
+            ..Options::default()
+        })
+        .await;
+        client
+            .call::<_, serde_json::Value>("pooled", "Echo.Call", &serde_json::json!({}))
+            .await
+            .expect("first call");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        client
+            .call::<_, serde_json::Value>("pooled", "Echo.Call", &serde_json::json!({}))
+            .await
+            .expect("second call");
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
         server.stop().await.expect("stop");
     }
 }

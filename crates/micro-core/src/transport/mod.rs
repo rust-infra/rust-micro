@@ -76,6 +76,14 @@ pub trait Socket: Send + Sync {
     fn local(&self) -> Option<String>;
     /// Peer address, when known.
     fn remote(&self) -> Option<String>;
+    /// Whether the socket may carry another independent exchange after the
+    /// current one.
+    ///
+    /// Single-request transports (for example one HTTP/2 stream) return
+    /// `false` so the client does not pool them.
+    fn reusable(&self) -> bool {
+        true
+    }
 }
 
 /// An accept loop.

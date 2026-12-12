@@ -567,6 +567,11 @@ impl Socket for Http2ClientSocket {
     fn remote(&self) -> Option<String> {
         Some(self.remote.clone())
     }
+
+    fn reusable(&self) -> bool {
+        // One HTTP/2 stream carries exactly one request in this transport.
+        false
+    }
 }
 
 struct Http2ServerSocket {
