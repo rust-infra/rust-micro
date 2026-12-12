@@ -765,6 +765,8 @@ async fn serve_socket(
     options: Arc<Options>,
     cancel: CancellationToken,
 ) {
+    let local = socket.local();
+    let remote = socket.remote();
     let mut first = None;
     loop {
         let frame = if let Some(frame) = first.take() {
@@ -784,11 +786,19 @@ async fn serve_socket(
         };
 
         if frame.header_get("Micro-Stream").is_some() {
-            serve_stream(socket, stream_handlers, service, frame).await;
+            serve_stream(socket, stream_handlers, service, frame, local, remote).await;
             return;
         }
 
-        let response = dispatch(&handlers, &service, &options, frame).await;
+        let response = dispatch(
+            &handlers,
+            &service,
+            &options,
+            frame,
+            local.as_deref(),
+            remote.as_deref(),
+        )
+        .await;
         if let Err(err) = socket.send(response).await {
             tracing::debug!(error = %err, "failed to write response");
             break;
@@ -802,6 +812,8 @@ async fn serve_stream(
     stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     service: String,
     frame: Frame,
+    local: Option<String>,
+    remote: Option<String>,
 ) {
     let endpoint = frame
         .header_get("Micro-Endpoint")
@@ -815,7 +827,7 @@ async fn serve_stream(
         .header_get("Micro-Stream")
         .unwrap_or(&request_id)
         .to_owned();
-    let context = context_from_frame(&frame, &request_id);
+    let context = context_from_frame(&frame, &request_id, local.as_deref(), remote.as_deref());
     let content_type = frame
         .header_get("Content-Type")
         .unwrap_or(CONTENT_TYPE_JSON)
@@ -861,14 +873,24 @@ async fn serve_stream(
     }
 }
 
-fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
+fn context_from_frame(
+    frame: &Frame,
+    request_id: &str,
+    local: Option<&str>,
+    remote: Option<&str>,
+) -> Context {
     let mut metadata = Metadata::new();
     for (key, value) in &frame.header {
-        let lower = key.to_ascii_lowercase();
-        if lower.starts_with("micro-") || lower == "host" {
+        if key.eq_ignore_ascii_case("host") {
             continue;
         }
         metadata.set(key, value);
+    }
+    if let Some(local) = local {
+        metadata.set("Local", local);
+    }
+    if let Some(remote) = remote {
+        metadata.set("Remote", remote);
     }
     let mut context = Context::new(request_id.to_owned()).with_metadata(metadata);
     if let Some(raw) = frame.header_get("Timeout")
@@ -882,7 +904,7 @@ fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
 
 #[tracing::instrument(
     name = "rpc.server.dispatch",
-    skip(handlers, options, frame),
+    skip(handlers, options, frame, local, remote),
     fields(
         micro.service = %service,
         micro.endpoint = %frame
@@ -898,6 +920,8 @@ async fn dispatch(
     service: &str,
     options: &Options,
     frame: Frame,
+    local: Option<&str>,
+    remote: Option<&str>,
 ) -> Frame {
     let endpoint = frame
         .header_get("Micro-Endpoint")
@@ -914,7 +938,7 @@ async fn dispatch(
         return error_frame(&request_id, &endpoint, err);
     };
 
-    let ctx = context_from_frame(&frame, &request_id);
+    let ctx = context_from_frame(&frame, &request_id, local, remote);
 
     let span = tracing::info_span!(
         "rpc.call",
@@ -1121,6 +1145,62 @@ mod tests {
         assert_eq!(response.header_get("Micro-Method"), Some("Nope.Call"));
         let error = Error::parse(response.header_get("Micro-Error").expect("error header"));
         assert_eq!(error.code, 404);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn context_includes_routing_headers_and_addresses() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..Options::new("context")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Context",
+                |ctx, _body| async move {
+                    codec::json::encode(&serde_json::json!({
+                        "id": ctx.value("Micro-Id"),
+                        "service": ctx.value("Micro-Service"),
+                        "auth": ctx.value("Micro-Auth"),
+                        "local": ctx.value("Local"),
+                        "remote": ctx.value("Remote"),
+                    }))
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Id", "ctx-1");
+        frame.header_set("Micro-Service", "echo");
+        frame.header_set("Micro-Auth", "secret");
+        frame.header_set("Micro-Endpoint", "Echo.Context");
+        client.send(frame).await.expect("send");
+
+        let response = client.recv().await.expect("recv");
+        let context: serde_json::Value = codec::json::decode(&response.body).expect("decode");
+        assert_eq!(context["id"], "ctx-1");
+        assert_eq!(context["service"], "echo");
+        assert_eq!(context["auth"], "secret");
+        assert!(
+            context["local"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            context["remote"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
 
         server.stop().await.expect("stop");
     }

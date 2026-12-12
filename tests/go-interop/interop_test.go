@@ -1076,6 +1076,24 @@ func testHeaderParity(t *testing.T) {
 			t.Fatalf("Timeout header = %d ns, want %d", nanos, 5*time.Second)
 		}
 	})
+
+	t.Run("GoToRustMetadata", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("headers-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		ctx = metadata.Set(ctx, "Micro-Auth", "go-auth")
+		wire := goClient(reg, false)
+		request := wire.NewRequest(name, "Greeter.Hello", &HelloRequest{Name: "go"}, client.WithContentType(jsonContentType))
+		response := new(HelloResponse)
+		if err := wire.Call(ctx, request, response); err != nil {
+			t.Fatalf("Go→Rust header call failed: %v", err)
+		}
+		if response.TraceID != "go-auth" {
+			t.Fatalf("Rust context Micro-Auth = %q, want go-auth", response.TraceID)
+		}
+	})
 }
 
 func testProtobufHTTP1(t *testing.T) {

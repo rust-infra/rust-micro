@@ -174,7 +174,7 @@ async fn run_server() -> Result<()> {
                 let request: HelloRequest = codec::json::decode(&body)?;
                 codec::json::encode(&HelloResponse {
                     greeting: format!("hello {} from rust", request.name),
-                    trace_id: ctx.id().to_owned(),
+                    trace_id: ctx.value("Micro-Auth").unwrap_or(ctx.id()).to_owned(),
                 })
             },
         )))
@@ -184,7 +184,7 @@ async fn run_server() -> Result<()> {
                 let request = codec::proto::decode::<ProtoHelloRequest>(&body)?;
                 codec::proto::encode(&ProtoHelloResponse {
                     greeting: format!("hello {} from rust", request.name),
-                    trace_id: ctx.id().to_owned(),
+                    trace_id: ctx.value("Micro-Auth").unwrap_or(ctx.id()).to_owned(),
                 })
             },
         )))

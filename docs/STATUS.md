@@ -14,7 +14,7 @@ cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
 cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-./tests/go-interop/run.sh                          pass, 20 leaf cases, 0 skipped
+./tests/go-interop/run.sh                          pass, 21 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
 ./tests/plugin-interop/run.sh                      pass, Rust 18/18 + Go cross-language
 ```
@@ -69,7 +69,7 @@ interface.
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
-| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`/`Debug.Trace`, registration TTL renewal (90s TTL, 30s interval), stream endpoints in the registry record, graceful stop, and public bidirectional `server::Stream` |
+| `server` | routing table, structured errors, Go-compatible context metadata (`Micro-*` plus `Local`/`Remote`), `Debug.Health`/`Debug.Stats`/`Debug.Trace`, registration TTL renewal (90s TTL, 30s interval), stream endpoints in the registry record, graceful stop, and public bidirectional `server::Stream` |
 | `client` | discovery -> select -> dial across all service versions, unary calls with the Go `Timeout`/`Accept` headers, retry-on-408 backoff, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder, `MICRO_*`/flag wiring, lifecycle, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
 | `cmd` | env+flag parsing, registry/broker/transport/store/cache driver factories |
@@ -161,12 +161,12 @@ plugin module.
 
 ## Go interop
 
-Run `./tests/go-interop/run.sh`. The report contains 20 leaf cases:
+Run `./tests/go-interop/run.sh`. The report contains 21 leaf cases:
 
 * two-node mDNS discovery on the configured multicast interface;
 * `Debug.Health` in both directions;
 * JSON and protobuf calls in both directions;
-* Rust→Go JSON request headers (`Timeout` in nanoseconds and `Accept`);
+* request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`);
 * bidirectional streaming over HTTP/1.1 and H2C in both directions;
 * the `go-micro.dev/v5` gRPC transport in both directions;
 * structured 403/404 errors and stream errors;

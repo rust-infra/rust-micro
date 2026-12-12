@@ -241,11 +241,15 @@ fn apply_request_headers(
     context: &Context,
     content_type: &str,
     timeout: Option<Duration>,
+    include_stream: bool,
 ) {
     for (key, value) in context.metadata().iter() {
         // Go drops the pub/sub topic when RPC metadata is copied from a
-        // subscriber context.
-        if key.eq_ignore_ascii_case("Micro-Topic") {
+        // subscriber context. A unary call must not inherit Micro-Stream from
+        // a stream handler's context, or the peer treats it as a stream.
+        if key.eq_ignore_ascii_case("Micro-Topic")
+            || (!include_stream && key.eq_ignore_ascii_case("Micro-Stream"))
+        {
             continue;
         }
         frame.header_set(key, value);
@@ -269,7 +273,7 @@ fn unary_frame(
     timeout: Duration,
 ) -> Frame {
     let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, Some(timeout));
+    apply_request_headers(&mut frame, context, content_type, Some(timeout), false);
     frame.header_set("Micro-Service", service);
     frame.header_set("Micro-Endpoint", endpoint);
     frame.header_set("Micro-Method", endpoint);
@@ -288,7 +292,7 @@ fn request_frame_for(
     error: Option<&str>,
 ) -> Frame {
     let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, None);
+    apply_request_headers(&mut frame, context, content_type, None, true);
     frame.header_set("Micro-Service", service);
     frame.header_set("Micro-Endpoint", endpoint);
     frame.header_set("Micro-Method", endpoint);
@@ -1271,6 +1275,7 @@ mod tests {
         let mut context = Context::new("42");
         context.set_value("Micro-Topic", "orders");
         context.set_value("Micro-Service", "spoofed");
+        context.set_value("Micro-Stream", "stream-1");
         context.set_value("Content-Type", "text/plain");
         context.set_value("X-Custom", "yes");
 
@@ -1290,6 +1295,7 @@ mod tests {
         assert_eq!(unary.header_get("Accept"), Some(CONTENT_TYPE_JSON));
         assert_eq!(unary.header_get("Timeout"), Some("5000000000"));
         assert_eq!(unary.header_get("Micro-Topic"), None);
+        assert_eq!(unary.header_get("Micro-Stream"), None);
         assert_eq!(unary.header_get("X-Custom"), Some("yes"));
 
         let stream = request_frame_for(
