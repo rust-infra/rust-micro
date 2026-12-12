@@ -108,6 +108,9 @@ impl ConsulRegistry {
         let mut entries: Vec<HealthEntry> = response.json().await.map_err(|err| {
             Error::service_unavailable("go.micro.registry.consul", err.to_string())
         })?;
+        for entry in &mut entries {
+            entry.use_node_address();
+        }
         entries.retain(|entry| !entry.is_critical());
         Ok((entries, next_index))
     }
@@ -134,6 +137,8 @@ impl ConsulRegistry {
 
 #[derive(Debug, Deserialize)]
 struct HealthEntry {
+    #[serde(rename = "Node", default)]
+    node: ConsulNode,
     #[serde(rename = "Service")]
     service: ConsulService,
     #[serde(rename = "Checks", default, deserialize_with = "null_default")]
@@ -141,9 +146,21 @@ struct HealthEntry {
 }
 
 impl HealthEntry {
+    fn use_node_address(&mut self) {
+        if self.service.address.is_empty() {
+            self.service.address.clone_from(&self.node.address);
+        }
+    }
+
     fn is_critical(&self) -> bool {
         self.checks.iter().any(|check| check.status == "critical")
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConsulNode {
+    #[serde(rename = "Address", default)]
+    address: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -706,6 +723,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["passing", "warning"]
         );
+    }
+
+    #[test]
+    fn empty_service_address_falls_back_to_node_address() {
+        let mut entry: HealthEntry = serde_json::from_str(
+            r#"{"Node":{"Address":"10.0.0.7"},"Service":{"ID":"empty","Port":1234},"Checks":[]}"#,
+        )
+        .expect("health entry");
+        entry.use_node_address();
+        assert_eq!(entry.service.address, "10.0.0.7");
+
+        let mut entry: HealthEntry = serde_json::from_str(
+            r#"{"Node":{"Address":"10.0.0.7"},"Service":{"ID":"set","Address":"192.168.1.2"}}"#,
+        )
+        .expect("health entry");
+        entry.use_node_address();
+        assert_eq!(entry.service.address, "192.168.1.2");
     }
 
     #[test]

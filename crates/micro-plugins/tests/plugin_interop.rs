@@ -143,6 +143,59 @@ async fn consul_warning_nodes_are_discovered() {
         .expect("deregister status");
 }
 
+#[cfg(feature = "consul")]
+#[tokio::test]
+async fn consul_empty_service_address_uses_node_address() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::Registry;
+    use micro_plugins::consul::ConsulRegistry;
+
+    let registry = ConsulRegistry::new(&[env_or("MICRO_CONSUL_URL", "http://127.0.0.1:8500")]);
+    let base = registry.base().to_owned();
+    let name = format!("plugin-consul-node-{}", std::process::id());
+    let id = format!("{name}-node");
+    let client = reqwest::Client::new();
+    client
+        .put(format!("{base}/v1/agent/service/register"))
+        .json(&serde_json::json!({
+            "Name": name,
+            "ID": id,
+            "Port": 19004,
+        }))
+        .send()
+        .await
+        .expect("register")
+        .error_for_status()
+        .expect("register status");
+
+    let mut found = None;
+    for _ in 0..20 {
+        if let Ok(service) = registry.get_service(&name).await {
+            found = Some(service);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let service = found.expect("service with empty address");
+    let address = &service.nodes[0].address;
+    let (host, port) = address.rsplit_once(':').expect("host:port");
+    assert!(
+        !host.is_empty(),
+        "node address fallback must supply a host: {address}"
+    );
+    assert_eq!(port, "19004");
+
+    client
+        .put(format!("{base}/v1/agent/service/deregister/{id}"))
+        .send()
+        .await
+        .expect("deregister")
+        .error_for_status()
+        .expect("deregister status");
+}
+
 #[cfg(feature = "etcd")]
 #[tokio::test]
 async fn etcd_registry_roundtrip() {
