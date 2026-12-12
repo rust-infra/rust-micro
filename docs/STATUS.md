@@ -3,7 +3,7 @@
 Milestone definitions live in [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md);
 this file tracks what of them is actually built.
 
-Verified on this machine on 2026-12-11 (macOS, stable Rust 1.100.1):
+Verified on this machine on 2026-12-12 (macOS, rustc 1.102.0-nightly):
 
 ```text
 cargo fmt --all -- --check                         clean
@@ -16,7 +16,7 @@ cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
-./tests/plugin-interop/run.sh                      pass, Rust 9/9 + Go cross-language
+./tests/plugin-interop/run.sh                      pass, Rust 16/16 + Go cross-language
 ```
 
 The all-features driver checks set `PROTOC` from
@@ -132,20 +132,22 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch |
 | `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, blocking health queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags |
-| `nats` | JSON broker envelope publish/subscribe with published-subject event topics |
+| `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
-| `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, ack, reconnect/resubscribe |
+| `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe |
 | `kafka` | rskafka partition-aware producer and latest-offset multi-partition consumer; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
 matrix. The complete wrapper was run end to end with every Compose host port
 overridden. The Rust suite passed against real gRPC, etcd, Consul, NATS, Redis,
-RabbitMQ, Kafka, PostgreSQL, MySQL, and SQLite services. The Go module passed
-both broker directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and
-header propagation, plus both registry directions for Consul and etcd with
-metadata and endpoint assertions. SQL and gRPC are covered by the Rust plugin
-suite, not the Go plugin module.
+RabbitMQ, Kafka, PostgreSQL, MySQL, and SQLite services. NATS queue groups split
+messages across subscriptions, and a RabbitMQ durable queue retained a message
+published while no consumer was connected. The Go module passed both broker
+directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and header
+propagation, plus cross-language queue groups for NATS and RabbitMQ, and both
+registry directions for Consul and etcd with metadata and endpoint assertions.
+SQL and gRPC are covered by the Rust plugin suite, not the Go plugin module.
 
 ## Go interop
 

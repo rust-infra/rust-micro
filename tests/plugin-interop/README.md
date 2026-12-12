@@ -18,10 +18,14 @@ Kafka, Consul, and etcd. Broker tests exercise both publish directions and
 assert event topic, body, and `X-Interop` header; NATS and RabbitMQ also test
 wildcard (`*`) subscriptions in both directions so delivered `Event.Topic` (and
 RabbitMQ's default `Micro-Topic` header) carries the concrete published
-subject/routing key rather than the subscription pattern. Registry tests
-exercise both directions and assert node metadata and endpoint names. The Go
-suite does not cover SQL or gRPC; those drivers have Rust integration tests in
-`micro-plugins`.
+subject/routing key rather than the subscription pattern. NATS queue groups and
+RabbitMQ named durable queues are covered by Rust integration tests, and by
+cross-language queue-group cases where Go and Rust subscribers share one queue
+and each published message must be delivered exactly once. A RabbitMQ durable
+queue must retain a message published while no Rust consumer is connected.
+Registry tests exercise both directions and assert node metadata and endpoint
+names. The Go suite does not cover SQL or gRPC; those drivers have Rust
+integration tests in `micro-plugins`.
 
 The Go baseline here is `go-micro.dev/v5` v5.2.0 with the pinned plugin modules
 (`v1.0.2`); it is separate from the v5.30.1 core wire matrix. Registry tests
