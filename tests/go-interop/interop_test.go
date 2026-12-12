@@ -836,6 +836,11 @@ type HelloResponse struct {
 	TraceID  string `json:"trace_id"`
 }
 
+type HeaderResponse struct {
+	Timeout string `json:"timeout"`
+	Accept  string `json:"accept"`
+}
+
 type ProtoHelloRequest struct {
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 }
@@ -870,6 +875,12 @@ type Greeter struct{}
 func (greeter *Greeter) Hello(ctx context.Context, request *HelloRequest, response *HelloResponse) error {
 	response.Greeting = fmt.Sprintf("hello %s from go", request.Name)
 	response.TraceID, _ = metadata.Get(ctx, "Micro-Id")
+	return nil
+}
+
+func (greeter *Greeter) Headers(ctx context.Context, _ *HelloRequest, response *HeaderResponse) error {
+	response.Timeout, _ = metadata.Get(ctx, "Timeout")
+	response.Accept, _ = metadata.Get(ctx, "Accept")
 	return nil
 }
 
@@ -923,6 +934,7 @@ func TestM1Interop(t *testing.T) {
 	t.Run("Discovery", testDiscovery)
 	t.Run("DebugHealth", testDebugHealth)
 	t.Run("JSON_HTTP1", testJSONHTTP1)
+	t.Run("Headers", testHeaderParity)
 	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
 	t.Run("Streaming_HTTP1", testStreamingHTTP1)
 	t.Run("H2C", testH2C)
@@ -1041,6 +1053,27 @@ func testJSONHTTP1(t *testing.T) {
 		decodeRustJSON(t, output, &response)
 		if response.Greeting != "hello go from go" || response.TraceID != "rust-to-go-json" {
 			t.Fatalf("unexpected response: %#v", response)
+		}
+	})
+}
+
+func testHeaderParity(t *testing.T) {
+	t.Run("RustToGo", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("headers-go")
+		_ = startGoServer(t, reg, name, &Greeter{})
+		output := runRust(t, []string{"call-headers"}, rustEnvironment(name, "http1", nil))
+		var response HeaderResponse
+		decodeRustJSON(t, output, &response)
+		if response.Accept != jsonContentType {
+			t.Fatalf("Accept header = %q, want %q", response.Accept, jsonContentType)
+		}
+		nanos, err := strconv.ParseUint(response.Timeout, 10, 64)
+		if err != nil {
+			t.Fatalf("Timeout header %q is not a uint: %v", response.Timeout, err)
+		}
+		if nanos != uint64(5*time.Second) {
+			t.Fatalf("Timeout header = %d ns, want %d", nanos, 5*time.Second)
 		}
 	})
 }

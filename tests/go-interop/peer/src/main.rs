@@ -110,6 +110,7 @@ async fn main() -> Result<()> {
     match command.as_str() {
         "server" => run_server().await,
         "call-json" => call_json().await,
+        "call-headers" => call_headers().await,
         "call-proto" => call_proto().await,
         "health" => call_health().await,
         "stream" => run_stream_client().await,
@@ -226,6 +227,27 @@ async fn call_json() -> Result<()> {
         )
         .await?;
     let response: HelloResponse = codec::json::decode(&response)?;
+    println!("{}", serde_json::to_string(&response).map_err(internal)?);
+    Ok(())
+}
+
+async fn call_headers() -> Result<()> {
+    let config = config()?;
+    let client = client_for(&config)?;
+    let context = Context::new("rust-headers");
+    let body = codec::json::encode(&HelloRequest {
+        name: "go".to_owned(),
+    })?;
+    let response = client
+        .call_raw(
+            &context,
+            &service_name(),
+            "Greeter.Headers",
+            body,
+            CONTENT_TYPE_JSON,
+        )
+        .await?;
+    let response: serde_json::Value = codec::json::decode(&response)?;
     println!("{}", serde_json::to_string(&response).map_err(internal)?);
     Ok(())
 }

@@ -17,6 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -212,6 +213,7 @@ impl Stream {
         frame.header_set("Micro-Id", &self.id);
         frame.header_set("Micro-Service", &self.service);
         frame.header_set("Micro-Endpoint", &self.endpoint);
+        frame.header_set("Micro-Method", &self.endpoint);
         frame.header_set("Micro-Stream", &self.id);
         frame.header_set("Content-Type", &self.content_type);
         if let Some(error) = error {
@@ -734,9 +736,8 @@ async fn serve_stream(
     let handler = stream_handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
         let error = Error::not_found("go.micro.server", format!("endpoint {endpoint} not found"));
-        let mut response = error_frame(&request_id, error);
+        let mut response = error_frame(&request_id, &endpoint, error);
         response.header_set("Micro-Service", &service);
-        response.header_set("Micro-Endpoint", &endpoint);
         response.header_set("Micro-Stream", stream_id);
         let _ = socket.send(response).await;
         let _ = socket.close().await;
@@ -781,7 +782,14 @@ fn context_from_frame(frame: &Frame, request_id: &str) -> Context {
         }
         metadata.set(key, value);
     }
-    Context::new(request_id.to_owned()).with_metadata(metadata)
+    let mut context = Context::new(request_id.to_owned()).with_metadata(metadata);
+    if let Some(raw) = frame.header_get("Timeout")
+        && let Ok(nanos) = raw.trim().parse::<u64>()
+        && nanos > 0
+    {
+        context.set_deadline(Duration::from_nanos(nanos));
+    }
+    context
 }
 
 #[tracing::instrument(
@@ -815,7 +823,7 @@ async fn dispatch(
     let handler = handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
         let err = Error::not_found("go.micro.server", format!("endpoint {endpoint} not found"));
-        return error_frame(&request_id, err);
+        return error_frame(&request_id, &endpoint, err);
     };
 
     let ctx = context_from_frame(&frame, &request_id);
@@ -840,6 +848,7 @@ async fn dispatch(
     response.header_set("Micro-Id", &request_id);
     response.header_set("Micro-Service", service);
     response.header_set("Micro-Endpoint", &endpoint);
+    response.header_set("Micro-Method", &endpoint);
 
     match result {
         Ok(body) => {
@@ -866,9 +875,11 @@ async fn dispatch(
     response
 }
 
-fn error_frame(request_id: &str, err: Error) -> Frame {
+fn error_frame(request_id: &str, endpoint: &str, err: Error) -> Frame {
     let mut frame = Frame::default();
     frame.header_set("Micro-Id", request_id);
+    frame.header_set("Micro-Endpoint", endpoint);
+    frame.header_set("Micro-Method", endpoint);
     frame.header_set("Micro-Error", err.to_json());
     frame.header_set("Content-Type", CONTENT_TYPE_JSON);
     frame.body = Bytes::from(err.to_json());
@@ -889,6 +900,7 @@ pub fn json_response<T: serde::Serialize>(value: &T) -> Result<Bytes> {
 pub fn frame_for(endpoint: &str, body: Bytes) -> Frame {
     let mut frame = Frame::default();
     frame.header_set("Micro-Endpoint", endpoint);
+    frame.header_set("Micro-Method", endpoint);
     frame.body = body;
     frame
 }
@@ -935,6 +947,9 @@ mod tests {
         let response = client.recv().await.expect("recv");
         assert_eq!(response.body, Bytes::from_static(b"hello"));
         assert_eq!(response.header_get("Micro-Id"), Some("1"));
+        assert_eq!(response.header_get("Micro-Service"), Some("echo"));
+        assert_eq!(response.header_get("Micro-Endpoint"), Some("Echo.Call"));
+        assert_eq!(response.header_get("Micro-Method"), Some("Echo.Call"));
         assert!(response.header_get("Micro-Error").is_none());
 
         server.stop().await.expect("stop");
@@ -953,6 +968,8 @@ mod tests {
         client.send(frame).await.expect("send");
 
         let response = client.recv().await.expect("recv");
+        assert_eq!(response.header_get("Micro-Endpoint"), Some("Nope.Call"));
+        assert_eq!(response.header_get("Micro-Method"), Some("Nope.Call"));
         let error = Error::parse(response.header_get("Micro-Error").expect("error header"));
         assert_eq!(error.code, 404);
 

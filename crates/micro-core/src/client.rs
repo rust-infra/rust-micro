@@ -1,6 +1,9 @@
 //! RPC client.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,8 +23,13 @@ use crate::{
 pub struct Options {
     /// Content type used for requests.
     pub content_type: String,
-    /// Per-call timeout.
+    /// Overall request timeout for one call, matching Go's `RequestTimeout`.
     pub timeout: Duration,
+    /// Per-attempt connection timeout, matching Go's `ConnectionTimeout`.
+    ///
+    /// It is sent to the peer as the `Timeout` header in nanoseconds. A zero
+    /// value uses Go's five-second default.
+    pub connection_timeout: Duration,
     /// Retries after the first attempt.
     pub retries: usize,
 }
@@ -31,7 +39,8 @@ impl Default for Options {
         Self {
             content_type: CONTENT_TYPE_JSON.to_owned(),
             timeout: Duration::from_secs(30),
-            retries: 1,
+            connection_timeout: Duration::from_secs(5),
+            retries: 5,
         }
     }
 }
@@ -225,6 +234,50 @@ impl Stream {
     }
 }
 
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn apply_request_headers(
+    frame: &mut Frame,
+    context: &Context,
+    content_type: &str,
+    timeout: Option<Duration>,
+) {
+    for (key, value) in context.metadata().iter() {
+        // Go drops the pub/sub topic when RPC metadata is copied from a
+        // subscriber context.
+        if key.eq_ignore_ascii_case("Micro-Topic") {
+            continue;
+        }
+        frame.header_set(key, value);
+    }
+    frame.header_set("Content-Type", content_type);
+    frame.header_set("Accept", content_type);
+    if let Some(timeout) = timeout {
+        frame.header_set(
+            "Timeout",
+            timeout.as_nanos().min(u128::from(u64::MAX)).to_string(),
+        );
+    }
+}
+
+fn unary_frame(
+    context: &Context,
+    service: &str,
+    endpoint: &str,
+    content_type: &str,
+    body: Bytes,
+    timeout: Duration,
+) -> Frame {
+    let mut frame = Frame::default();
+    apply_request_headers(&mut frame, context, content_type, Some(timeout));
+    frame.header_set("Micro-Service", service);
+    frame.header_set("Micro-Endpoint", endpoint);
+    frame.header_set("Micro-Method", endpoint);
+    frame.header_set("Micro-Id", context.id());
+    frame.body = body;
+    frame
+}
+
 fn request_frame_for(
     context: &Context,
     service: &str,
@@ -235,20 +288,26 @@ fn request_frame_for(
     error: Option<&str>,
 ) -> Frame {
     let mut frame = Frame::default();
+    apply_request_headers(&mut frame, context, content_type, None);
     frame.header_set("Micro-Service", service);
     frame.header_set("Micro-Endpoint", endpoint);
     frame.header_set("Micro-Method", endpoint);
     frame.header_set("Micro-Id", id);
     frame.header_set("Micro-Stream", id);
-    frame.header_set("Content-Type", content_type);
-    for (key, value) in context.metadata().iter() {
-        frame.header_set(key, value);
-    }
     if let Some(error) = error {
         frame.header_set("Micro-Error", error);
     }
     frame.body = body;
     frame
+}
+
+/// Go's default retry delay: `attempt^e * 100ms`, capped at two minutes.
+fn go_backoff(attempt: usize) -> Duration {
+    if attempt > 13 {
+        return Duration::from_secs(120);
+    }
+    let nanos = (attempt as f64).powf(std::f64::consts::E) as u64;
+    Duration::from_millis(nanos.saturating_mul(100))
 }
 
 impl std::fmt::Debug for Client {
@@ -409,18 +468,42 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Bytes> {
+        let deadline = Instant::now()
+            .checked_add(self.timeout_for(ctx)?)
+            .ok_or_else(|| self.timeout_error(ctx, service, endpoint))?;
+        let connection_timeout = self.connection_timeout();
         let mut attempt = 0;
         loop {
-            let timeout = self.timeout_for(ctx)?;
-            let result = tokio::time::timeout(
-                timeout,
-                self.attempt(ctx, service, endpoint, body.clone(), content_type),
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.timeout_error(ctx, service, endpoint));
+            }
+            if attempt > 0 {
+                tokio::time::sleep(go_backoff(attempt).min(remaining)).await;
+                if Instant::now() >= deadline {
+                    return Err(self.timeout_error(ctx, service, endpoint));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = match tokio::time::timeout(
+                remaining.min(connection_timeout),
+                self.attempt(
+                    ctx,
+                    service,
+                    endpoint,
+                    body.clone(),
+                    content_type,
+                    connection_timeout,
+                ),
             )
             .await
-            .map_err(|_| self.timeout_error(ctx, service, endpoint))?;
+            {
+                Ok(result) => result,
+                Err(_) => Err(self.timeout_error(ctx, service, endpoint)),
+            };
             match result {
                 Ok(response) => return Ok(response),
-                Err(err) if err.code >= 500 && attempt < self.options.retries => {
+                Err(err) if err.code == 408 && attempt < self.options.retries => {
                     attempt += 1;
                     tracing::warn!(code = err.code, attempt, "retrying call");
                 }
@@ -503,27 +586,67 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Stream> {
-        let timeout = self.timeout_for(ctx)?;
-        tokio::time::timeout(timeout, async {
-            let node = self.select_node(service).await?;
-            let mut socket = self.transport.dial(&node.address).await?;
-            let initial =
-                request_frame_for(ctx, service, endpoint, ctx.id(), content_type, body, None);
-            socket.send(initial).await?;
-            Ok(Stream {
-                socket,
-                context: ctx.clone(),
-                service: service.to_owned(),
-                endpoint: endpoint.to_owned(),
-                id: ctx.id().to_owned(),
-                content_type: content_type.to_owned(),
-                closed: false,
-                input_closed: false,
-                peer_closed: false,
+        let deadline = Instant::now()
+            .checked_add(self.timeout_for(ctx)?)
+            .ok_or_else(|| self.timeout_error(ctx, service, endpoint))?;
+        let connection_timeout = self.connection_timeout();
+        let mut attempt = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.timeout_error(ctx, service, endpoint));
+            }
+            if attempt > 0 {
+                tokio::time::sleep(go_backoff(attempt).min(remaining)).await;
+                if Instant::now() >= deadline {
+                    return Err(self.timeout_error(ctx, service, endpoint));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let opened = tokio::time::timeout(remaining.min(connection_timeout), async {
+                let node = self.select_node(service).await?;
+                let mut socket = self.transport.dial(&node.address).await?;
+                let initial = request_frame_for(
+                    ctx,
+                    service,
+                    endpoint,
+                    ctx.id(),
+                    content_type,
+                    body.clone(),
+                    None,
+                );
+                socket.send(initial).await?;
+                Ok::<Stream, Error>(Stream {
+                    socket,
+                    context: ctx.clone(),
+                    service: service.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    id: ctx.id().to_owned(),
+                    content_type: content_type.to_owned(),
+                    closed: false,
+                    input_closed: false,
+                    peer_closed: false,
+                })
             })
-        })
-        .await
-        .map_err(|_| self.timeout_error(ctx, service, endpoint))?
+            .await;
+            match opened {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) if err.code == 408 && attempt < self.options.retries => {
+                    attempt += 1;
+                    tracing::warn!(code = err.code, attempt, "retrying stream open");
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    let err = self.timeout_error(ctx, service, endpoint);
+                    if attempt < self.options.retries {
+                        attempt += 1;
+                        tracing::warn!(code = err.code, attempt, "retrying stream open");
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
 
     async fn attempt(
@@ -533,19 +656,10 @@ impl Client {
         endpoint: &str,
         body: Bytes,
         content_type: &str,
+        timeout: Duration,
     ) -> Result<Bytes> {
         let node = self.select_node(service).await?;
-
-        let mut frame = Frame::default();
-        frame.header_set("Micro-Service", service);
-        frame.header_set("Micro-Endpoint", endpoint);
-        frame.header_set("Micro-Method", endpoint);
-        frame.header_set("Micro-Id", ctx.id());
-        frame.header_set("Content-Type", content_type);
-        for (key, value) in ctx.metadata().iter() {
-            frame.header_set(key, value);
-        }
-        frame.body = body;
+        let frame = unary_frame(ctx, service, endpoint, content_type, body, timeout);
 
         let exchange = async {
             let mut socket = self.transport.dial(&node.address).await?;
@@ -564,6 +678,14 @@ impl Client {
 
         self.selector.mark(&node, true).await;
         Ok(response.body)
+    }
+
+    fn connection_timeout(&self) -> Duration {
+        if self.options.connection_timeout.is_zero() {
+            DEFAULT_CONNECTION_TIMEOUT
+        } else {
+            self.options.connection_timeout
+        }
     }
 
     fn timeout_for(&self, ctx: &Context) -> Result<Duration> {
@@ -707,6 +829,8 @@ fn merge_services(name: &str, services: Vec<crate::registry::Service>) -> crate:
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::{
         registry::{Node, RegisterOptions, Service, memory::MemoryRegistry},
@@ -719,6 +843,33 @@ mod tests {
     };
 
     struct EchoStream;
+
+    struct FlakyTransport {
+        inner: Arc<MemoryTransport>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Transport for FlakyTransport {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn dial(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+            if self.dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::timeout("test", "dial timeout"));
+            }
+            self.inner.dial(address).await
+        }
+
+        async fn listen(&self, address: &str) -> Result<Box<dyn crate::transport::Listener>> {
+            self.inner.listen(address).await
+        }
+
+        fn string(&self) -> String {
+            "flaky".to_owned()
+        }
+    }
 
     #[tokio::test]
     async fn selects_nodes_across_service_versions() {
@@ -1102,5 +1253,255 @@ mod tests {
     #[tokio::test]
     async fn streams_over_h2c() {
         streams_over(HttpVersion::H2cFramed).await;
+    }
+
+    #[test]
+    fn defaults_match_go_client() {
+        let options = Options::default();
+        assert_eq!(options.timeout, Duration::from_secs(30));
+        assert_eq!(options.connection_timeout, Duration::from_secs(5));
+        assert_eq!(options.retries, 5);
+        assert_eq!(go_backoff(1), Duration::from_millis(100));
+        assert_eq!(go_backoff(2), Duration::from_millis(600));
+        assert_eq!(go_backoff(14), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn request_frames_follow_go_header_rules() {
+        let mut context = Context::new("42");
+        context.set_value("Micro-Topic", "orders");
+        context.set_value("Micro-Service", "spoofed");
+        context.set_value("Content-Type", "text/plain");
+        context.set_value("X-Custom", "yes");
+
+        let unary = unary_frame(
+            &context,
+            "echo",
+            "Echo.Call",
+            CONTENT_TYPE_JSON,
+            Bytes::new(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(unary.header_get("Micro-Service"), Some("echo"));
+        assert_eq!(unary.header_get("Micro-Endpoint"), Some("Echo.Call"));
+        assert_eq!(unary.header_get("Micro-Method"), Some("Echo.Call"));
+        assert_eq!(unary.header_get("Micro-Id"), Some("42"));
+        assert_eq!(unary.header_get("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(unary.header_get("Accept"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(unary.header_get("Timeout"), Some("5000000000"));
+        assert_eq!(unary.header_get("Micro-Topic"), None);
+        assert_eq!(unary.header_get("X-Custom"), Some("yes"));
+
+        let stream = request_frame_for(
+            &context,
+            "echo",
+            "Echo.Stream",
+            "42",
+            CONTENT_TYPE_JSON,
+            Bytes::new(),
+            None,
+        );
+        assert_eq!(stream.header_get("Micro-Stream"), Some("42"));
+        assert_eq!(stream.header_get("Accept"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(stream.header_get("Timeout"), None);
+    }
+
+    #[tokio::test]
+    async fn server_honors_timeout_header() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("deadline")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Deadline",
+                |ctx, _body| async move {
+                    let bounded = ctx
+                        .remaining()
+                        .is_some_and(|remaining| remaining <= Duration::from_millis(50));
+                    codec::json::encode(&bounded)
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let bounded: bool = client
+            .call("deadline", "Test.Deadline", &serde_json::json!({}))
+            .await
+            .expect("call");
+        assert!(bounded);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn retries_timeout_errors_only() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("retry-timeout")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Retry",
+                move |_ctx, _body| {
+                    let calls = Arc::clone(&handler_calls);
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(Error::timeout("test", "retry"))
+                        } else {
+                            Ok(Bytes::from_static(br#"{"ok":true}"#))
+                        }
+                    }
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            retries: 1,
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let response: serde_json::Value = client
+            .call("retry-timeout", "Test.Retry", &serde_json::json!({}))
+            .await
+            .expect("retry succeeds");
+        assert_eq!(response["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_server_errors() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("retry-500")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Fail",
+                move |_ctx, _body| {
+                    let calls = Arc::clone(&handler_calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::internal_server_error("test", "boom"))
+                    }
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            retries: 3,
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let err = client
+            .call_raw(
+                &Context::new("1"),
+                "retry-500",
+                "Test.Fail",
+                Bytes::new(),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect_err("500 is not retried");
+        assert_eq!(err.code, 500);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn retries_stream_opens_after_timeout() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let server_transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&server_transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("echo")
+        }));
+        server
+            .handle_stream(Arc::new(EchoStream))
+            .expect("stream handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::new(FlakyTransport {
+                inner: server_transport,
+                dials: Arc::clone(&dials),
+            }) as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            retries: 1,
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let mut stream = client
+            .stream_raw(
+                &Context::new("stream-retry"),
+                "echo",
+                "Echo.Stream",
+                Bytes::from_static(br#"{"seq":0}"#),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("stream retry");
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        stream
+            .send_raw(Bytes::from_static(br#"{"seq":1}"#))
+            .await
+            .expect("send");
+        assert_eq!(
+            stream.recv_raw().await.expect("recv").expect("message"),
+            Bytes::from_static(br#"{"seq":1}"#)
+        );
+        stream.close().await.expect("close");
+        server.stop().await.expect("stop");
     }
 }

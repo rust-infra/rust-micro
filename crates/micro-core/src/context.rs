@@ -64,7 +64,7 @@ impl Context {
 
     /// Sets a deadline relative to now.
     pub fn set_deadline(&mut self, timeout: Duration) {
-        self.deadline = Some(Instant::now() + timeout);
+        self.deadline = Instant::now().checked_add(timeout);
     }
 
     /// Remaining time before the deadline, or `None` if unbounded.
@@ -91,5 +91,17 @@ impl Context {
     pub fn with_account(mut self, account: Account) -> Self {
         self.account = Some(account);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_deadline_is_ignored_instead_of_panicking() {
+        let mut context = Context::new("1");
+        context.set_deadline(Duration::MAX);
+        assert!(context.remaining().is_none());
     }
 }
