@@ -26,7 +26,7 @@ micro-core.workspace = true
 prost = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-rskafka = { workspace = true, optional = true }
+krafka = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
@@ -53,5 +53,5 @@ consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json",
 nats = ["dep:async-nats", "dep:base64", "dep:bytes", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio"]
 redis = ["dep:base64", "dep:bytes", "dep:futures-util", "dep:redis", "dep:serde", "dep:serde_json", "dep:tokio"]
 rabbitmq = ["dep:base64", "dep:bytes", "dep:chrono", "dep:futures-util", "dep:lapin", "dep:serde", "dep:serde_json", "dep:tokio"]
-kafka = ["dep:base64", "dep:bytes", "dep:chrono", "dep:futures-util", "dep:rskafka", "dep:serde", "dep:serde_json", "dep:tokio"]
+kafka = ["dep:base64", "dep:bytes", "dep:krafka", "dep:serde", "dep:serde_json", "dep:tokio"]
 sql = ["dep:base64", "dep:sqlx", "dep:tokio"]
