@@ -195,6 +195,7 @@ pub struct Client {
     codecs: Codecs,
     options: Options,
     pool: Arc<tokio::sync::Mutex<ConnectionPool>>,
+    broker: Option<Arc<dyn crate::broker::Broker>>,
     next_address: Arc<AtomicUsize>,
     seq: Arc<AtomicU64>,
     call_wrappers: Vec<CallWrapper>,
@@ -454,6 +455,7 @@ impl Client {
             pool: Arc::new(tokio::sync::Mutex::new(ConnectionPool::new(
                 &Options::default(),
             ))),
+            broker: None,
             next_address: Arc::new(AtomicUsize::new(0)),
             seq: Arc::new(AtomicU64::new(0)),
             call_wrappers: Vec::new(),
@@ -466,6 +468,13 @@ impl Client {
     pub fn with_options(mut self, options: Options) -> Self {
         self.pool = Arc::new(tokio::sync::Mutex::new(ConnectionPool::new(&options)));
         self.options = options;
+        self
+    }
+
+    /// Attaches a broker for [`Client::publish`].
+    #[must_use]
+    pub fn with_broker(mut self, broker: Arc<dyn crate::broker::Broker>) -> Self {
+        self.broker = Some(broker);
         self
     }
 
@@ -685,6 +694,50 @@ impl Client {
         self.overridden(&options)
             .call_raw(ctx, service, endpoint, body, content_type)
             .await
+    }
+
+    /// Publishes a raw event through the client broker.
+    ///
+    /// Sets Go's `Content-Type`, `Micro-Topic`, and `Micro-Id` headers and
+    /// copies the context metadata.
+    ///
+    /// # Errors
+    /// Fails when no broker is configured or the broker rejects the publish.
+    pub async fn publish_raw(
+        &self,
+        ctx: &Context,
+        topic: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<()> {
+        let broker = self.broker.as_ref().ok_or_else(|| {
+            Error::bad_request("go.micro.client", "client has no broker; use with_broker")
+        })?;
+        let mut message = crate::broker::Message {
+            body,
+            ..crate::broker::Message::default()
+        };
+        for (key, value) in ctx.metadata().iter() {
+            message.header_set(key, value);
+        }
+        message.header_set("Content-Type", content_type);
+        message.header_set("Micro-Topic", topic);
+        message.header_set("Micro-Id", crate::util::unique_id(""));
+        broker.publish(topic, message).await
+    }
+
+    /// Publishes a JSON event through the client broker.
+    ///
+    /// # Errors
+    /// Fails on encoding, a missing broker, or a broker publish error.
+    pub async fn publish<T: Serialize + Sync>(
+        &self,
+        ctx: &Context,
+        topic: &str,
+        payload: &T,
+    ) -> Result<()> {
+        let body = codec::json::encode(payload)?;
+        self.publish_raw(ctx, topic, body, CONTENT_TYPE_JSON).await
     }
 
     async fn call_raw_inner(
@@ -2299,6 +2352,54 @@ mod tests {
         assert_eq!(response["per_call"], true);
 
         server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn publishes_with_go_event_headers() {
+        let broker: Arc<dyn crate::broker::Broker> =
+            Arc::new(crate::broker::memory::MemoryBroker::new());
+        let client = Client::new(
+            Arc::new(MemoryRegistry::new()),
+            Arc::new(RandomSelector),
+            Arc::new(MemoryTransport::new()),
+        )
+        .with_broker(Arc::clone(&broker));
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let received = Arc::clone(&captured);
+        let subscriber = broker
+            .subscribe(
+                "events",
+                crate::broker::handler(move |event| {
+                    let received = Arc::clone(&received);
+                    async move {
+                        *received.lock() = Some(event.message);
+                    }
+                }),
+            )
+            .await
+            .expect("subscribe");
+
+        let mut context = Context::new("publisher");
+        context.set_value("X-Test", "yes");
+        client
+            .publish(&context, "events", &serde_json::json!({"ok": true}))
+            .await
+            .expect("publish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let message = captured.lock().clone().expect("message");
+        assert_eq!(message.header_get("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(message.header_get("Micro-Topic"), Some("events"));
+        assert!(
+            message
+                .header_get("Micro-Id")
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert_eq!(message.header_get("X-Test"), Some("yes"));
+        let body: serde_json::Value = codec::json::decode(&message.body).expect("json");
+        assert_eq!(body["ok"], true);
+
+        subscriber.unsubscribe().await.expect("unsubscribe");
     }
 
     #[tokio::test]

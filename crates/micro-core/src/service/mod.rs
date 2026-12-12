@@ -302,21 +302,9 @@ impl Service {
         body: Bytes,
         content_type: &str,
     ) -> Result<()> {
-        let broker = self
-            .broker
-            .as_ref()
-            .ok_or_else(|| Error::bad_request("go.micro.service", "service has no broker"))?;
-        let mut message = crate::broker::Message {
-            body,
-            ..crate::broker::Message::default()
-        };
-        for (key, value) in context.metadata().iter() {
-            message.header_set(key, value);
-        }
-        message.header_set("Content-Type", content_type);
-        message.header_set("Micro-Topic", topic);
-        message.header_set("Micro-Id", crate::util::unique_id(""));
-        broker.publish(topic, message).await
+        self.client
+            .publish_raw(context, topic, body, content_type)
+            .await
     }
 
     /// Publishes a JSON event through the service broker.
@@ -662,6 +650,9 @@ impl Builder {
         let selector: Arc<dyn Selector> = self.selector.unwrap_or_else(|| Arc::new(RandomSelector));
         let mut client = Client::new(Arc::clone(&registry), selector, Arc::clone(&transport))
             .with_options(self.client_options);
+        if let Some(broker) = &broker {
+            client = client.with_broker(Arc::clone(broker));
+        }
         for wrapper in self.call_wrappers {
             client = client.with_call_wrapper(wrapper);
         }
