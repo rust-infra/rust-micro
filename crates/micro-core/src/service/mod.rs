@@ -18,7 +18,7 @@
 //! # Ok(()) }
 //! ```
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::{
     broker::{Broker, SubscriberWrapper, WrappedBroker},
@@ -554,6 +554,8 @@ impl Builder {
             registry: Arc::clone(&registry),
             broker: broker.clone(),
             wrappers: self.wrappers,
+            register_ttl: Duration::from_secs(90),
+            register_interval: Duration::from_secs(30),
         }));
 
         for handler in self.handlers {

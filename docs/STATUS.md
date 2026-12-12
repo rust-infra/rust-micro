@@ -69,7 +69,7 @@ interface.
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, and `mdnsTxt` -> zlib -> hex TXT chunks |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
-| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`/`Debug.Trace`, graceful stop, and public bidirectional `server::Stream` |
+| `server` | routing table, structured errors, `Debug.Health`/`Debug.Stats`/`Debug.Trace`, registration TTL renewal (90s TTL, 30s interval), stream endpoints in the registry record, graceful stop, and public bidirectional `server::Stream` |
 | `client` | discovery -> select -> dial across all service versions, unary calls with the Go `Timeout`/`Accept` headers, retry-on-408 backoff, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder, `MICRO_*`/flag wiring, lifecycle, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
 | `cmd` | env+flag parsing, registry/broker/transport/store/cache driver factories |

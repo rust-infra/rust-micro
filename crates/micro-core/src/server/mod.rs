@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -315,6 +315,10 @@ pub struct Options {
     pub broker: Option<Arc<dyn Broker>>,
     /// Handler wrappers, applied outermost first.
     pub wrappers: Vec<HandlerWrapper>,
+    /// Registration TTL in seconds, matching Go's `RegisterTTL`.
+    pub register_ttl: Duration,
+    /// Re-registration interval, matching Go's `RegisterInterval`.
+    pub register_interval: Duration,
 }
 
 impl std::fmt::Debug for Options {
@@ -343,6 +347,8 @@ impl Options {
             registry: Arc::new(crate::registry::memory::MemoryRegistry::new()),
             broker: None,
             wrappers: Vec::new(),
+            register_ttl: Duration::from_secs(90),
+            register_interval: Duration::from_secs(30),
         }
     }
 }
@@ -353,9 +359,10 @@ pub struct Server {
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
     stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     listener: Mutex<Option<Box<dyn Listener>>>,
-    bound: RwLock<Option<SocketAddr>>,
+    bound: Arc<RwLock<Option<SocketAddr>>>,
     running: AtomicBool,
     cancel: Mutex<CancellationToken>,
+    renewal: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -376,9 +383,10 @@ impl Server {
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
             stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
             listener: Mutex::new(None),
-            bound: RwLock::new(None),
+            bound: Arc::new(RwLock::new(None)),
             running: AtomicBool::new(false),
             cancel: Mutex::new(CancellationToken::new()),
+            renewal: Mutex::new(None),
         };
         crate::debug::register(&server);
         server
@@ -587,6 +595,9 @@ impl Server {
     pub async fn stop(&self) -> Result<()> {
         self.running.store(false, Ordering::SeqCst);
         self.cancel.lock().cancel();
+        if let Some(handle) = self.renewal.lock().take() {
+            handle.abort();
+        }
         let listener = self.listener.lock().take();
         if let Some(mut listener) = listener {
             listener.close().await?;
@@ -597,42 +608,12 @@ impl Server {
     /// Builds the registry record for this server.
     #[must_use]
     pub fn service_record(&self) -> registry::Service {
-        let address = self
-            .options
-            .advertise
-            .is_empty()
-            .then(|| self.address().unwrap_or_default())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| self.options.advertise.clone());
-
-        let endpoints = self
-            .handlers
-            .read()
-            .keys()
-            .map(|endpoint| registry::Endpoint {
-                name: endpoint.clone(),
-                ..registry::Endpoint::default()
-            })
-            .collect();
-
-        let mut metadata = self.options.metadata.clone();
-        metadata.insert("transport".to_owned(), self.options.transport.string());
-        metadata.insert("server".to_owned(), "rpc".to_owned());
-        if let Some(broker) = &self.options.broker {
-            metadata.insert("broker".to_owned(), broker.string());
-        }
-
-        registry::Service {
-            name: self.options.name.clone(),
-            version: self.options.version.clone(),
-            metadata,
-            endpoints,
-            nodes: vec![registry::Node {
-                id: self.options.id.clone(),
-                address,
-                metadata: BTreeMap::from([("protocol".to_owned(), "mucp".to_owned())]),
-            }],
-        }
+        build_service_record(
+            &self.options,
+            *self.bound.read(),
+            &self.handlers,
+            &self.stream_handlers,
+        )
     }
 
     /// Registers this server's node.
@@ -648,8 +629,10 @@ impl Server {
         );
         self.options
             .registry
-            .register(record, registry::RegisterOptions::default())
-            .await
+            .register(record, self.register_options())
+            .await?;
+        self.ensure_renewal();
+        Ok(())
     }
 
     /// Deregisters this server's node.
@@ -657,10 +640,115 @@ impl Server {
     /// # Errors
     /// Propagates registry failures.
     pub async fn deregister(&self) -> Result<()> {
+        if let Some(handle) = self.renewal.lock().take() {
+            handle.abort();
+        }
         self.options
             .registry
             .deregister(self.service_record())
             .await
+    }
+
+    fn register_options(&self) -> registry::RegisterOptions {
+        registry::RegisterOptions {
+            ttl: self.options.register_ttl.as_secs(),
+            ..Default::default()
+        }
+    }
+
+    fn ensure_renewal(&self) {
+        let interval = self.options.register_interval;
+        if interval.is_zero() {
+            return;
+        }
+        let token = self.cancel.lock().clone();
+        let mut renewal = self.renewal.lock();
+        if renewal.is_some() {
+            return;
+        }
+        let options = Arc::clone(&self.options);
+        let handlers = Arc::clone(&self.handlers);
+        let stream_handlers = Arc::clone(&self.stream_handlers);
+        let bound = Arc::clone(&self.bound);
+        *renewal = Some(tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let record = build_service_record(
+                                &options,
+                                *bound.read(),
+                                &handlers,
+                                &stream_handlers,
+                            );
+                            let renew = registry::RegisterOptions {
+                                ttl: options.register_ttl.as_secs(),
+                                ..Default::default()
+                            };
+                            if let Err(err) = options.registry.register(record, renew).await {
+                                tracing::warn!(error = %err, "registry renewal failed");
+                            }
+                        }
+                    }
+                }
+            },
+            tracing::Span::current(),
+        )));
+    }
+}
+
+fn build_service_record(
+    options: &Options,
+    bound: Option<SocketAddr>,
+    handlers: &RwLock<BTreeMap<String, Arc<dyn Handler>>>,
+    stream_handlers: &RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>,
+) -> registry::Service {
+    let address = if options.advertise.is_empty() {
+        bound.map(|addr| addr.to_string()).unwrap_or_default()
+    } else {
+        options.advertise.clone()
+    };
+
+    let mut endpoints: Vec<registry::Endpoint> = handlers
+        .read()
+        .keys()
+        .map(|endpoint| registry::Endpoint {
+            name: endpoint.clone(),
+            ..registry::Endpoint::default()
+        })
+        .collect();
+    endpoints.extend(
+        stream_handlers
+            .read()
+            .keys()
+            .map(|endpoint| registry::Endpoint {
+                name: endpoint.clone(),
+                ..registry::Endpoint::default()
+            }),
+    );
+    endpoints.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut metadata = options.metadata.clone();
+    metadata.insert("transport".to_owned(), options.transport.string());
+    metadata.insert("server".to_owned(), "rpc".to_owned());
+    if let Some(broker) = &options.broker {
+        metadata.insert("broker".to_owned(), broker.string());
+    }
+
+    registry::Service {
+        name: options.name.clone(),
+        version: options.version.clone(),
+        metadata,
+        endpoints,
+        nodes: vec![registry::Node {
+            id: options.id.clone(),
+            address,
+            metadata: BTreeMap::from([("protocol".to_owned(), "mucp".to_owned())]),
+        }],
     }
 }
 
@@ -907,6 +995,8 @@ pub fn frame_for(endpoint: &str, body: Bytes) -> Frame {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
     use super::*;
     use crate::{registry::memory::MemoryRegistry, transport::memory::MemoryTransport};
 
@@ -928,6 +1018,65 @@ mod tests {
             .expect("handle");
         server.start().await.expect("start");
         (server, registry, transport)
+    }
+
+    struct EmptyStream;
+
+    #[async_trait]
+    impl StreamHandler for EmptyStream {
+        fn endpoint(&self) -> &str {
+            "Empty.Stream"
+        }
+
+        async fn handle(&self, _stream: &mut Stream) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingRegistry {
+        inner: MemoryRegistry,
+        registers: Arc<AtomicUsize>,
+        ttl: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl crate::registry::Registry for RecordingRegistry {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn register(
+            &self,
+            service: crate::registry::Service,
+            opts: crate::registry::RegisterOptions,
+        ) -> Result<()> {
+            self.registers.fetch_add(1, Ordering::SeqCst);
+            self.ttl.store(opts.ttl, Ordering::SeqCst);
+            self.inner.register(service, opts).await
+        }
+
+        async fn deregister(&self, service: crate::registry::Service) -> Result<()> {
+            self.inner.deregister(service).await
+        }
+
+        async fn get_service(&self, name: &str) -> Result<crate::registry::Service> {
+            self.inner.get_service(name).await
+        }
+
+        async fn list_services(&self) -> Result<Vec<crate::registry::Service>> {
+            self.inner.list_services().await
+        }
+
+        async fn watch(
+            &self,
+            opts: crate::registry::WatchOptions,
+        ) -> Result<Box<dyn crate::registry::Watcher>> {
+            self.inner.watch(opts).await
+        }
+
+        fn string(&self) -> String {
+            "recording".to_owned()
+        }
     }
 
     #[tokio::test]
@@ -979,6 +1128,9 @@ mod tests {
     #[tokio::test]
     async fn registers_debug_endpoints() {
         let (server, registry, _) = echo_server().await;
+        server
+            .handle_stream(Arc::new(EmptyStream))
+            .expect("stream handler");
         server.register().await.expect("register");
         let record = registry.get_service("echo").await.expect("service");
         let names: Vec<_> = record.endpoints.iter().map(|e| e.name.as_str()).collect();
@@ -986,6 +1138,32 @@ mod tests {
         assert!(names.contains(&"Debug.Stats"));
         assert!(names.contains(&"Debug.Trace"));
         assert!(names.contains(&"Echo.Call"));
+        assert!(names.contains(&"Empty.Stream"));
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn renews_registration_with_go_interval_and_ttl() {
+        let registers = Arc::new(AtomicUsize::new(0));
+        let ttl = Arc::new(AtomicU64::new(0));
+        let registry = Arc::new(RecordingRegistry {
+            inner: MemoryRegistry::new(),
+            registers: Arc::clone(&registers),
+            ttl: Arc::clone(&ttl),
+        });
+        let server = Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::new(MemoryTransport::new()),
+            registry: registry as Arc<dyn Registry>,
+            register_interval: Duration::from_millis(20),
+            register_ttl: Duration::from_secs(90),
+            ..Options::new("renew")
+        });
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+        assert_eq!(ttl.load(Ordering::SeqCst), 90);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(registers.load(Ordering::SeqCst) >= 2);
         server.stop().await.expect("stop");
     }
 }
