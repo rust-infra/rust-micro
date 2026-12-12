@@ -40,8 +40,10 @@ The Rust Kafka integration test also creates a two-partition topic and verifies
 that a message produced to partition 1 is delivered by the multi-partition
 subscriber. The produced record carries Kafka record headers, and the test
 checks they are merged into the message headers with `Micro-Topic` and the
-default `Content-Type`. Consumer-group assignment and offset commits remain
-outside the v0.1 scope.
+default `Content-Type`. Kafka subscribers join consumer groups: `queue` selects
+the group, a unique group is generated otherwise, and committed offsets resume
+without redelivering records already handled. A cross-language Kafka
+queue-group case shares one group between Go and Rust.
 
 Registry list coverage checks Go's driver-specific shape: Consul returns names
 only, while etcd returns full service records. Consul health coverage sets a

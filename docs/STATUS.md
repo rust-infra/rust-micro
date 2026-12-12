@@ -16,7 +16,7 @@ cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 19 leaf cases, 0 skipped
 ./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
-./tests/plugin-interop/run.sh                      pass, Rust 16/16 + Go cross-language
+./tests/plugin-interop/run.sh                      pass, Rust 18/18 + Go cross-language
 ```
 
 The all-features driver checks set `PROTOC` from
@@ -135,17 +135,18 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
 | `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe |
-| `kafka` | rskafka partition-aware producer and latest-offset multi-partition consumer; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
+| `kafka` | krafka idempotent producer and consumer groups with committed offsets (Kafka 3.9+); `queue` selects the group; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
 | `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
 matrix. The complete wrapper was run end to end with every Compose host port
 overridden. The Rust suite passed against real gRPC, etcd, Consul, NATS, Redis,
 RabbitMQ, Kafka, PostgreSQL, MySQL, and SQLite services. NATS queue groups split
-messages across subscriptions, and a RabbitMQ durable queue retained a message
-published while no consumer was connected. The Go module passed both broker
-directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and header
-propagation, plus cross-language queue groups for NATS and RabbitMQ, and both
+messages across subscriptions, a RabbitMQ durable queue retained a message
+published while no consumer was connected, and Kafka consumers joined a group
+and resumed from committed offsets. The Go module passed both broker directions
+for NATS, Redis, RabbitMQ, and Kafka, asserting body and header propagation,
+plus cross-language queue groups for NATS, RabbitMQ, and Kafka, and both
 registry directions for Consul and etcd with metadata and endpoint assertions.
 SQL and gRPC are covered by the Rust plugin suite, not the Go plugin module.
 
