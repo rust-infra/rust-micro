@@ -911,12 +911,8 @@ fn context_from_frame(
         }
         metadata.set(key, value);
     }
-    if let Some(local) = local {
-        metadata.set("Local", local);
-    }
-    if let Some(remote) = remote {
-        metadata.set("Remote", remote);
-    }
+    metadata.set("Local", local.unwrap_or_default());
+    metadata.set("Remote", remote.unwrap_or_default());
     let mut context = Context::new(request_id.to_owned()).with_metadata(metadata);
     if let Some(raw) = frame.header_get("Timeout")
         && let Ok(nanos) = raw.trim().parse::<u64>()

@@ -25,8 +25,8 @@ pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_PROTO: &str = "application/protobuf";
 /// `application/json-rpc` (Go `net/rpc` JSON framing).
 pub const CONTENT_TYPE_JSONRPC: &str = "application/json-rpc";
-/// `application/protobuf-rpc` (Go `net/rpc` protobuf framing).
-pub const CONTENT_TYPE_PROTORPC: &str = "application/protobuf-rpc";
+/// `application/proto-rpc` (Go `net/rpc` protobuf framing).
+pub const CONTENT_TYPE_PROTORPC: &str = "application/proto-rpc";
 /// `application/grpc`.
 pub const CONTENT_TYPE_GRPC: &str = "application/grpc";
 /// `application/octet-stream` (raw bytes).
@@ -291,6 +291,12 @@ mod tests {
         msg.header_set("micro-id", "42");
         assert_eq!(msg.header_get("Micro-Id"), Some("42"));
         assert_eq!(msg.header_get("MICRO-ID"), Some("42"));
+    }
+
+    #[test]
+    fn content_types_match_go() {
+        assert_eq!(CONTENT_TYPE_JSONRPC, "application/json-rpc");
+        assert_eq!(CONTENT_TYPE_PROTORPC, "application/proto-rpc");
     }
 
     #[test]
