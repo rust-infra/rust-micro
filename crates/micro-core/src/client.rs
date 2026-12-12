@@ -76,6 +76,23 @@ impl Default for Options {
     }
 }
 
+/// Per-call overrides, matching Go's `CallOption` fields.
+#[derive(Clone, Debug, Default)]
+pub struct CallOptions {
+    /// Fixed peer addresses for this call.
+    pub address: Option<Vec<String>>,
+    /// Overall request timeout for this call.
+    pub timeout: Option<Duration>,
+    /// Per-attempt connection timeout for this call.
+    pub connection_timeout: Option<Duration>,
+    /// Transport dial timeout for this call.
+    pub dial_timeout: Option<Duration>,
+    /// Retries after the first attempt.
+    pub retries: Option<usize>,
+    /// Send `Connection: close` for this call.
+    pub conn_close: Option<bool>,
+}
+
 /// One unary call as seen by a [`CallWrapper`].
 #[async_trait]
 pub trait CallHandler: Send + Sync {
@@ -452,6 +469,29 @@ impl Client {
         self
     }
 
+    fn overridden(&self, call: &CallOptions) -> Self {
+        let mut client = self.clone();
+        if let Some(address) = &call.address {
+            client.options.address.clone_from(address);
+        }
+        if let Some(timeout) = call.timeout {
+            client.options.timeout = timeout;
+        }
+        if let Some(timeout) = call.connection_timeout {
+            client.options.connection_timeout = timeout;
+        }
+        if let Some(timeout) = call.dial_timeout {
+            client.options.dial_timeout = timeout;
+        }
+        if let Some(retries) = call.retries {
+            client.options.retries = retries;
+        }
+        if let Some(conn_close) = call.conn_close {
+            client.options.conn_close = conn_close;
+        }
+        client
+    }
+
     /// Adds a unary-call middleware.
     #[must_use]
     pub fn with_call_wrapper(mut self, wrapper: CallWrapper) -> Self {
@@ -562,6 +602,30 @@ impl Client {
         codec::json::decode(&response)
     }
 
+    /// Typed call with per-call overrides.
+    ///
+    /// # Errors
+    /// See [`Client::call_with_context`].
+    pub async fn call_with_context_options<Req, Rsp>(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        request: &Req,
+        options: CallOptions,
+    ) -> Result<Rsp>
+    where
+        Req: Serialize + Sync,
+        Rsp: DeserializeOwned,
+    {
+        let body = codec::json::encode(request)?;
+        let response = self
+            .overridden(&options)
+            .call_raw(ctx, service, endpoint, body, &self.options.content_type)
+            .await?;
+        codec::json::decode(&response)
+    }
+
     /// Untyped call.
     ///
     /// # Errors
@@ -602,6 +666,24 @@ impl Client {
             });
         handler
             .call(ctx, service, endpoint, body, content_type)
+            .await
+    }
+
+    /// Untyped call with per-call overrides.
+    ///
+    /// # Errors
+    /// See [`Client::call_raw`].
+    pub async fn call_raw_with_options(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+        options: CallOptions,
+    ) -> Result<Bytes> {
+        self.overridden(&options)
+            .call_raw(ctx, service, endpoint, body, content_type)
             .await
     }
 
@@ -681,6 +763,32 @@ impl Client {
         .await
     }
 
+    /// Opens a JSON stream with per-call overrides.
+    ///
+    /// # Errors
+    /// See [`Client::stream`].
+    pub async fn stream_with_options<Req>(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        request: &Req,
+        options: CallOptions,
+    ) -> Result<Stream>
+    where
+        Req: Serialize + Sync,
+    {
+        self.stream_raw_with_options(
+            ctx,
+            service,
+            endpoint,
+            codec::json::encode(request)?,
+            &self.options.content_type,
+            options,
+        )
+        .await
+    }
+
     /// Opens an untyped bidirectional stream.
     ///
     /// # Errors
@@ -720,6 +828,24 @@ impl Client {
             });
         opener
             .open(ctx, service, endpoint, body, content_type)
+            .await
+    }
+
+    /// Opens an untyped stream with per-call overrides.
+    ///
+    /// # Errors
+    /// See [`Client::stream_raw`].
+    pub async fn stream_raw_with_options(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+        options: CallOptions,
+    ) -> Result<Stream> {
+        self.overridden(&options)
+            .stream_raw(ctx, service, endpoint, body, content_type)
             .await
     }
 
@@ -2128,6 +2254,49 @@ mod tests {
             .await
             .expect("call by fixed address");
         assert_eq!(response["fixed"], true);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn per_call_options_override_the_client() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("per-call")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        let address = server.address().expect("bound");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        );
+        let response: serde_json::Value = client
+            .call_with_context_options(
+                &Context::new("per-call"),
+                "not-registered",
+                "Echo.Call",
+                &serde_json::json!({"per_call": true}),
+                CallOptions {
+                    address: Some(vec![address]),
+                    retries: Some(0),
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect("call with per-call address");
+        assert_eq!(response["per_call"], true);
 
         server.stop().await.expect("stop");
     }
