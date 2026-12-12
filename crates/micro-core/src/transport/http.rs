@@ -72,32 +72,7 @@ impl FromStr for HttpVersion {
     }
 }
 
-/// TLS configuration for [`HttpTransport`], mirroring Go's `Secure` and
-/// `TLSConfig` transport options.
-#[derive(Clone, Debug, Default)]
-pub struct TlsOptions {
-    /// PEM certificate chain served by the listener. When `None`, a
-    /// self-signed certificate for the bound host is generated.
-    pub certificate_pem: Option<Vec<u8>>,
-    /// PEM private key matching [`Self::certificate_pem`].
-    pub private_key_pem: Option<Vec<u8>>,
-    /// PEM CA certificates trusted by outbound dials. When `None`, the
-    /// Mozilla root store is used.
-    pub trusted_ca_pem: Option<Vec<u8>>,
-    /// Skip server certificate verification, like Go's `InsecureSkipVerify`.
-    pub insecure_skip_verify: bool,
-}
-
-impl TlsOptions {
-    /// Client-side options that accept any server certificate.
-    #[must_use]
-    pub fn insecure() -> Self {
-        Self {
-            insecure_skip_verify: true,
-            ..Self::default()
-        }
-    }
-}
+pub use super::TlsOptions;
 
 /// How outbound dials resolve an HTTP CONNECT proxy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -615,7 +590,15 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 fn client_tls_config(options: &TlsOptions, version: HttpVersion) -> Result<ClientConfig> {
+    ensure_crypto_provider();
     let mut config = if options.insecure_skip_verify {
         let provider = rustls::crypto::ring::default_provider();
         let verifier = Arc::new(NoCertificateVerification(Arc::new(provider.clone())));
@@ -656,6 +639,7 @@ fn client_tls_config(options: &TlsOptions, version: HttpVersion) -> Result<Clien
 }
 
 fn server_tls_config(options: &TlsOptions, address: &str) -> Result<ServerConfig> {
+    ensure_crypto_provider();
     let (certificates, key) = match (&options.certificate_pem, &options.private_key_pem) {
         (Some(certificate), Some(key)) => {
             (parse_certificates(certificate)?, parse_private_key(key)?)

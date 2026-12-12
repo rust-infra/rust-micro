@@ -24,16 +24,19 @@ hex = { workspace = true, optional = true }
 lapin = { workspace = true, optional = true }
 micro-core.workspace = true
 prost = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 krafka = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tokio-util = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-webpki-roots"] }
 tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
 
@@ -47,7 +50,19 @@ workspace = true
 
 [features]
 default = []
-grpc = ["dep:bytes", "dep:futures-util", "dep:prost", "dep:tokio", "dep:tokio-stream", "dep:tokio-util", "dep:tonic", "dep:tonic-prost"]
+grpc = [
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:prost",
+    "dep:rcgen",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-stream",
+    "dep:tokio-util",
+    "dep:tonic",
+    "dep:tonic-prost",
+]
 etcd = ["dep:etcd-client", "dep:serde_json", "dep:tokio"]
 consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
 nats = ["dep:async-nats", "dep:base64", "dep:bytes", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio"]

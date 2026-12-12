@@ -138,7 +138,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 | driver | implementation |
 | :--- | :--- |
-| `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol |
+| `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch |
 | `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, blocking health queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags |
 | `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups |

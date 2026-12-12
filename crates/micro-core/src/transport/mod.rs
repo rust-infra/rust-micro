@@ -110,6 +110,34 @@ pub trait Transport: Send + Sync + 'static {
     fn string(&self) -> String;
 }
 
+/// TLS configuration shared by TLS-capable transports.
+///
+/// Mirrors Go's `transport.Secure` and `TLSConfig` options.
+#[derive(Clone, Debug, Default)]
+pub struct TlsOptions {
+    /// PEM certificate chain served by a listener. When `None`, a
+    /// self-signed certificate for the bound host is generated.
+    pub certificate_pem: Option<Vec<u8>>,
+    /// PEM private key matching [`Self::certificate_pem`].
+    pub private_key_pem: Option<Vec<u8>>,
+    /// PEM CA certificates trusted by outbound dials. When `None`, the
+    /// driver's default roots are used.
+    pub trusted_ca_pem: Option<Vec<u8>>,
+    /// Skip server certificate verification, like Go's `InsecureSkipVerify`.
+    pub insecure_skip_verify: bool,
+}
+
+impl TlsOptions {
+    /// Client-side options that accept any server certificate.
+    #[must_use]
+    pub fn insecure() -> Self {
+        Self {
+            insecure_skip_verify: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// Normalises an address, accepting `:8080`, `127.0.0.1:8080` and
 /// `127.0.0.1` (default port 8080).
 #[must_use]
