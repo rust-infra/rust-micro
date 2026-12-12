@@ -228,11 +228,13 @@ async fn send_log_record(
     proto: bool,
     record: crate::debug_log::Record,
 ) -> Result<()> {
+    // Go's default memory log stores only the message string, so Debug.Log
+    // returns an empty metadata map even though the logger had fields.
     if proto {
         return stream
             .send_proto(&ProtoRecord {
                 timestamp: record.timestamp,
-                metadata: record.metadata,
+                metadata: BTreeMap::new(),
                 message: record.message,
             })
             .await;
@@ -240,7 +242,7 @@ async fn send_log_record(
     stream
         .send(&serde_json::json!({
             "timestamp": record.timestamp,
-            "metadata": record.metadata,
+            "metadata": {},
             "message": record.message,
         }))
         .await
@@ -511,6 +513,7 @@ mod tests {
                 break;
             }
             let record = codec::proto::decode::<ProtoRecord>(&response.body).expect("record");
+            assert!(record.metadata.is_empty());
             messages.push(record.message);
         }
         assert!(messages.iter().any(|message| message == "hello-log"));

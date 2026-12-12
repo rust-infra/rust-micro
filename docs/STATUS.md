@@ -42,6 +42,8 @@ not blanket go-micro parity:
   intentionally not adapted; they are always reported as 0.
 - Go `net/rpc` codecs (`application/json-rpc`/`application/proto-rpc`) are out
   of scope; modern go-micro nodes negotiate `protocol=mucp`.
+- `Debug.Log` mirrors Go's default memory log: records carry the message and
+  timestamp only, and structured metadata is dropped from responses.
 - Runtime discovery uses `Registry::get_services` and aggregates nodes from all
   registered versions. The compatibility `Registry::get_service` still returns
   one version; drivers must not mix nodes across versions.

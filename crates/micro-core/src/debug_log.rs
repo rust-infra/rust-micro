@@ -5,7 +5,7 @@
 //! `tracing` events.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     fmt,
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
@@ -32,8 +32,6 @@ pub(crate) struct Record {
     pub(crate) timestamp: i64,
     /// Rendered message.
     pub(crate) message: String,
-    /// Structured fields, including `level`.
-    pub(crate) metadata: BTreeMap<String, String>,
 }
 
 struct Store {
@@ -83,7 +81,6 @@ pub(crate) fn record_message(message: &str) {
     push(Record {
         timestamp: unix_seconds(),
         message: message.to_owned(),
-        metadata: BTreeMap::new(),
     });
 }
 
@@ -132,15 +129,9 @@ impl<S: Subscriber> Layer<S> for DebugLogLayer {
     fn on_event(&self, event: &Event<'_>, _context: LayerContext<'_, S>) {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
-        let mut metadata = visitor.fields;
-        metadata.insert(
-            "level".to_owned(),
-            event.metadata().level().to_string().to_lowercase(),
-        );
         push(Record {
             timestamp: unix_seconds(),
             message: visitor.message.unwrap_or_default(),
-            metadata,
         });
     }
 }
@@ -148,25 +139,18 @@ impl<S: Subscriber> Layer<S> for DebugLogLayer {
 #[derive(Default)]
 struct FieldVisitor {
     message: Option<String>,
-    fields: BTreeMap<String, String>,
 }
 
 impl Visit for FieldVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
             self.message = Some(value.to_owned());
-        } else {
-            self.fields
-                .insert(field.name().to_owned(), value.to_owned());
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let rendered = format!("{value:?}");
         if field.name() == "message" {
-            self.message = Some(rendered);
-        } else {
-            self.fields.insert(field.name().to_owned(), rendered);
+            self.message = Some(format!("{value:?}"));
         }
     }
 }
@@ -184,7 +168,6 @@ mod tests {
                 Record {
                     timestamp: 0,
                     message: format!("message-{index}"),
-                    metadata: BTreeMap::new(),
                 },
             );
         }
