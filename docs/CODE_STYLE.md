@@ -289,8 +289,8 @@ tracing::info!(
 
 ### 4.5 Cross-process propagation
 
-- `Client` injects the current span's correlation data into outgoing `Metadata`: `Micro-Id`, and,
-  with the `otel` feature, a W3C `traceparent` derived from `Micro-Trace-Id`/`Micro-Span-Id`.
+- `Client` sends `Micro-Id` from a per-client atomic sequence, matching Go, and, with the `otel`
+  feature, a W3C `traceparent` derived from `Micro-Trace-Id`/`Micro-Span-Id`.
 - `Server` extracts incoming metadata, including `traceparent`, into request `Context`. With the
   `otel` feature, a `traceparent` without Micro trace ids seeds the trace ring, and exported spans
   use it as their OTel parent.

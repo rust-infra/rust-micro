@@ -175,7 +175,7 @@ async fn calls_through_the_generated_stubs() {
 }
 
 #[tokio::test]
-async fn propagates_metadata_into_the_context() {
+async fn uses_the_go_request_id_sequence() {
     let (registry, transport) = wire();
     let service = started(Arc::clone(&registry), Arc::clone(&transport)).await;
 
@@ -199,7 +199,7 @@ async fn propagates_metadata_into_the_context() {
         )
         .await
         .expect("call");
-    assert_eq!(response.trace_id, "request-42");
+    assert_eq!(response.trace_id, "0");
 
     service.stop().await.expect("stop");
 }

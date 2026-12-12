@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -179,6 +179,7 @@ pub struct Client {
     options: Options,
     pool: Arc<tokio::sync::Mutex<ConnectionPool>>,
     next_address: Arc<AtomicUsize>,
+    seq: Arc<AtomicU64>,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
 }
@@ -369,6 +370,7 @@ fn unary_frame(
     context: &Context,
     service: &str,
     endpoint: &str,
+    id: &str,
     content_type: &str,
     body: Bytes,
     timeout: Duration,
@@ -378,7 +380,7 @@ fn unary_frame(
     frame.header_set("Micro-Service", service);
     frame.header_set("Micro-Endpoint", endpoint);
     frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Id", context.id());
+    frame.header_set("Micro-Id", id);
     frame.body = body;
     frame
 }
@@ -436,6 +438,7 @@ impl Client {
                 &Options::default(),
             ))),
             next_address: Arc::new(AtomicUsize::new(0)),
+            seq: Arc::new(AtomicU64::new(0)),
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
         }
@@ -511,6 +514,11 @@ impl Client {
 
     pub(crate) async fn mark_node(&self, node: &crate::registry::Node, ok: bool) {
         self.selector.mark(node, ok).await;
+    }
+
+    /// Next request id, matching Go's per-client atomic sequence.
+    fn next_id(&self) -> String {
+        self.seq.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
     /// Typed call using the JSON codec.
@@ -753,6 +761,7 @@ impl Client {
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
+            let id = self.next_id();
             let opened = tokio::time::timeout(remaining.min(connection_timeout), async {
                 let node = self.select_node(service).await?;
                 let mut socket = self.dial_socket(&node.address).await?;
@@ -760,7 +769,7 @@ impl Client {
                     ctx,
                     service,
                     endpoint,
-                    ctx.id(),
+                    &id,
                     content_type,
                     body.clone(),
                     None,
@@ -772,7 +781,7 @@ impl Client {
                     context: ctx.clone(),
                     service: service.to_owned(),
                     endpoint: endpoint.to_owned(),
-                    id: ctx.id().to_owned(),
+                    id,
                     content_type: content_type.to_owned(),
                     stream_timeout,
                     closed: false,
@@ -811,7 +820,8 @@ impl Client {
         timeout: Duration,
     ) -> Result<Bytes> {
         let node = self.select_node(service).await?;
-        let mut frame = unary_frame(ctx, service, endpoint, content_type, body, timeout);
+        let id = self.next_id();
+        let mut frame = unary_frame(ctx, service, endpoint, &id, content_type, body, timeout);
         if self.options.conn_close {
             frame.header_set("Connection", "close");
         }
@@ -1414,6 +1424,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_ids_follow_the_client_sequence() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("sequence")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |ctx, _body| async move { codec::json::encode(&ctx.id().to_owned()) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        );
+        let context = Context::new("caller-context-id");
+        for expected in ["0", "1"] {
+            let id: String = client
+                .call_with_context(&context, "sequence", "Echo.Call", &serde_json::json!({}))
+                .await
+                .expect("call");
+            assert_eq!(id, expected);
+        }
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn outbound_tracing_joins_the_server_span() {
         let registry = Arc::new(MemoryRegistry::new());
         let transport = Arc::new(MemoryTransport::new());
@@ -1730,6 +1776,7 @@ mod tests {
             &context,
             "echo",
             "Echo.Call",
+            "42",
             CONTENT_TYPE_JSON,
             Bytes::new(),
             Duration::from_secs(5),

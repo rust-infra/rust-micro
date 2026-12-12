@@ -20,6 +20,9 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use bytes::Bytes;
+use serde::Serialize;
+
 use crate::{
     broker::{Broker, SubscriberWrapper, WrappedBroker},
     client::{CallWrapper, Client, Options as ClientOptions, StreamWrapper},
@@ -283,6 +286,52 @@ impl Service {
         let subscriber = broker.subscribe(topic, handler).await?;
         self.server.advertise_subscriber(topic);
         Ok(subscriber)
+    }
+
+    /// Publishes a raw event through the service broker.
+    ///
+    /// Copies the context metadata and sets Go's `Content-Type`,
+    /// `Micro-Topic`, and `Micro-Id` headers.
+    ///
+    /// # Errors
+    /// Fails when no broker is configured or the broker rejects the publish.
+    pub async fn publish_raw(
+        &self,
+        context: &crate::context::Context,
+        topic: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<()> {
+        let broker = self
+            .broker
+            .as_ref()
+            .ok_or_else(|| Error::bad_request("go.micro.service", "service has no broker"))?;
+        let mut message = crate::broker::Message {
+            body,
+            ..crate::broker::Message::default()
+        };
+        for (key, value) in context.metadata().iter() {
+            message.header_set(key, value);
+        }
+        message.header_set("Content-Type", content_type);
+        message.header_set("Micro-Topic", topic);
+        message.header_set("Micro-Id", crate::util::unique_id(""));
+        broker.publish(topic, message).await
+    }
+
+    /// Publishes a JSON event through the service broker.
+    ///
+    /// # Errors
+    /// Fails on encoding, a missing broker, or a broker publish error.
+    pub async fn publish<T: Serialize + Sync>(
+        &self,
+        context: &crate::context::Context,
+        topic: &str,
+        payload: &T,
+    ) -> Result<()> {
+        let body = crate::codec::json::encode(payload)?;
+        self.publish_raw(context, topic, body, crate::codec::CONTENT_TYPE_JSON)
+            .await
     }
 
     /// Starts the server and registers with the registry.
@@ -768,6 +817,54 @@ mod tests {
             endpoint.metadata.get("subscriber").map(String::as_str),
             Some("true")
         );
+        subscriber.unsubscribe().await.expect("unsubscribe");
+    }
+
+    #[tokio::test]
+    async fn publish_sets_go_event_headers() {
+        let broker: Arc<dyn Broker> = Arc::new(crate::broker::memory::MemoryBroker::new());
+        let service = Service::builder()
+            .name("publisher")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::clone(&broker))
+            .build()
+            .expect("service");
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let received = Arc::clone(&captured);
+        let subscriber = service
+            .subscribe(
+                "events",
+                crate::broker::handler(move |event| {
+                    let received = Arc::clone(&received);
+                    async move {
+                        *received.lock() = Some(event.message);
+                    }
+                }),
+            )
+            .await
+            .expect("subscribe");
+
+        let mut context = crate::context::Context::new("publisher-context");
+        context.set_value("X-Test", "yes");
+        service
+            .publish(&context, "events", &serde_json::json!({"ok": true}))
+            .await
+            .expect("publish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let message = captured.lock().clone().expect("published message");
+        assert_eq!(message.header_get("Content-Type"), Some("application/json"));
+        assert_eq!(message.header_get("Micro-Topic"), Some("events"));
+        assert!(
+            message
+                .header_get("Micro-Id")
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert_eq!(message.header_get("X-Test"), Some("yes"));
+        let body: serde_json::Value = crate::codec::json::decode(&message.body).expect("json");
+        assert_eq!(body["ok"], true);
+
         subscriber.unsubscribe().await.expect("unsubscribe");
     }
 

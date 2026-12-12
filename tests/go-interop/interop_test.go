@@ -1151,12 +1151,10 @@ func testJSONHTTP1(t *testing.T) {
 		reg := newRegistry()
 		name := uniqueName("json-go")
 		_ = startGoServer(t, reg, name, &Greeter{})
-		output := runRust(t, []string{"call-json"}, rustEnvironment(name, "http1", map[string]string{
-			"INTEROP_ID": "rust-to-go-json",
-		}))
+		output := runRust(t, []string{"call-json"}, rustEnvironment(name, "http1", nil))
 		var response HelloResponse
 		decodeRustJSON(t, output, &response)
-		if response.Greeting != "hello go from go" || response.TraceID != "rust-to-go-json" {
+		if response.Greeting != "hello go from go" || response.TraceID == "" {
 			t.Fatalf("unexpected response: %#v", response)
 		}
 	})
@@ -1220,10 +1218,10 @@ func testProtobufHTTP1(t *testing.T) {
 		reg := newRegistry()
 		name := uniqueName("proto-go")
 		_ = startGoServer(t, reg, name, &Greeter{})
-		output := runRust(t, []string{"call-proto"}, rustEnvironment(name, "http1", map[string]string{"INTEROP_ID": "rust-to-go-proto"}))
+		output := runRust(t, []string{"call-proto"}, rustEnvironment(name, "http1", nil))
 		var response HelloResponse
 		decodeRustJSON(t, output, &response)
-		if response.Greeting != "hello go from go" || response.TraceID != "rust-to-go-proto" {
+		if response.Greeting != "hello go from go" || response.TraceID == "" {
 			t.Fatalf("unexpected protobuf response: %#v", response)
 		}
 	})
