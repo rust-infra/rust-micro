@@ -69,6 +69,80 @@ async fn consul_registry_roundtrip() {
     registry.deregister(service).await.expect("deregister");
 }
 
+#[cfg(feature = "consul")]
+#[tokio::test]
+async fn consul_warning_nodes_are_discovered() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::Registry;
+    use micro_plugins::consul::ConsulRegistry;
+
+    let registry = ConsulRegistry::new(&[env_or("MICRO_CONSUL_URL", "http://127.0.0.1:8500")]);
+    let base = registry.base().to_owned();
+    let name = format!("plugin-consul-health-{}", std::process::id());
+    let id = format!("{name}-node");
+    let client = reqwest::Client::new();
+    client
+        .put(format!("{base}/v1/agent/service/register"))
+        .json(&serde_json::json!({
+            "Name": name,
+            "ID": id,
+            "Address": "127.0.0.1",
+            "Port": 19003,
+            "Check": {"TTL": "60s", "Status": "passing"},
+        }))
+        .send()
+        .await
+        .expect("register")
+        .error_for_status()
+        .expect("register status");
+
+    client
+        .put(format!("{base}/v1/agent/check/warn/service:{id}"))
+        .send()
+        .await
+        .expect("warn")
+        .error_for_status()
+        .expect("warn status");
+    let mut visible = false;
+    for _ in 0..20 {
+        if registry.get_service(&name).await.is_ok() {
+            visible = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(visible, "warning node must remain discoverable like Go");
+
+    client
+        .put(format!("{base}/v1/agent/check/fail/service:{id}"))
+        .send()
+        .await
+        .expect("fail")
+        .error_for_status()
+        .expect("fail status");
+    let mut removed = false;
+    for _ in 0..20 {
+        match registry.get_service(&name).await {
+            Err(err) if err.code == 404 => {
+                removed = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(removed, "critical node must be hidden like Go");
+
+    client
+        .put(format!("{base}/v1/agent/service/deregister/{id}"))
+        .send()
+        .await
+        .expect("deregister")
+        .error_for_status()
+        .expect("deregister status");
+}
+
 #[cfg(feature = "etcd")]
 #[tokio::test]
 async fn etcd_registry_roundtrip() {

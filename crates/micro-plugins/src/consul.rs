@@ -80,9 +80,9 @@ impl ConsulRegistry {
         name: &str,
         index: Option<u64>,
     ) -> Result<(Vec<HealthEntry>, u64)> {
-        let mut url = format!("{}/v1/health/service/{name}?passing=true", self.base);
+        let mut url = format!("{}/v1/health/service/{name}", self.base);
         if let Some(index) = index {
-            url.push_str(&format!("&index={index}&wait=30s"));
+            url.push_str(&format!("?index={index}&wait=30s"));
         }
         let response = self
             .client
@@ -105,9 +105,10 @@ impl ConsulRegistry {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        let entries = response.json().await.map_err(|err| {
+        let mut entries: Vec<HealthEntry> = response.json().await.map_err(|err| {
             Error::service_unavailable("go.micro.registry.consul", err.to_string())
         })?;
+        entries.retain(|entry| !entry.is_critical());
         Ok((entries, next_index))
     }
 
@@ -135,6 +136,20 @@ impl ConsulRegistry {
 struct HealthEntry {
     #[serde(rename = "Service")]
     service: ConsulService,
+    #[serde(rename = "Checks", default, deserialize_with = "null_default")]
+    checks: Vec<HealthCheck>,
+}
+
+impl HealthEntry {
+    fn is_critical(&self) -> bool {
+        self.checks.iter().any(|check| check.status == "critical")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthCheck {
+    #[serde(rename = "Status", default)]
+    status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -671,6 +686,26 @@ mod tests {
         );
         assert_eq!(services.len(), 1);
         assert!(services[""].version.is_empty());
+    }
+
+    #[test]
+    fn health_entries_keep_warning_and_drop_critical() {
+        let mut entries: Vec<HealthEntry> = serde_json::from_str(
+            r#"[
+                {"Service":{"ID":"passing"},"Checks":[{"Status":"passing"}]},
+                {"Service":{"ID":"warning"},"Checks":[{"Status":"warning"}]},
+                {"Service":{"ID":"critical"},"Checks":[{"Status":"passing"},{"Status":"critical"}]}
+            ]"#,
+        )
+        .expect("health entries");
+        entries.retain(|entry| !entry.is_critical());
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.service.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["passing", "warning"]
+        );
     }
 
     #[test]

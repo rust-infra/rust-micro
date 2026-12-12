@@ -36,7 +36,9 @@ default `Content-Type`. Consumer-group assignment and offset commits remain
 outside the v0.1 scope.
 
 Registry list coverage checks Go's driver-specific shape: Consul returns names
-only, while etcd returns full service records.
+only, while etcd returns full service records. Consul health coverage sets a
+registered TTL check to warning and then critical: warning nodes stay visible
+and critical nodes disappear, matching the Go plugin.
 
 ## Service addresses and port overrides
 
