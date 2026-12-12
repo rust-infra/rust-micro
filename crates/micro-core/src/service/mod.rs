@@ -757,8 +757,9 @@ mod tests {
         let endpoint = record
             .endpoints
             .iter()
-            .find(|endpoint| endpoint.name == "events")
+            .find(|endpoint| endpoint.metadata.get("topic").map(String::as_str) == Some("events"))
             .expect("subscriber endpoint");
+        assert_eq!(endpoint.name, "Func");
         assert_eq!(
             endpoint.metadata.get("topic").map(String::as_str),
             Some("events")

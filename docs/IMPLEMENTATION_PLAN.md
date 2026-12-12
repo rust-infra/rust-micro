@@ -71,7 +71,7 @@ rust-micro/
 │   │       ├── cmd/            # CLI Flag & MICRO_* 环境变量解析与动态插件注册表
 │   │       ├── codec/          # Message 帧与 json/proto/jsonrpc/protorpc/bytes/grpc 编解码
 │   │       ├── config/         # 多源动态合并配置 (file/env/flag/memory) + 热重载 Watcher
-│   │       ├── debug/          # Debug.Health / Debug.Stats 内置端点与链路追踪元数据
+│   │       ├── debug/          # Debug.Health / Stats / Trace / Log / MessageBus 内置端点与 trace ring buffer
 │   │       ├── errors/         # 兼容 go-micro 的结构化 JSON 错误 (id/code/detail/status)
 │   │       ├── events/         # 持久化事件流 Publish/Consume + memory/file 实现
 │   │       ├── logger/         # 对齐 go-micro Logger 分级接口并桥接 Rust tracing
@@ -149,8 +149,10 @@ rust-micro/
 ### 3.4 内置调试端点 (`Debug.*`)
 每个 `Server` 启动时挂载内置调试处理器：
 - `Debug.Health`：返回 `status=ok`，支持 JSON 与 Protobuf。
-- `Debug.Stats`：返回当前服务、节点、uptime、endpoint 列表、transport 和 log level；不包含请求计数、内存和活跃连接指标。
-- `Debug.Trace`：返回当前请求的 ID、service、endpoint 和 metadata 快照；不是历史 span ring buffer。
+- `Debug.Stats`：Protobuf 返回 Go `StatsResponse` 的 timestamp/started/uptime/memory/threads/gc/requests/errors 字段；请求与错误计数来自 server，memory/threads/gc 目前为 0（Rust 无 Go runtime）。JSON 分支保留服务、节点、uptime、endpoint 列表、transport 和 log level。
+- `Debug.Trace`：Protobuf 返回 Go `TraceResponse`/`Span`，读取 server 的 256 条 inbound span ring buffer；span 名称是 `service.Endpoint`，按 Go tracer 规则生成 trace/span id，失败时带 `error` metadata。`Debug.*` 请求自身不记录 span。
+- `Debug.Log`：从 1024 条 tracing 日志 ring buffer 读取或流式推送 Go `Record`。
+- `Debug.MessageBus`：双向流，对每条 `BusMsg` 回复 `Request received!`。
 
 ---
 
@@ -228,11 +230,11 @@ async fn main() -> Result<()> {
 | **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
-| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace 基础端点 | 各协议 TLS、OpenTelemetry propagator、历史 trace store、完整请求/连接指标 |
+| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点与 inbound trace ring buffer | 各协议 TLS、OpenTelemetry propagator、outbound client span、真实 memory/threads/gc 指标 |
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
 | **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
 
-v0.1 的 `Debug.Trace` 是当前请求 metadata 快照；`Debug.Stats` 暴露 uptime、endpoint 和配置字段，不声称提供 trace ring buffer、内存或连接计数。
+`Debug.Trace` 按 Go 默认 tracer 的语义维护 256 条 inbound span；`Debug.Stats` 提供请求/错误计数，但 memory/threads/gc 仍为 0。
 
 ---
 

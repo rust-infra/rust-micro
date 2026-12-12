@@ -1,17 +1,19 @@
 //! Built-in `Debug.*` endpoints, compatible with `micro health` / `micro stats`.
 
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use serde::Serialize;
 
 use crate::{
     context::Context,
     errors::Result,
-    server::{HandlerFunc, Server},
+    server::{HandlerFunc, Server, Stream, StreamHandler},
 };
 
 /// Health payload.
@@ -151,6 +153,131 @@ pub fn register(server: &Server) {
             }
         },
     )));
+
+    let _ = server.handle_stream(Arc::new(LogHandler));
+    let _ = server.handle_stream(Arc::new(MessageBusHandler));
+}
+
+struct LogHandler;
+
+#[async_trait]
+impl StreamHandler for LogHandler {
+    fn endpoint(&self) -> &str {
+        "Debug.Log"
+    }
+
+    async fn handle(&self, stream: &mut Stream) -> Result<()> {
+        let proto = is_proto(stream.context());
+        let request = stream.request_raw().unwrap_or_default();
+        let (since, count, live) = log_request(&request, proto);
+
+        if live {
+            let mut receiver = crate::debug_log::subscribe();
+            for record in crate::debug_log::backlog() {
+                send_log_record(stream, proto, record).await?;
+            }
+            loop {
+                tokio::select! {
+                    received = receiver.recv() => match received {
+                        Ok(record) => send_log_record(stream, proto, record).await?,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
+                    incoming = stream.recv_raw() => match incoming {
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    },
+                }
+            }
+            return Ok(());
+        }
+
+        for record in crate::debug_log::read(since, count) {
+            send_log_record(stream, proto, record).await?;
+        }
+        Ok(())
+    }
+}
+
+fn log_request(body: &Bytes, proto: bool) -> (i64, i64, bool) {
+    if proto {
+        let request = crate::codec::proto::decode::<ProtoLogRequest>(body).unwrap_or_default();
+        return (request.since, request.count, request.stream);
+    }
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    (
+        request
+            .get("since")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        request
+            .get("count")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        request
+            .get("stream")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
+async fn send_log_record(
+    stream: &mut Stream,
+    proto: bool,
+    record: crate::debug_log::Record,
+) -> Result<()> {
+    if proto {
+        return stream
+            .send_proto(&ProtoRecord {
+                timestamp: record.timestamp,
+                metadata: record.metadata,
+                message: record.message,
+            })
+            .await;
+    }
+    stream
+        .send(&serde_json::json!({
+            "timestamp": record.timestamp,
+            "metadata": record.metadata,
+            "message": record.message,
+        }))
+        .await
+}
+
+struct MessageBusHandler;
+
+#[async_trait]
+impl StreamHandler for MessageBusHandler {
+    fn endpoint(&self) -> &str {
+        "Debug.MessageBus"
+    }
+
+    async fn handle(&self, stream: &mut Stream) -> Result<()> {
+        let proto = is_proto(stream.context());
+        if stream.request_raw().is_some() {
+            send_bus_reply(stream, proto).await?;
+        }
+        loop {
+            match stream.recv_raw().await {
+                Ok(Some(_)) => send_bus_reply(stream, proto).await?,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn send_bus_reply(stream: &mut Stream, proto: bool) -> Result<()> {
+    if proto {
+        return stream
+            .send_proto(&ProtoBusMsg {
+                msg: "Request received!".to_owned(),
+            })
+            .await;
+    }
+    stream
+        .send(&serde_json::json!({"msg": "Request received!"}))
+        .await
 }
 
 fn is_proto(ctx: &Context) -> bool {
@@ -202,6 +329,34 @@ struct ProtoTraceRequest {
 struct ProtoTraceResponse {
     #[prost(message, repeated, tag = "1")]
     spans: Vec<ProtoSpan>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoLogRequest {
+    #[prost(string, tag = "1")]
+    service: String,
+    #[prost(bool, tag = "2")]
+    stream: bool,
+    #[prost(int64, tag = "3")]
+    count: i64,
+    #[prost(int64, tag = "4")]
+    since: i64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoRecord {
+    #[prost(int64, tag = "1")]
+    timestamp: i64,
+    #[prost(btree_map = "string, string", tag = "2")]
+    metadata: BTreeMap<String, String>,
+    #[prost(string, tag = "3")]
+    message: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoBusMsg {
+    #[prost(string, tag = "1")]
+    msg: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -283,6 +438,8 @@ mod tests {
         let mut frame = Message::default();
         frame.header_set("Micro-Endpoint", "Echo.Call");
         frame.header_set("Micro-Id", "trace-1");
+        frame.header_set("Micro-Trace-Id", "trace-1");
+        frame.header_set("Micro-Span-Id", "span-1");
         frame.body = Bytes::from_static(b"hi");
         socket.send(frame).await.expect("send");
         let _ = socket.recv().await.expect("recv");
@@ -311,8 +468,84 @@ mod tests {
             .expect("trace response");
         let trace = codec::proto::decode::<ProtoTraceResponse>(&trace).expect("decode trace");
         assert_eq!(trace.spans.len(), 1);
-        assert_eq!(trace.spans[0].name, "Echo.Call");
+        assert_eq!(trace.spans[0].name, "debug.Echo.Call");
         assert_eq!(trace.spans[0].trace, "trace-1");
+        assert_eq!(trace.spans[0].parent, "span-1");
+        assert!(trace.spans[0].id != "span-1");
+        assert!(trace.spans[0].metadata.is_empty());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn debug_log_returns_buffered_records() {
+        crate::debug_log::record_message("hello-log");
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..Options::new("debug-log")
+        }));
+        server.start().await.expect("start");
+
+        let mut socket = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Message::default();
+        frame.header_set("Micro-Endpoint", "Debug.Log");
+        frame.header_set("Micro-Id", "log-1");
+        frame.header_set("Micro-Stream", "log-1");
+        frame.header_set("Content-Type", codec::CONTENT_TYPE_PROTO);
+        frame.body = codec::proto::encode(&ProtoLogRequest::default()).expect("request");
+        socket.send(frame).await.expect("send");
+
+        let mut messages = Vec::new();
+        loop {
+            let response = socket.recv().await.expect("recv");
+            if response.header_get("Micro-Error") == Some(crate::server::EOS) {
+                break;
+            }
+            let record = codec::proto::decode::<ProtoRecord>(&response.body).expect("record");
+            messages.push(record.message);
+        }
+        assert!(messages.iter().any(|message| message == "hello-log"));
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn message_bus_replies_to_each_message() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..Options::new("debug-bus")
+        }));
+        server.start().await.expect("start");
+
+        let mut socket = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Message::default();
+        frame.header_set("Micro-Endpoint", "Debug.MessageBus");
+        frame.header_set("Micro-Id", "bus-1");
+        frame.header_set("Micro-Stream", "bus-1");
+        frame.header_set("Content-Type", codec::CONTENT_TYPE_PROTO);
+        frame.body = codec::proto::encode(&ProtoBusMsg {
+            msg: "ping".to_owned(),
+        })
+        .expect("request");
+        socket.send(frame).await.expect("send");
+
+        let response = socket.recv().await.expect("recv");
+        let reply = codec::proto::decode::<ProtoBusMsg>(&response.body).expect("reply");
+        assert_eq!(reply.msg, "Request received!");
 
         server.stop().await.expect("stop");
     }

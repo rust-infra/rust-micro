@@ -386,6 +386,79 @@ fn unix_nanos(time: SystemTime) -> u64 {
     })
 }
 
+/// Go's default tracer keeps the last 256 spans.
+const TRACE_BUFFER: usize = 256;
+
+/// Inbound span created the same way as Go's `TraceHandler`.
+struct InboundTrace {
+    trace: String,
+    span: String,
+    parent: String,
+    name: String,
+    started: u64,
+    instant: Instant,
+    metadata: BTreeMap<String, String>,
+}
+
+impl InboundTrace {
+    /// Starts a span and writes its ids into `context`, mirroring Go's
+    /// `trace.Start` plus `trace.ToContext`.
+    fn begin(frame: &Frame, context: &mut Context, service: &str, endpoint: &str) -> Option<Self> {
+        // Go's TraceHandler skips debug endpoints so Debug.Trace does not
+        // observe itself.
+        if endpoint.starts_with("Debug.") {
+            return None;
+        }
+
+        let trace_header = frame
+            .header_get("Micro-Trace-Id")
+            .filter(|value| !value.is_empty());
+        let span_header = frame
+            .header_get("Micro-Span-Id")
+            .filter(|value| !value.is_empty());
+        let micro_id = frame
+            .header_get("Micro-Id")
+            .filter(|value| !value.is_empty());
+
+        // Go only treats the request as part of an existing trace when the
+        // span id is present; the trace id falls back to Micro-Id.
+        let (trace, parent) = match (span_header, trace_header, micro_id) {
+            (Some(span), Some(trace), _) => (trace.to_owned(), span.to_owned()),
+            (Some(span), None, Some(id)) => (id.to_owned(), span.to_owned()),
+            _ => (crate::util::unique_id(""), String::new()),
+        };
+        let span = crate::util::unique_id("");
+        context.set_value("Micro-Trace-Id", &trace);
+        context.set_value("Micro-Span-Id", &span);
+
+        Some(Self {
+            trace,
+            span,
+            parent,
+            name: format!("{service}.{endpoint}"),
+            started: unix_nanos(SystemTime::now()),
+            instant: Instant::now(),
+            metadata: BTreeMap::new(),
+        })
+    }
+
+    fn finish(mut self, error: Option<&Error>) -> TraceSpan {
+        if let Some(error) = error {
+            self.metadata.insert("error".to_owned(), error.to_json());
+        }
+        TraceSpan {
+            trace: self.trace,
+            id: self.span,
+            parent: self.parent,
+            name: self.name,
+            started: self.started,
+            duration: self.instant.elapsed().as_nanos() as u64,
+            span_type: 0,
+            metadata: self.metadata,
+        }
+    }
+}
+
 impl ServerState {
     fn new() -> Self {
         Self {
@@ -408,7 +481,7 @@ impl ServerState {
     pub(crate) fn record(&self, span: TraceSpan) {
         let mut traces = self.traces.lock();
         traces.push_back(span);
-        while traces.len() > 1024 {
+        while traces.len() > TRACE_BUFFER {
             traces.pop_front();
         }
     }
@@ -568,8 +641,11 @@ impl Server {
 
     /// Advertises a broker subscriber endpoint in the registry record.
     pub fn advertise_subscriber(&self, topic: &str) {
+        // Go names function subscribers `Func`; method subscribers use
+        // `Type.Method`. Rust subscriptions are closures, so the function
+        // shape is the matching one.
         let endpoint = registry::Endpoint {
-            name: topic.to_owned(),
+            name: "Func".to_owned(),
             metadata: BTreeMap::from([
                 ("topic".to_owned(), topic.to_owned()),
                 ("subscriber".to_owned(), "true".to_owned()),
@@ -997,19 +1073,6 @@ async fn serve_stream(
         .header_get("Content-Type")
         .unwrap_or(CONTENT_TYPE_JSON)
         .to_owned();
-    let trace_id = request_header(&frame, "Micro-Trace-Id")
-        .unwrap_or(&request_id)
-        .to_owned();
-    let span_id = request_header(&frame, "Micro-Span-Id")
-        .unwrap_or(&request_id)
-        .to_owned();
-    let parent = request_header(&frame, "Micro-Parent-Span-Id")
-        .unwrap_or_default()
-        .to_owned();
-    let trace_metadata = context.metadata().to_map();
-    let trace_name = endpoint.clone();
-    let trace_started = unix_nanos(SystemTime::now());
-    let trace_instant = Instant::now();
     state.request();
 
     let handler = stream_handlers.read().get(&endpoint).cloned();
@@ -1038,16 +1101,6 @@ async fn serve_stream(
     if result.is_err() {
         state.error();
     }
-    state.record(TraceSpan {
-        trace: trace_id,
-        id: span_id,
-        parent,
-        name: trace_name,
-        started: trace_started,
-        duration: trace_instant.elapsed().as_nanos() as u64,
-        span_type: 0,
-        metadata: trace_metadata,
-    });
     if let Err(err) = result {
         tracing::warn!(
             micro.service = %stream.service,
@@ -1129,17 +1182,6 @@ async fn dispatch(
     let request_id = request_header(&frame, "Micro-Id")
         .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
     state.request();
-    let trace_id = request_header(&frame, "Micro-Trace-Id")
-        .unwrap_or(&request_id)
-        .to_owned();
-    let span_id = request_header(&frame, "Micro-Span-Id")
-        .unwrap_or(&request_id)
-        .to_owned();
-    let parent = request_header(&frame, "Micro-Parent-Span-Id")
-        .unwrap_or_default()
-        .to_owned();
-    let trace_started = unix_nanos(SystemTime::now());
-    let trace_instant = Instant::now();
 
     let handler = handlers.read().get(&endpoint).cloned();
     let Some(handler) = handler else {
@@ -1147,8 +1189,8 @@ async fn dispatch(
         return error_frame(&request_id, &endpoint, err);
     };
 
-    let ctx = context_from_frame(&frame, &request_id, local, remote);
-    let trace_metadata = ctx.metadata().to_map();
+    let mut ctx = context_from_frame(&frame, &request_id, local, remote);
+    let trace = InboundTrace::begin(&frame, &mut ctx, service, &endpoint);
 
     let span = tracing::info_span!(
         "rpc.call",
@@ -1169,16 +1211,9 @@ async fn dispatch(
     if result.is_err() {
         state.error();
     }
-    state.record(TraceSpan {
-        trace: trace_id,
-        id: span_id,
-        parent,
-        name: endpoint.clone(),
-        started: trace_started,
-        duration: trace_instant.elapsed().as_nanos() as u64,
-        span_type: 0,
-        metadata: trace_metadata,
-    });
+    if let Some(trace) = trace {
+        state.record(trace.finish(result.as_ref().err()));
+    }
 
     let mut response = Frame::default();
     set_response_header(&mut response, "Micro-Id", &request_id);
@@ -1584,6 +1619,110 @@ mod tests {
         server.register().await.expect("register");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(deregisters.load(Ordering::SeqCst) >= 1);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn inbound_trace_matches_go_tracer() {
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::new(MemoryRegistry::new()),
+            ..Options::new("traced")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |ctx, _body| async move {
+                    crate::codec::json::encode(&(
+                        ctx.value("Micro-Trace-Id").unwrap_or_default().to_owned(),
+                        ctx.value("Micro-Span-Id").unwrap_or_default().to_owned(),
+                    ))
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Endpoint", "Echo.Call");
+        frame.header_set("Micro-Id", "req-1");
+        frame.header_set("Micro-Trace-Id", "trace-1");
+        frame.header_set("Micro-Span-Id", "span-1");
+        client.send(frame).await.expect("send");
+        let response = client.recv().await.expect("recv");
+        let (trace, span): (String, String) =
+            crate::codec::json::decode(&response.body).expect("decode");
+        assert_eq!(trace, "trace-1");
+        assert_ne!(span, "span-1");
+        assert!(!span.is_empty());
+
+        let spans = server.state.spans("trace-1");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "traced.Echo.Call");
+        assert_eq!(spans[0].parent, "span-1");
+        assert_eq!(spans[0].id, span);
+        assert!(spans[0].metadata.is_empty());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn failed_handlers_record_the_error_on_the_span() {
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::new(MemoryRegistry::new()),
+            ..Options::new("failing")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, _body| async move { Err(Error::forbidden("test", "denied")) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Endpoint", "Echo.Call");
+        frame.header_set("Micro-Id", "req-2");
+        client.send(frame).await.expect("send");
+        let _ = client.recv().await.expect("recv");
+
+        let spans = server.state.spans("");
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].trace.is_empty());
+        let expected = Error::forbidden("test", "denied").to_json();
+        assert_eq!(
+            spans[0].metadata.get("error").map(String::as_str),
+            Some(expected.as_str())
+        );
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn debug_endpoints_are_not_traced() {
+        let (server, _, transport) = echo_server().await;
+        let mut client = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut frame = Frame::default();
+        frame.header_set("Micro-Endpoint", "Debug.Stats");
+        frame.header_set("Content-Type", crate::codec::CONTENT_TYPE_PROTO);
+        client.send(frame).await.expect("send");
+        let _ = client.recv().await.expect("recv");
+        assert!(server.state.spans("").is_empty());
         server.stop().await.expect("stop");
     }
 }

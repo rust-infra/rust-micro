@@ -102,16 +102,19 @@ pub fn init(options: Options) -> Result<bool> {
         Format::Pretty => tracing_subscriber::registry()
             .with(filter)
             .with(tracing_subscriber::fmt::layer().pretty().with_ansi(ansi))
+            .with(crate::debug_log::layer())
             .try_init()
             .is_ok(),
         Format::Compact => tracing_subscriber::registry()
             .with(filter)
             .with(tracing_subscriber::fmt::layer().compact().with_ansi(ansi))
+            .with(crate::debug_log::layer())
             .try_init()
             .is_ok(),
         Format::Json => tracing_subscriber::registry()
             .with(filter)
             .with(tracing_subscriber::fmt::layer().json().with_ansi(false))
+            .with(crate::debug_log::layer())
             .try_init()
             .is_ok(),
     };

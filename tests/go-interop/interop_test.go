@@ -935,6 +935,8 @@ func TestM1Interop(t *testing.T) {
 	t.Run("DebugHealth", testDebugHealth)
 	t.Run("DebugStats", testDebugStats)
 	t.Run("DebugTrace", testDebugTrace)
+	t.Run("DebugLog", testDebugLog)
+	t.Run("DebugMessageBus", testDebugMessageBus)
 	t.Run("JSON_HTTP1", testJSONHTTP1)
 	t.Run("Headers", testHeaderParity)
 	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
@@ -1041,6 +1043,7 @@ func testDebugTrace(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 		defer cancel()
 		ctx = metadata.Set(ctx, "Micro-Trace-Id", "trace-go-rust")
+		ctx = metadata.Set(ctx, "Micro-Span-Id", "parent-go-rust")
 		wire := goClient(reg, false)
 		helloRequest := wire.NewRequest(name, "Greeter.Hello", &HelloRequest{Name: "go"}, client.WithContentType(jsonContentType))
 		if err := wire.Call(ctx, helloRequest, new(HelloResponse)); err != nil {
@@ -1053,12 +1056,63 @@ func testDebugTrace(t *testing.T) {
 		}
 		found := false
 		for _, span := range response.Spans {
-			if span.Trace == "trace-go-rust" && span.Name == "Greeter.Hello" {
+			if span.Trace == "trace-go-rust" && span.Name == name+".Greeter.Hello" && span.Parent == "parent-go-rust" {
 				found = true
 			}
 		}
 		if !found {
-			t.Fatalf("Debug.Trace spans missing Greeter.Hello: %#v", response.Spans)
+			t.Fatalf("Debug.Trace spans missing %s.Greeter.Hello: %#v", name, response.Spans)
+		}
+	})
+}
+
+func testDebugLog(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("log-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", map[string]string{
+			"MICRO_LOG_LEVEL": "debug",
+		}), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		stream, err := debugproto.NewDebugService(name, wire).Log(ctx, &debugproto.LogRequest{Count: 5})
+		if err != nil {
+			t.Fatalf("Debug.Log open failed: %v", err)
+		}
+		defer stream.Close()
+		record, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("Debug.Log recv failed: %v", err)
+		}
+		if record.Message == "" {
+			t.Fatalf("Debug.Log returned an empty record: %#v", record)
+		}
+	})
+}
+
+func testDebugMessageBus(t *testing.T) {
+	t.Run("GoToRust", func(t *testing.T) {
+		reg := newRegistry()
+		name := uniqueName("bus-rust")
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		wire := goClient(reg, false)
+		stream, err := debugproto.NewDebugService(name, wire).MessageBus(ctx)
+		if err != nil {
+			t.Fatalf("Debug.MessageBus open failed: %v", err)
+		}
+		defer stream.Close()
+		if err := stream.Send(&debugproto.BusMsg{Msg: "ping"}); err != nil {
+			t.Fatalf("Debug.MessageBus send failed: %v", err)
+		}
+		reply, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("Debug.MessageBus recv failed: %v", err)
+		}
+		if reply.Msg != "Request received!" {
+			t.Fatalf("Debug.MessageBus reply = %q", reply.Msg)
 		}
 	})
 }
