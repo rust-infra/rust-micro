@@ -338,11 +338,11 @@ fn apply_request_headers(
     include_stream: bool,
 ) {
     for (key, value) in context.metadata().iter() {
-        // Go drops the pub/sub topic when RPC metadata is copied from a
-        // subscriber context. A unary call must not inherit Micro-Stream from
-        // a stream handler's context, or the peer treats it as a stream.
-        if key.eq_ignore_ascii_case("Micro-Topic")
-            || (!include_stream && key.eq_ignore_ascii_case("Micro-Stream"))
+        // Go drops the pub/sub topic for unary calls only. A unary call must
+        // not inherit Micro-Stream from a stream handler's context, or the peer
+        // treats it as a stream. Stream opens copy the full metadata.
+        if !include_stream
+            && (key.eq_ignore_ascii_case("Micro-Topic") || key.eq_ignore_ascii_case("Micro-Stream"))
         {
             continue;
         }
@@ -732,6 +732,17 @@ impl Client {
         let connection_timeout = self.connection_timeout();
         let stream_timeout =
             (!self.options.stream_timeout.is_zero()).then_some(self.options.stream_timeout);
+        // Go disables stream retries only when the proxy environment is set,
+        // not when the caller supplies fixed addresses.
+        let retries = if env_proxy_configured(
+            std::env::var("MICRO_PROXY").ok().as_deref(),
+            std::env::var("MICRO_NETWORK").ok().as_deref(),
+            std::env::var("MICRO_NETWORK_ADDRESS").ok().as_deref(),
+        ) {
+            0
+        } else {
+            self.options.retries
+        };
         let mut attempt = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -775,14 +786,14 @@ impl Client {
             .await;
             match opened {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(err)) if err.code == 408 && attempt < self.options.retries => {
+                Ok(Err(err)) if err.code == 408 && attempt < retries => {
                     attempt += 1;
                     tracing::warn!(code = err.code, attempt, "retrying stream open");
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
                     let err = self.timeout_error(ctx, service, endpoint);
-                    if attempt < self.options.retries {
+                    if attempt < retries {
                         attempt += 1;
                         tracing::warn!(code = err.code, attempt, "retrying stream open");
                     } else {
@@ -808,7 +819,7 @@ impl Client {
             frame.header_set("Connection", "close");
         }
 
-        let mut socket = self.acquire_socket(&node.address).await?;
+        let (mut socket, created) = self.acquire_socket(&node.address).await?;
         let exchange = async {
             socket.send(frame).await?;
             socket.recv().await
@@ -817,7 +828,8 @@ impl Client {
         let response = match exchange.await {
             Ok(response) => response,
             Err(err) => {
-                self.release_socket(&node.address, socket, false).await;
+                self.release_socket(&node.address, socket, created, false)
+                    .await;
                 return Err(err);
             }
         };
@@ -831,19 +843,27 @@ impl Client {
             self.selector.mark(&node, true).await;
             Ok(response.body)
         };
-        self.release_socket(&node.address, socket, result.is_ok())
+        self.release_socket(&node.address, socket, created, result.is_ok())
             .await;
         result
     }
 
     /// Takes an idle connection or dials a new one.
-    async fn acquire_socket(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+    ///
+    /// The creation timestamp travels with the socket, matching Go's pool TTL,
+    /// which is measured from when the connection was opened.
+    async fn acquire_socket(
+        &self,
+        address: &str,
+    ) -> Result<(Box<dyn crate::transport::Socket>, Instant)> {
         loop {
             let expired = {
                 let mut pool = self.pool.lock().await;
                 let ttl = pool.ttl;
                 match pool.idle.get_mut(address).and_then(Vec::pop) {
-                    Some(idle) if idle.created.elapsed() <= ttl => return Ok(idle.socket),
+                    Some(idle) if idle.created.elapsed() <= ttl => {
+                        return Ok((idle.socket, idle.created));
+                    }
                     Some(idle) => Some(idle.socket),
                     None => None,
                 }
@@ -853,7 +873,8 @@ impl Client {
                 None => break,
             }
         }
-        self.dial_socket(address).await
+        let socket = self.dial_socket(address).await?;
+        Ok((socket, Instant::now()))
     }
 
     /// Returns a connection to the pool, or closes it like Go's `Release`.
@@ -861,6 +882,7 @@ impl Client {
         &self,
         address: &str,
         socket: Box<dyn crate::transport::Socket>,
+        created: Instant,
         ok: bool,
     ) {
         if !ok || self.options.conn_close || !socket.reusable() {
@@ -880,10 +902,7 @@ impl Client {
         pool.idle
             .entry(address.to_owned())
             .or_default()
-            .push(IdleSocket {
-                socket,
-                created: Instant::now(),
-            });
+            .push(IdleSocket { socket, created });
     }
 
     async fn close_socket(&self, mut socket: Box<dyn crate::transport::Socket>) {
@@ -1035,6 +1054,18 @@ impl StreamOpener for WrappedStreamOpener {
             .open(ctx, service, endpoint, body, content_type)
             .await
     }
+}
+
+/// Whether Go's proxy environment is configured for this call.
+fn env_proxy_configured(
+    proxy: Option<&str>,
+    network: Option<&str>,
+    network_address: Option<&str>,
+) -> bool {
+    [proxy, network, network_address]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
 }
 
 /// Go's `net.Proxy` service/address rewrite.
@@ -1681,6 +1712,15 @@ mod tests {
     }
 
     #[test]
+    fn stream_retries_are_disabled_only_by_proxy_environment() {
+        assert!(!env_proxy_configured(None, None, None));
+        assert!(!env_proxy_configured(Some(""), Some(""), Some("")));
+        assert!(env_proxy_configured(Some("go.micro.proxy"), None, None));
+        assert!(env_proxy_configured(None, Some("go.micro.network"), None));
+        assert!(env_proxy_configured(None, None, Some("127.0.0.1:9000")));
+    }
+
+    #[test]
     fn request_frames_follow_go_header_rules() {
         let mut context = Context::new("42");
         context.set_value("Micro-Topic", "orders");
@@ -1719,6 +1759,7 @@ mod tests {
             None,
         );
         assert_eq!(stream.header_get("Micro-Stream"), Some("42"));
+        assert_eq!(stream.header_get("Micro-Topic"), Some("orders"));
         assert_eq!(stream.header_get("Accept"), Some(CONTENT_TYPE_JSON));
         assert_eq!(stream.header_get("Timeout"), None);
 
@@ -1877,6 +1918,53 @@ mod tests {
             .expect_err("500 is not retried");
         assert_eq!(err.code, 500);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn fixed_address_streams_retry_without_proxy_environment() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let server_transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&server_transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("echo")
+        }));
+        server
+            .handle_stream(Arc::new(EchoStream))
+            .expect("stream handler");
+        server.start().await.expect("start");
+        let address = server.address().expect("bound");
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::new(FlakyTransport {
+                inner: server_transport,
+                dials: Arc::clone(&dials),
+            }) as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            address: vec![address],
+            retries: 1,
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let mut stream = client
+            .stream_raw(
+                &Context::new("fixed-stream"),
+                "echo",
+                "Echo.Stream",
+                Bytes::from_static(br#"{"seq":0}"#),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("fixed-address stream retries");
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        stream.close().await.expect("close");
         server.stop().await.expect("stop");
     }
 

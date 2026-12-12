@@ -303,6 +303,16 @@ fn expand(
         } else {
             quote! { instance.#function(request).await? }
         };
+        let response_schema = method.response.as_ref().map_or_else(
+            || quote! { ::core::option::Option::None },
+            |response| {
+                quote! {
+                    ::core::option::Option::Some(
+                        ::rust_micro::registry::schema_value_of::<#response>()
+                    )
+                }
+            },
+        );
 
         quote! {
             /// Generated handler; not part of the public API surface.
@@ -314,6 +324,17 @@ fn expand(
             impl ::rust_micro::server::Handler for #handler_type {
                 fn endpoint(&self) -> &str {
                     #endpoint
+                }
+
+                fn registry_endpoint(&self) -> ::rust_micro::registry::Endpoint {
+                    ::rust_micro::registry::Endpoint {
+                        name: #endpoint.to_owned(),
+                        request: ::core::option::Option::Some(
+                            ::rust_micro::registry::schema_value_of::<#request>()
+                        ),
+                        response: #response_schema,
+                        metadata: ::std::collections::BTreeMap::new(),
+                    }
                 }
 
                 async fn handle(

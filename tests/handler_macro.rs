@@ -288,6 +288,23 @@ fn macro_exposes_endpoint_schemas() {
             "missing response field {field}"
         );
     }
+
+    let handler = Greeter::handlers()
+        .into_iter()
+        .find(|handler| handler.endpoint() == "Greeter.Hello")
+        .expect("hello handler");
+    let advertised = handler.registry_endpoint();
+    assert_eq!(
+        advertised.request.as_ref().map(|value| value.name.as_str()),
+        Some("HelloRequest")
+    );
+    assert_eq!(
+        advertised
+            .response
+            .as_ref()
+            .map(|value| value.name.as_str()),
+        Some("HelloResponse")
+    );
 }
 
 #[test]

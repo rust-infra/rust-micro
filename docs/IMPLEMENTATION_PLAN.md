@@ -134,7 +134,7 @@ rust-micro/
 
 ### 3.3 `registry::Service` JSON Schema 与各注册中心存储规范
 1. **统一服务元数据结构**：
-   `Service { name, version, metadata, endpoints: Vec<Endpoint>, nodes: Vec<Node> }`，其中 `Node.metadata` 自动写入 `transport`、`broker`、`server`、`protocol`（如 `"mucp"` 或 `"grpc"`），供对端 Client 自动感知协议。
+   `Service { name, version, metadata, endpoints: Vec<Endpoint>, nodes: Vec<Node> }`，其中 `Node.metadata` 自动写入 `transport`、`broker`、`server`、`registry`、`protocol`；与 Go 一致，`server` 和 `protocol` 都是 `"mucp"`，供对端 Client 自动感知协议。
 2. **mDNS 零配置互通规范（极其关键）**：
    `go-micro` 的 mDNS 插件并不是直接存明文键值对，而是将 `mdnsTxt { service, version, endpoints, metadata }`：
    - **Step 1**: 序列化为 JSON 字节流；
