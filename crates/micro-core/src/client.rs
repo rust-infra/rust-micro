@@ -430,9 +430,10 @@ impl Client {
     }
 
     pub(crate) async fn select_node(&self, service: &str) -> Result<crate::registry::Node> {
-        if !self.options.address.is_empty() {
+        let (service, address) = self.target(service);
+        if !address.is_empty() {
             let index = self.next_address.fetch_add(1, Ordering::Relaxed);
-            let address = &self.options.address[index % self.options.address.len()];
+            let address = &address[index % address.len()];
             return Ok(crate::registry::Node {
                 address: address.clone(),
                 metadata: std::collections::BTreeMap::from([(
@@ -442,9 +443,20 @@ impl Client {
                 ..Default::default()
             });
         }
-        let services = self.registry.get_services(service).await?;
-        let record = merge_services(service, services);
+        let services = self.registry.get_services(&service).await?;
+        let record = merge_services(&service, services);
         self.selector.select(&record).await
+    }
+
+    /// Applies Go's `net.Proxy` environment rules to this call.
+    fn target(&self, service: &str) -> (String, Vec<String>) {
+        resolve_target(
+            service,
+            &self.options.address,
+            std::env::var("MICRO_PROXY").ok().as_deref(),
+            std::env::var("MICRO_NETWORK").ok().as_deref(),
+            std::env::var("MICRO_NETWORK_ADDRESS").ok().as_deref(),
+        )
     }
 
     pub(crate) async fn mark_node(&self, node: &crate::registry::Node, ok: bool) {
@@ -972,6 +984,39 @@ impl StreamOpener for WrappedStreamOpener {
     }
 }
 
+/// Go's `net.Proxy` service/address rewrite.
+fn resolve_target(
+    service: &str,
+    address: &[String],
+    proxy: Option<&str>,
+    network: Option<&str>,
+    network_address: Option<&str>,
+) -> (String, Vec<String>) {
+    let mut address = address.to_vec();
+    if let Some(proxy) = proxy.filter(|value| !value.is_empty()) {
+        if proxy == "service" {
+            return ("go.micro.proxy".to_owned(), Vec::new());
+        }
+        if proxy.contains(':') {
+            address = vec![proxy.to_owned()];
+        }
+        return (proxy.to_owned(), address);
+    }
+
+    let mut service = service.to_owned();
+    if let Some(network) = network.filter(|value| !value.is_empty()) {
+        service = if network == "service" {
+            "go.micro.network".to_owned()
+        } else {
+            network.to_owned()
+        };
+    }
+    if let Some(network_address) = network_address.filter(|value| !value.is_empty()) {
+        address = vec![network_address.to_owned()];
+    }
+    (service, address)
+}
+
 fn merge_services(name: &str, services: Vec<crate::registry::Service>) -> crate::registry::Service {
     let mut merged = crate::registry::Service {
         name: name.to_owned(),
@@ -1442,6 +1487,38 @@ mod tests {
         assert_eq!(go_backoff(1), Duration::from_millis(100));
         assert_eq!(go_backoff(2), Duration::from_millis(600));
         assert_eq!(go_backoff(14), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn proxy_environment_rewrites_like_go() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            resolve_target("greeter", &empty, Some("service"), None, None),
+            ("go.micro.proxy".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            resolve_target("greeter", &empty, Some("127.0.0.1:9000"), None, None),
+            (
+                "127.0.0.1:9000".to_owned(),
+                vec!["127.0.0.1:9000".to_owned()]
+            )
+        );
+        assert_eq!(
+            resolve_target("greeter", &empty, None, Some("service"), None),
+            ("go.micro.network".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            resolve_target("greeter", &empty, None, None, Some("10.0.0.1:8080")),
+            ("greeter".to_owned(), vec!["10.0.0.1:8080".to_owned()])
+        );
+        assert_eq!(
+            resolve_target("greeter", &["a".to_owned()], None, None, None),
+            ("greeter".to_owned(), vec!["a".to_owned()])
+        );
+        assert_eq!(
+            resolve_target("greeter", &["a".to_owned()], Some("service"), None, None),
+            ("go.micro.proxy".to_owned(), Vec::new())
+        );
     }
 
     #[test]
