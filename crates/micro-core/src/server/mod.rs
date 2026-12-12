@@ -445,6 +445,7 @@ pub struct Server {
     options: Arc<Options>,
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
     stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
+    subscriber_endpoints: Arc<RwLock<BTreeMap<String, registry::Endpoint>>>,
     listener: Mutex<Option<Box<dyn Listener>>>,
     bound: Arc<RwLock<Option<SocketAddr>>>,
     running: AtomicBool,
@@ -470,6 +471,7 @@ impl Server {
             options: Arc::new(options),
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
             stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
+            subscriber_endpoints: Arc::new(RwLock::new(BTreeMap::new())),
             listener: Mutex::new(None),
             bound: Arc::new(RwLock::new(None)),
             running: AtomicBool::new(false),
@@ -562,6 +564,21 @@ impl Server {
         handlers.insert(endpoint.clone(), handler);
         tracing::debug!(micro.endpoint = %endpoint, "stream handler registered");
         Ok(())
+    }
+
+    /// Advertises a broker subscriber endpoint in the registry record.
+    pub fn advertise_subscriber(&self, topic: &str) {
+        let endpoint = registry::Endpoint {
+            name: topic.to_owned(),
+            metadata: BTreeMap::from([
+                ("topic".to_owned(), topic.to_owned()),
+                ("subscriber".to_owned(), "true".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        self.subscriber_endpoints
+            .write()
+            .insert(topic.to_owned(), endpoint);
     }
 
     /// Registered endpoints.
@@ -709,6 +726,7 @@ impl Server {
             *self.bound.read(),
             &self.handlers,
             &self.stream_handlers,
+            &self.subscriber_endpoints,
         )
     }
 
@@ -780,6 +798,7 @@ impl Server {
         let options = Arc::clone(&self.options);
         let handlers = Arc::clone(&self.handlers);
         let stream_handlers = Arc::clone(&self.stream_handlers);
+        let subscribers = Arc::clone(&self.subscriber_endpoints);
         let bound = Arc::clone(&self.bound);
         *renewal = Some(tokio::spawn(tracing::Instrument::instrument(
             async move {
@@ -801,6 +820,7 @@ impl Server {
                                         *bound.read(),
                                         &handlers,
                                         &stream_handlers,
+                                        &subscribers,
                                     );
                                     if let Err(err) = options.registry.deregister(record).await {
                                         tracing::warn!(error = %err, "deregister after failed register check failed");
@@ -814,6 +834,7 @@ impl Server {
                                 *bound.read(),
                                 &handlers,
                                 &stream_handlers,
+                                &subscribers,
                             );
                             let renew = registry::RegisterOptions {
                                 ttl: options.register_ttl.as_secs(),
@@ -837,6 +858,7 @@ fn build_service_record(
     bound: Option<SocketAddr>,
     handlers: &RwLock<BTreeMap<String, Arc<dyn Handler>>>,
     stream_handlers: &RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>,
+    subscribers: &RwLock<BTreeMap<String, registry::Endpoint>>,
 ) -> registry::Service {
     let address = if options.advertise.is_empty() {
         bound.map(|addr| addr.to_string()).unwrap_or_default()
@@ -861,6 +883,7 @@ fn build_service_record(
                 ..registry::Endpoint::default()
             }),
     );
+    endpoints.extend(subscribers.read().values().cloned());
     endpoints.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut node_metadata = options.metadata.clone();

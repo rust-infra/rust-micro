@@ -267,6 +267,24 @@ impl Service {
         self.server.handle_stream(handler)
     }
 
+    /// Subscribes to a broker topic and advertises the subscriber endpoint.
+    ///
+    /// # Errors
+    /// Fails when no broker is configured or the broker rejects the subscription.
+    pub async fn subscribe(
+        &self,
+        topic: &str,
+        handler: crate::broker::Handler,
+    ) -> Result<Box<dyn crate::broker::Subscriber>> {
+        let broker = self
+            .broker
+            .as_ref()
+            .ok_or_else(|| Error::bad_request("go.micro.service", "service has no broker"))?;
+        let subscriber = broker.subscribe(topic, handler).await?;
+        self.server.advertise_subscriber(topic);
+        Ok(subscriber)
+    }
+
     /// Starts the server and registers with the registry.
     ///
     /// # Errors
@@ -721,6 +739,35 @@ mod tests {
             .expect_err("unknown broker must not be ignored");
         assert_eq!(error.code, 400);
         assert!(error.detail.contains("unknown broker"));
+    }
+
+    #[tokio::test]
+    async fn subscribe_advertises_the_subscriber_endpoint() {
+        let service = Service::builder()
+            .name("subscriber-endpoint")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .build()
+            .expect("service");
+        let subscriber = service
+            .subscribe("events", crate::broker::handler(|_event| async move {}))
+            .await
+            .expect("subscribe");
+        let record = service.server().service_record();
+        let endpoint = record
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == "events")
+            .expect("subscriber endpoint");
+        assert_eq!(
+            endpoint.metadata.get("topic").map(String::as_str),
+            Some("events")
+        );
+        assert_eq!(
+            endpoint.metadata.get("subscriber").map(String::as_str),
+            Some("true")
+        );
+        subscriber.unsubscribe().await.expect("unsubscribe");
     }
 
     #[tokio::test]
