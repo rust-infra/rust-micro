@@ -72,6 +72,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 names, endpoint names, protobuf input/output types, and streaming flags, which
 is useful for agent tooling and contract checks.
 
+## Generate Without `build.rs`
+
+The `micro` CLI wraps the same generator for checked-in or explicitly
+regenerated output:
+
+```bash
+micro generate proto/greeter.proto \
+  --out-dir src/generated \
+  --service-dir src/services \
+  --json
+```
+
+`--include <dir>` is repeatable. If no include path is given, the parent
+directories of the input protos are used. The default output directory is
+`src/generated`; service scaffolds default to `src/services`. CLI output uses
+paths relative to the generated files, so it does not require `OUT_DIR`:
+
+```text
+src/
+├── generated/
+│   ├── _prost.rs
+│   ├── demo.v1.rs
+│   ├── rust_micro.rs
+│   └── rust_micro.json   # with --json
+└── services/
+    ├── greeter_service.rs
+    └── mod.rs
+```
+
+`greeter_service.rs` is an editable implementation skeleton for the proto
+service. Existing service files and `services/mod.rs` are never overwritten, so
+implementations survive regeneration. Each generated method returns a
+structured 500 error until you replace the stub.
+
+Wire the generated modules from `src/main.rs` or `src/lib.rs`:
+
+```rust
+mod generated {
+    include!("generated/rust_micro.rs");
+}
+mod services;
+```
+
+Register the generated scaffold without putting the implementation in
+`main.rs`:
+
+```rust
+use rust_micro::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let service = Service::builder().name("greeter").build()?;
+    services::register_greeter(service.server())?;
+    service.run().await
+}
+```
+
+Keep using `micro_build::Builder` in `build.rs` when generation should happen
+automatically during Cargo builds.
+
 ## src/main.rs
 
 ```rust

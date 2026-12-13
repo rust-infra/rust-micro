@@ -22,6 +22,7 @@ categories = ["asynchronous", "network-programming"]
 micro-core = { path = "crates/micro-core", version = "0.1.0" }
 micro-macros = { path = "crates/micro-macros", version = "0.1.0" }
 micro-plugins = { path = "crates/micro-plugins", version = "0.1.0" }
+micro-build = { path = "crates/micro-build", version = "0.1.0" }
 
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }

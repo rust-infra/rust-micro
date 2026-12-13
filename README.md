@@ -49,6 +49,7 @@ cargo run -p micro-cli -- stream greeter Greeter.Chat '{}'
 cargo run -p micro-cli -- services                 # registry listing
 cargo run -p micro-cli -- describe greeter --latest --json
 cargo run -p micro-cli -- describe greeter --version 1.0.0 --json
+cargo run -p micro-cli -- generate proto/greeter.proto --out-dir generated --service-dir services --json
 cargo run -p micro-cli -- plugins                  # driver availability
 cargo run -p micro-cli --features plugins -- plugins # compile external drivers into the CLI
 ```
@@ -81,7 +82,7 @@ cargo clippy -p rust-micro --all-features
 | [`rust-micro`](src/lib.rs) | facade, 1:1 module paths (`rust_micro::registry`, ...) |
 | [`micro-core`](crates/micro-core) | the kernel: core modules and built-in drivers |
 | [`micro-macros`](crates/micro-macros) | `#[handler]` / `#[service]` |
-| [`micro-build`](crates/micro-build) | `.proto` codegen for `build.rs` (prost + vendored protoc) |
+| [`micro-build`](crates/micro-build) | `.proto` codegen for `build.rs` and `micro generate` (prost + vendored protoc) |
 | [`micro-plugins`](crates/micro-plugins) | gRPC, etcd, Consul, NATS, Redis, RabbitMQ, Kafka, sqlx |
 | [`micro-cli`](crates/micro-cli) | the `micro` binary |
 | [`tests/go-interop`](tests/go-interop) | Go <-> Rust conformance harness |

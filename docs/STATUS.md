@@ -138,8 +138,12 @@ registry semantics, service groups, and the full Go/Rust matrix.
   resolving service names through the registry. `/api` is a JSON gateway
   envelope (`service`, `endpoint`, `body`/`error`) with JSON input validation,
   not a renamed `/rpc` call.
-* `micro` CLI: `services`, `describe`, `call`, `stream`, `health`, `plugins`,
-  `new`, `help`.
+* `micro` CLI: `services`, `describe`, `generate`, `call`, `stream`, `health`,
+  `plugins`, `new`, `help`.
+  `micro generate` wraps `micro-build` for `.proto` files, defaults to
+  `src/generated` plus `src/services` implementation scaffolds, and emits
+  relative includes plus an optional JSON descriptor. Existing service files
+  are never overwritten.
   `micro new` scaffolds a `#[service]` project using `service_builder()` and
   writes an `AGENTS.md` guide for coding agents.
   Global flags accept both `--flag=value` and `--flag value`.

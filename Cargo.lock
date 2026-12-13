@@ -2081,6 +2081,7 @@ name = "micro-cli"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "micro-build",
  "micro-core",
  "micro-plugins",
  "serde_json",

@@ -5,7 +5,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::{cmp::Ordering, process::ExitCode, sync::Arc};
+use std::{cmp::Ordering, path::PathBuf, process::ExitCode, sync::Arc};
 
 use micro_core::{
     client::Client,
@@ -34,6 +34,8 @@ COMMANDS:
                              Open a bidirectional stream and print messages
     health <service>         Call Debug.Health on a service
     plugins                  Show external driver availability
+    generate <proto>... [--include <dir>]... [--out-dir <dir>] [--service-dir <dir>] [--json]
+                             Generate Rust bindings and editable service scaffolds from .proto files
     new <name> [--dir <dir>] Scaffold a new service
     help                     Show this message
 
@@ -45,6 +47,9 @@ OPTIONS (global, also via MICRO_* env vars):
 
 const DESCRIBE_USAGE: &str =
     "usage: micro describe <service> [--version <version> | --latest] [--json]";
+const GENERATE_USAGE: &str = "usage: micro generate <proto>... [--include <dir>]... [--out-dir <dir>] [--service-dir <dir>] [--json]";
+const DEFAULT_GENERATE_OUT_DIR: &str = "src/generated";
+const DEFAULT_GENERATE_SERVICE_DIR: &str = "src/services";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -98,6 +103,7 @@ async fn run(arguments: &[String]) -> Result<()> {
         "call" => call(arguments).await,
         "stream" => stream(arguments).await,
         "health" => health(arguments).await,
+        "generate" => generate(arguments),
         "new" => new_service(arguments),
         other => Err(Error::bad_request(
             "go.micro.cli",
@@ -543,6 +549,126 @@ fn bytes_from(bytes: &[u8]) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(bytes)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GenerateOptions {
+    protos: Vec<PathBuf>,
+    includes: Vec<PathBuf>,
+    out_dir: PathBuf,
+    service_dir: PathBuf,
+    emit_json: bool,
+}
+
+fn generate(arguments: &[String]) -> Result<()> {
+    if arguments
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{GENERATE_USAGE}");
+        return Ok(());
+    }
+
+    let options = generate_options(arguments)?;
+    let mut builder = micro_build::Builder::new()
+        .out_dir(&options.out_dir)
+        .relative_includes(true)
+        .service_scaffolds(&options.service_dir)
+        .emit_json(options.emit_json);
+    for proto in &options.protos {
+        builder = builder.compile_proto(proto.clone());
+    }
+    for include in &options.includes {
+        builder = builder.include(include.clone());
+    }
+    builder.compile()?;
+
+    println!(
+        "generated {}",
+        options.out_dir.join("rust_micro.rs").display()
+    );
+    if options.emit_json {
+        println!(
+            "generated {}",
+            options.out_dir.join("rust_micro.json").display()
+        );
+    }
+    if options.service_dir.is_dir() {
+        println!("service scaffolds {}", options.service_dir.display());
+    }
+    Ok(())
+}
+
+fn generate_options(arguments: &[String]) -> Result<GenerateOptions> {
+    let mut options = GenerateOptions {
+        out_dir: PathBuf::from(DEFAULT_GENERATE_OUT_DIR),
+        service_dir: PathBuf::from(DEFAULT_GENERATE_SERVICE_DIR),
+        ..GenerateOptions::default()
+    };
+    let mut index = 1;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if let Some(value) = argument
+            .strip_prefix("--out-dir=")
+            .or_else(|| argument.strip_prefix("--out_dir="))
+        {
+            options.out_dir = PathBuf::from(value);
+        } else if let Some(value) = argument
+            .strip_prefix("--service-dir=")
+            .or_else(|| argument.strip_prefix("--service_dir="))
+        {
+            options.service_dir = PathBuf::from(value);
+        } else if let Some(value) = argument.strip_prefix("--include=") {
+            options.includes.push(PathBuf::from(value));
+        } else {
+            match argument.as_str() {
+                "--out-dir" | "--out_dir" => {
+                    options.out_dir = PathBuf::from(next_flag_value(arguments, index, argument)?);
+                    index += 1;
+                }
+                "--service-dir" | "--service_dir" => {
+                    options.service_dir =
+                        PathBuf::from(next_flag_value(arguments, index, argument)?);
+                    index += 1;
+                }
+                "--include" => {
+                    options
+                        .includes
+                        .push(PathBuf::from(next_flag_value(arguments, index, argument)?));
+                    index += 1;
+                }
+                "--json" => options.emit_json = true,
+                other if other.starts_with("--") => {
+                    return Err(Error::bad_request(
+                        "go.micro.cli",
+                        format!("unknown generate flag {other}; {GENERATE_USAGE}"),
+                    ));
+                }
+                proto => options.protos.push(PathBuf::from(proto)),
+            }
+        }
+        index += 1;
+    }
+    if options.protos.is_empty() {
+        return Err(Error::bad_request(
+            "go.micro.cli",
+            format!("missing .proto input; {GENERATE_USAGE}"),
+        ));
+    }
+    Ok(options)
+}
+
+fn next_flag_value<'a>(arguments: &'a [String], index: usize, flag: &str) -> Result<&'a str> {
+    arguments
+        .get(index + 1)
+        .filter(|value| !value.starts_with("--"))
+        .map(String::as_str)
+        .ok_or_else(|| {
+            Error::bad_request(
+                "go.micro.cli",
+                format!("{flag} requires a value; {GENERATE_USAGE}"),
+            )
+        })
+}
+
 fn new_service(arguments: &[String]) -> Result<()> {
     let positional = positional(arguments);
     let Some(name) = positional.first() else {
@@ -735,6 +861,72 @@ mod tests {
                 .map(|value| value.as_str())
                 .collect::<Vec<_>>(),
             ["greeter", "Greeter.Hello", "{}"]
+        );
+    }
+
+    #[test]
+    fn generate_options_parse_inputs_includes_and_output() -> Result<()> {
+        let options = generate_options(&[
+            "generate".to_owned(),
+            "proto/greeter.proto".to_owned(),
+            "proto/common.proto".to_owned(),
+            "--include".to_owned(),
+            "proto".to_owned(),
+            "--include=third_party".to_owned(),
+            "--out-dir=generated".to_owned(),
+            "--service-dir=services".to_owned(),
+            "--json".to_owned(),
+        ])?;
+        assert_eq!(
+            options.protos,
+            vec![
+                PathBuf::from("proto/greeter.proto"),
+                PathBuf::from("proto/common.proto")
+            ]
+        );
+        assert_eq!(
+            options.includes,
+            vec![PathBuf::from("proto"), PathBuf::from("third_party")]
+        );
+        assert_eq!(options.out_dir, PathBuf::from("generated"));
+        assert_eq!(options.service_dir, PathBuf::from("services"));
+        assert!(options.emit_json);
+        Ok(())
+    }
+
+    #[test]
+    fn generate_options_use_go_style_underscore_and_default_output() -> Result<()> {
+        let options = generate_options(&[
+            "generate".to_owned(),
+            "proto/greeter.proto".to_owned(),
+            "--out_dir".to_owned(),
+            "generated".to_owned(),
+        ])?;
+        assert_eq!(options.out_dir, PathBuf::from("generated"));
+        assert!(!options.emit_json);
+
+        let options = generate_options(&["generate".to_owned(), "proto/greeter.proto".to_owned()])?;
+        assert_eq!(options.out_dir, PathBuf::from(DEFAULT_GENERATE_OUT_DIR));
+        assert_eq!(
+            options.service_dir,
+            PathBuf::from(DEFAULT_GENERATE_SERVICE_DIR)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generate_options_reject_missing_values_and_inputs() {
+        assert!(generate_options(&["generate".to_owned(), "--out-dir".to_owned()]).is_err());
+        assert!(generate_options(&["generate".to_owned(), "--include".to_owned()]).is_err());
+        assert!(generate_options(&["generate".to_owned(), "--service-dir".to_owned()]).is_err());
+        assert!(generate_options(&["generate".to_owned(), "--json".to_owned()]).is_err());
+        assert!(
+            generate_options(&[
+                "generate".to_owned(),
+                "proto/greeter.proto".to_owned(),
+                "--unknown".to_owned()
+            ])
+            .is_err()
         );
     }
 

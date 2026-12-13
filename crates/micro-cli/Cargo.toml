@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 bytes.workspace = true
+micro-build.workspace = true
 micro-core.workspace = true
 micro-plugins.workspace = true
 serde_json.workspace = true
