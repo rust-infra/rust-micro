@@ -1,12 +1,8 @@
 //! RPC client.
 
-use std::{
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -14,248 +10,29 @@ use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    codec::{self, CONTENT_TYPE_JSON, Codecs, Message},
+    codec::{self, Codecs, Message},
     context::Context,
-    errors::{Error, Result},
+    errors::Result,
     registry::Registry,
     selector::Selector,
     trace::TraceStore,
-    transport::{Message as Frame, Transport},
-    util::go_backoff,
+    transport::Transport,
 };
 
-/// Client configuration.
-#[derive(Clone, Debug)]
-pub struct Options {
-    /// Content type used for requests.
-    pub content_type: String,
-    /// Overall request timeout for one call, matching Go's `RequestTimeout`.
-    pub timeout: Duration,
-    /// Per-attempt connection timeout, matching Go's `ConnectionTimeout`.
-    ///
-    /// It is sent to the peer as the `Timeout` header in nanoseconds. A zero
-    /// value uses Go's five-second default.
-    pub connection_timeout: Duration,
-    /// Per-stream timeout, sent as the `Timeout` header. Zero omits it.
-    pub stream_timeout: Duration,
-    /// Retries after the first attempt.
-    pub retries: usize,
-    /// Fixed peer addresses, matching Go's `WithAddress`.
-    ///
-    /// When non-empty, the client round-robins over these addresses and does
-    /// not consult the registry.
-    pub address: Vec<String>,
-    /// Timeout for establishing a transport connection, matching Go's
-    /// `DialTimeout`. A zero value uses Go's five-second default.
-    pub dial_timeout: Duration,
-    /// Sends `Connection: close` on unary requests, matching Go's
-    /// `WithConnClose`.
-    pub conn_close: bool,
-    /// Maximum idle connections kept per address, matching Go's `PoolSize`.
-    pub pool_size: usize,
-    /// Maximum age of an idle connection, matching Go's `PoolTTL`.
-    pub pool_ttl: Duration,
-    /// Bound on closing an idle connection, matching Go's
-    /// `PoolCloseTimeout`.
-    pub pool_close_timeout: Duration,
-}
+mod options;
+mod pool;
+mod publish;
+mod request;
+mod retry;
+mod stream;
 
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            content_type: CONTENT_TYPE_JSON.to_owned(),
-            timeout: Duration::from_secs(30),
-            connection_timeout: Duration::from_secs(5),
-            stream_timeout: Duration::ZERO,
-            retries: 5,
-            address: Vec::new(),
-            dial_timeout: Duration::from_secs(5),
-            conn_close: false,
-            pool_size: 100,
-            pool_ttl: Duration::from_secs(60),
-            pool_close_timeout: Duration::from_secs(1),
-        }
-    }
-}
+pub use options::{CallOptions, Options};
+pub use request::{CallHandler, CallWrapper, trace_call};
+pub use stream::{Stream, StreamOpener, StreamWrapper};
 
-/// Per-call overrides, matching Go's `CallOption` fields.
-#[derive(Clone, Debug, Default)]
-pub struct CallOptions {
-    /// Fixed peer addresses for this call.
-    pub address: Option<Vec<String>>,
-    /// Overall request timeout for this call.
-    pub timeout: Option<Duration>,
-    /// Per-attempt connection timeout for this call.
-    pub connection_timeout: Option<Duration>,
-    /// Transport dial timeout for this call.
-    pub dial_timeout: Option<Duration>,
-    /// Retries after the first attempt.
-    pub retries: Option<usize>,
-    /// Send `Connection: close` for this call.
-    pub conn_close: Option<bool>,
-}
-
-/// Retry limits for one call path.
-struct RetryPolicy {
-    retries: usize,
-    operation: &'static str,
-}
-
-/// Resolved transport settings for one call.
-#[derive(Clone, Debug)]
-struct CallSettings {
-    /// `None` falls back to the client's fixed addresses.
-    address: Option<Vec<String>>,
-    timeout: Duration,
-    connection_timeout: Duration,
-    dial_timeout: Duration,
-    retries: usize,
-    conn_close: bool,
-}
-
-impl CallSettings {
-    fn from_options(options: &Options) -> Self {
-        Self {
-            address: None,
-            timeout: options.timeout,
-            connection_timeout: options.connection_timeout,
-            dial_timeout: options.dial_timeout,
-            retries: options.retries,
-            conn_close: options.conn_close,
-        }
-    }
-
-    fn resolve(options: &Options, call: &CallOptions) -> Self {
-        Self {
-            address: call.address.clone(),
-            timeout: call.timeout.unwrap_or(options.timeout),
-            connection_timeout: call
-                .connection_timeout
-                .unwrap_or(options.connection_timeout),
-            dial_timeout: call.dial_timeout.unwrap_or(options.dial_timeout),
-            retries: call.retries.unwrap_or(options.retries),
-            conn_close: call.conn_close.unwrap_or(options.conn_close),
-        }
-    }
-
-    fn connection_timeout(&self) -> Duration {
-        if self.connection_timeout.is_zero() {
-            DEFAULT_CONNECTION_TIMEOUT
-        } else {
-            self.connection_timeout
-        }
-    }
-
-    fn dial_timeout(&self) -> Duration {
-        if self.dial_timeout.is_zero() {
-            DEFAULT_DIAL_TIMEOUT
-        } else {
-            self.dial_timeout
-        }
-    }
-}
-
-/// One unary call as seen by a [`CallWrapper`].
-#[async_trait]
-pub trait CallHandler: Send + Sync {
-    /// Performs the call.
-    async fn call(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<Bytes>;
-}
-
-/// Middleware around a unary call; the first wrapper is outermost.
-pub type CallWrapper = Arc<dyn Fn(Arc<dyn CallHandler>) -> Arc<dyn CallHandler> + Send + Sync>;
-
-/// Returns a call wrapper that records outbound spans in the process-wide
-/// trace ring, mirroring Go's `wrapper.TraceCall`.
-#[must_use]
-pub fn trace_call() -> CallWrapper {
-    trace_call_with(crate::trace::global_store())
-}
-
-fn trace_call_with(store: Arc<dyn TraceStore>) -> CallWrapper {
-    Arc::new(move |inner| {
-        Arc::new(TracedCall {
-            inner,
-            store: Arc::clone(&store),
-        })
-    })
-}
-
-struct TracedCall {
-    inner: Arc<dyn CallHandler>,
-    store: Arc<dyn TraceStore>,
-}
-
-#[async_trait]
-impl CallHandler for TracedCall {
-    async fn call(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<Bytes> {
-        let trace = crate::trace::TraceStart::outbound(ctx, service, endpoint);
-        let mut context = ctx.clone();
-        trace.apply(&mut context);
-        let result = self
-            .inner
-            .call(&context, service, endpoint, body, content_type)
-            .await;
-        self.store.record(trace.finish(result.as_ref().err()));
-        result
-    }
-}
-
-/// One stream open as seen by a [`StreamWrapper`].
-#[async_trait]
-pub trait StreamOpener: Send + Sync {
-    /// Opens the stream.
-    async fn open(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<Stream>;
-}
-
-/// Middleware around stream creation; the first wrapper is outermost.
-pub type StreamWrapper = Arc<dyn Fn(Arc<dyn StreamOpener>) -> Arc<dyn StreamOpener> + Send + Sync>;
-
-/// One idle connection, with the time it was returned to the pool.
-struct IdleSocket {
-    socket: Box<dyn crate::transport::Socket>,
-    created: Instant,
-}
-
-/// Idle connection pool, matching Go's `internal/util/pool`.
-struct ConnectionPool {
-    size: usize,
-    ttl: Duration,
-    close_timeout: Duration,
-    idle: std::collections::HashMap<String, Vec<IdleSocket>>,
-}
-
-impl ConnectionPool {
-    fn new(options: &Options) -> Self {
-        Self {
-            size: options.pool_size,
-            ttl: options.pool_ttl,
-            close_timeout: options.pool_close_timeout,
-            idle: std::collections::HashMap::new(),
-        }
-    }
-}
+use options::CallSettings;
+use pool::ConnectionPool;
+use request::{merge_services, resolve_target, trace_call_with};
 
 /// RPC client: resolves a service through the registry, picks a node with the
 /// selector, and exchanges one frame over the transport.
@@ -274,233 +51,6 @@ pub struct Client {
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
 }
-
-/// A bidirectional client stream.
-pub struct Stream {
-    socket: Box<dyn crate::transport::Socket>,
-    context: Context,
-    service: String,
-    endpoint: String,
-    id: String,
-    content_type: String,
-    stream_timeout: Option<Duration>,
-    closed: bool,
-    input_closed: bool,
-    peer_closed: bool,
-}
-
-impl std::fmt::Debug for Stream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stream")
-            .field("service", &self.service)
-            .field("endpoint", &self.endpoint)
-            .field("id", &self.id)
-            .field("closed", &self.closed)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Stream {
-    /// Stream context.
-    #[must_use]
-    pub fn context(&self) -> &Context {
-        &self.context
-    }
-
-    /// Stream identifier.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Receives one raw message. `Ok(None)` is a clean EOS.
-    ///
-    /// # Errors
-    /// Fails on transport errors or a structured peer error.
-    pub async fn recv_raw(&mut self) -> Result<Option<Bytes>> {
-        let response = self.socket.recv().await?;
-        if let Some(raw) = response.header_get("Micro-Error") {
-            if raw == crate::server::EOS {
-                self.peer_closed = true;
-                return Ok(None);
-            }
-            return Err(Error::parse(raw));
-        }
-        Ok(Some(response.body))
-    }
-
-    /// Receives and decodes one JSON message.
-    ///
-    /// # Errors
-    /// Fails on transport, peer, or decoding errors.
-    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
-        self.recv_raw()
-            .await?
-            .map(|body| codec::json::decode(&body))
-            .transpose()
-    }
-
-    /// Receives and decodes one protobuf message.
-    ///
-    /// # Errors
-    /// Fails on transport, peer, or decoding errors.
-    pub async fn recv_proto<T: prost::Message + Default>(&mut self) -> Result<Option<T>> {
-        self.recv_raw()
-            .await?
-            .map(|body| codec::proto::decode(&body))
-            .transpose()
-    }
-
-    /// Sends one raw message.
-    ///
-    /// # Errors
-    /// Fails after close or when the transport write fails.
-    pub async fn send_raw(&mut self, body: Bytes) -> Result<()> {
-        if self.closed || self.input_closed || self.peer_closed {
-            return Err(Error::conflict("go.micro.client", "stream is closed"));
-        }
-        let frame = self.request_frame(body, None);
-        self.socket.send(frame).await
-    }
-
-    /// Encodes and sends one JSON message.
-    ///
-    /// # Errors
-    /// Fails on encoding, close, or transport errors.
-    pub async fn send<T: Serialize + Sync>(&mut self, message: &T) -> Result<()> {
-        self.send_raw(codec::json::encode(message)?).await
-    }
-
-    /// Encodes and sends one protobuf message.
-    ///
-    /// # Errors
-    /// Fails on encoding, close, or transport errors.
-    pub async fn send_proto<T: prost::Message>(&mut self, message: &T) -> Result<()> {
-        self.send_raw(codec::proto::encode(message)?).await
-    }
-
-    /// Sends EOS to the peer while keeping the receive side open.
-    ///
-    /// # Errors
-    /// Fails when the EOS frame cannot be written.
-    pub async fn finish_input(&mut self) -> Result<()> {
-        if self.input_closed || self.peer_closed {
-            return Ok(());
-        }
-        self.input_closed = true;
-        let frame = self.request_frame(Bytes::new(), Some(crate::server::EOS));
-        self.socket.send(frame).await
-    }
-
-    /// Sends EOS and closes the transport.
-    ///
-    /// # Errors
-    /// Fails when EOS cannot be written or the transport cannot be closed.
-    pub async fn close(&mut self) -> Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.finish_input().await?;
-        self.closed = true;
-        self.socket.close().await
-    }
-
-    fn request_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
-        request_frame_for(
-            &self.context,
-            &self.service,
-            &self.endpoint,
-            &self.id,
-            &self.content_type,
-            body,
-            error,
-            self.stream_timeout,
-        )
-    }
-}
-
-const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn apply_request_headers(
-    frame: &mut Frame,
-    context: &Context,
-    content_type: &str,
-    timeout: Option<Duration>,
-    include_stream: bool,
-) {
-    for (key, value) in context.metadata().iter() {
-        // Go drops the pub/sub topic for unary calls only; all other metadata,
-        // including Micro-Stream, is copied. Stream opens copy everything.
-        if !include_stream && key.eq_ignore_ascii_case("Micro-Topic") {
-            continue;
-        }
-        frame.header_set(key, value);
-    }
-    #[cfg(feature = "otel")]
-    if frame.header_get("traceparent").is_none()
-        && let (Some(trace), Some(span)) = (
-            context.value("Micro-Trace-Id"),
-            context.value("Micro-Span-Id"),
-        )
-        && let Some(traceparent) = crate::otel::traceparent(trace, span, true)
-    {
-        frame.header_set("traceparent", traceparent);
-    }
-    frame.header_set("Content-Type", content_type);
-    frame.header_set("Accept", content_type);
-    if let Some(timeout) = timeout {
-        frame.header_set(
-            "Timeout",
-            timeout.as_nanos().min(u128::from(u64::MAX)).to_string(),
-        );
-    }
-}
-
-fn unary_frame(
-    context: &Context,
-    service: &str,
-    endpoint: &str,
-    id: &str,
-    content_type: &str,
-    body: Bytes,
-    timeout: Duration,
-) -> Frame {
-    let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, Some(timeout), false);
-    frame.header_set("Micro-Service", service);
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Id", id);
-    frame.body = body;
-    frame
-}
-
-#[allow(clippy::too_many_arguments)]
-fn request_frame_for(
-    context: &Context,
-    service: &str,
-    endpoint: &str,
-    id: &str,
-    content_type: &str,
-    body: Bytes,
-    error: Option<&str>,
-    timeout: Option<Duration>,
-) -> Frame {
-    let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, timeout, true);
-    frame.header_set("Micro-Service", service);
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Id", id);
-    frame.header_set("Micro-Stream", id);
-    if let Some(error) = error {
-        frame.header_set("Micro-Error", error);
-    }
-    frame.body = body;
-    frame
-}
-
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
@@ -644,7 +194,7 @@ impl Client {
     /// Typed call using the JSON codec.
     ///
     /// # Errors
-    /// Returns a structured [`Error`] when discovery, dialing, the remote
+    /// Returns a structured [`crate::Error`] when discovery, dialing, the remote
     /// handler, or decoding fails.
     pub async fn call<Req, Rsp>(&self, service: &str, endpoint: &str, request: &Req) -> Result<Rsp>
     where
@@ -715,7 +265,7 @@ impl Client {
     /// Untyped call.
     ///
     /// # Errors
-    /// Returns a structured [`Error`] when discovery, transport, the remote
+    /// Returns a structured [`crate::Error`] when discovery, transport, the remote
     /// handler, or the correlation id check fails.
     pub async fn call_raw(
         &self,
@@ -798,139 +348,6 @@ impl Client {
         handler
             .call(ctx, service, endpoint, body, content_type)
             .await
-    }
-
-    /// Publishes a raw event through the client broker.
-    ///
-    /// Sets Go's `Content-Type`, `Micro-Topic`, and `Micro-Id` headers and
-    /// copies the context metadata.
-    ///
-    /// # Errors
-    /// Fails when no broker is configured or the broker rejects the publish.
-    pub async fn publish_raw(
-        &self,
-        ctx: &Context,
-        topic: &str,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<()> {
-        let broker = self.broker.as_ref().ok_or_else(|| {
-            Error::bad_request("go.micro.client", "client has no broker; use with_broker")
-        })?;
-        let mut message = crate::broker::Message {
-            body,
-            ..crate::broker::Message::default()
-        };
-        for (key, value) in ctx.metadata().iter() {
-            message.header_set(key, value);
-        }
-        message.header_set("Content-Type", content_type);
-        message.header_set("Micro-Topic", topic);
-        message.header_set("Micro-Id", crate::util::unique_id(""));
-        broker.publish(topic, message).await
-    }
-
-    /// Publishes a JSON event through the client broker.
-    ///
-    /// # Errors
-    /// Fails on encoding, a missing broker, or a broker publish error.
-    pub async fn publish<T: Serialize + Sync>(
-        &self,
-        ctx: &Context,
-        topic: &str,
-        payload: &T,
-    ) -> Result<()> {
-        let body = codec::json::encode(payload)?;
-        self.publish_raw(ctx, topic, body, CONTENT_TYPE_JSON).await
-    }
-
-    async fn call_raw_inner(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-        settings: &CallSettings,
-    ) -> Result<Bytes> {
-        self.with_retry(
-            ctx,
-            service,
-            endpoint,
-            settings,
-            RetryPolicy {
-                retries: settings.retries,
-                operation: "call",
-            },
-            || async {
-                self.attempt(ctx, service, endpoint, body.clone(), content_type, settings)
-                    .await
-            },
-        )
-        .await
-    }
-
-    /// Runs `operation` until it succeeds, a non-408 error occurs, or the
-    /// overall deadline passes.
-    async fn with_retry<T, F, Fut>(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        settings: &CallSettings,
-        policy: RetryPolicy,
-        mut run: F,
-    ) -> Result<T>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        let deadline = self.deadline(ctx, service, endpoint, settings)?;
-        let connection_timeout = settings.connection_timeout();
-        let mut attempt = 0;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(self.timeout_error(ctx, service, endpoint, settings));
-            }
-            if attempt > 0 {
-                tokio::time::sleep(go_backoff(attempt).min(remaining)).await;
-                if Instant::now() >= deadline {
-                    return Err(self.timeout_error(ctx, service, endpoint, settings));
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let result = match tokio::time::timeout(remaining.min(connection_timeout), run()).await
-            {
-                Ok(result) => result,
-                Err(_) => Err(self.timeout_error(ctx, service, endpoint, settings)),
-            };
-            match result {
-                Ok(value) => return Ok(value),
-                Err(err) if err.code == 408 && attempt < policy.retries => {
-                    attempt += 1;
-                    tracing::warn!(
-                        code = err.code,
-                        attempt,
-                        operation = policy.operation,
-                        "retrying request"
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    fn deadline(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        settings: &CallSettings,
-    ) -> Result<Instant> {
-        Instant::now()
-            .checked_add(self.timeout_for(ctx, settings)?)
-            .ok_or_else(|| self.timeout_error(ctx, service, endpoint, settings))
     }
 
     /// Opens a bidirectional JSON stream.
@@ -1069,243 +486,6 @@ impl Client {
             .open(ctx, service, endpoint, body, content_type)
             .await
     }
-
-    async fn stream_raw_inner(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-        settings: &CallSettings,
-    ) -> Result<Stream> {
-        let stream_timeout =
-            (!self.options.stream_timeout.is_zero()).then_some(self.options.stream_timeout);
-        // Go disables stream retries only when the proxy environment is set,
-        // not when the caller supplies fixed addresses.
-        let retries = if env_proxy_configured(
-            std::env::var("MICRO_PROXY").ok().as_deref(),
-            std::env::var("MICRO_NETWORK").ok().as_deref(),
-            std::env::var("MICRO_NETWORK_ADDRESS").ok().as_deref(),
-        ) {
-            0
-        } else {
-            settings.retries
-        };
-        self.with_retry(
-            ctx,
-            service,
-            endpoint,
-            settings,
-            RetryPolicy {
-                retries,
-                operation: "stream open",
-            },
-            || async {
-                let id = self.next_id();
-                let node = self.select_node_with(service, settings).await?;
-                let mut socket = self.dial_socket(&node.address, settings).await?;
-                let initial = request_frame_for(
-                    ctx,
-                    service,
-                    endpoint,
-                    &id,
-                    content_type,
-                    body.clone(),
-                    None,
-                    stream_timeout,
-                );
-                socket.send(initial).await?;
-                Ok(Stream {
-                    socket,
-                    context: ctx.clone(),
-                    service: service.to_owned(),
-                    endpoint: endpoint.to_owned(),
-                    id,
-                    content_type: content_type.to_owned(),
-                    stream_timeout,
-                    closed: false,
-                    input_closed: false,
-                    peer_closed: false,
-                })
-            },
-        )
-        .await
-    }
-
-    async fn attempt(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-        settings: &CallSettings,
-    ) -> Result<Bytes> {
-        let node = self.select_node_with(service, settings).await?;
-        let id = self.next_id();
-        let mut frame = unary_frame(
-            ctx,
-            service,
-            endpoint,
-            &id,
-            content_type,
-            body,
-            settings.connection_timeout(),
-        );
-        if settings.conn_close {
-            frame.header_set("Connection", "close");
-        }
-
-        let (mut socket, created) = self.acquire_socket(&node.address, settings).await?;
-        let exchange = async {
-            socket.send(frame).await?;
-            socket.recv().await
-        };
-
-        let response = match exchange.await {
-            Ok(response) => response,
-            Err(err) => {
-                self.release_socket(&node.address, socket, created, false, settings.conn_close)
-                    .await;
-                return Err(err);
-            }
-        };
-
-        let result = if let Some(raw) = response.header_get("Micro-Error")
-            && !raw.is_empty()
-        {
-            self.selector.mark(&node, false).await;
-            Err(Error::parse(raw))
-        } else {
-            self.selector.mark(&node, true).await;
-            Ok(response.body)
-        };
-        self.release_socket(
-            &node.address,
-            socket,
-            created,
-            result.is_ok(),
-            settings.conn_close,
-        )
-        .await;
-        result
-    }
-
-    /// Takes an idle connection or dials a new one.
-    ///
-    /// The creation timestamp travels with the socket, matching Go's pool TTL,
-    /// which is measured from when the connection was opened.
-    async fn acquire_socket(
-        &self,
-        address: &str,
-        settings: &CallSettings,
-    ) -> Result<(Box<dyn crate::transport::Socket>, Instant)> {
-        loop {
-            let expired = {
-                let mut pool = self.pool.lock().await;
-                let ttl = pool.ttl;
-                match pool.idle.get_mut(address).and_then(Vec::pop) {
-                    Some(idle) if idle.created.elapsed() <= ttl => {
-                        return Ok((idle.socket, idle.created));
-                    }
-                    Some(idle) => Some(idle.socket),
-                    None => None,
-                }
-            };
-            match expired {
-                Some(socket) => self.close_socket(socket).await,
-                None => break,
-            }
-        }
-        let socket = self.dial_socket(address, settings).await?;
-        Ok((socket, Instant::now()))
-    }
-
-    /// Returns a connection to the pool, or closes it like Go's `Release`.
-    async fn release_socket(
-        &self,
-        address: &str,
-        socket: Box<dyn crate::transport::Socket>,
-        created: Instant,
-        ok: bool,
-        conn_close: bool,
-    ) {
-        if !ok || conn_close || !socket.reusable() {
-            self.close_socket(socket).await;
-            return;
-        }
-        let mut pool = self.pool.lock().await;
-        let full = pool
-            .idle
-            .get(address)
-            .is_some_and(|list| list.len() >= pool.size);
-        if full {
-            drop(pool);
-            self.close_socket(socket).await;
-            return;
-        }
-        pool.idle
-            .entry(address.to_owned())
-            .or_default()
-            .push(IdleSocket { socket, created });
-    }
-
-    async fn close_socket(&self, mut socket: Box<dyn crate::transport::Socket>) {
-        let timeout = self.pool.lock().await.close_timeout;
-        let timeout = if timeout.is_zero() {
-            Duration::from_secs(1)
-        } else {
-            timeout
-        };
-        if tokio::time::timeout(timeout, socket.close()).await.is_err() {
-            tracing::debug!("timed out closing a pooled connection");
-        }
-    }
-
-    /// Dials `address` with Go's separate `DialTimeout`.
-    async fn dial_socket(
-        &self,
-        address: &str,
-        settings: &CallSettings,
-    ) -> Result<Box<dyn crate::transport::Socket>> {
-        let timeout = settings.dial_timeout();
-        match tokio::time::timeout(timeout, self.transport.dial(address)).await {
-            Ok(result) => result,
-            Err(_) => Err(Error::timeout(
-                "go.micro.client",
-                format!("dial {address} timed out after {timeout:?}"),
-            )),
-        }
-    }
-
-    fn timeout_for(&self, ctx: &Context, settings: &CallSettings) -> Result<Duration> {
-        match ctx.remaining() {
-            Some(remaining) if remaining.is_zero() => {
-                Err(self.timeout_error(ctx, "", "", settings))
-            }
-            Some(remaining) => Ok(remaining.min(settings.timeout)),
-            None => Ok(settings.timeout),
-        }
-    }
-
-    fn timeout_error(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        settings: &CallSettings,
-    ) -> Error {
-        Error::timeout(
-            "go.micro.client",
-            format!(
-                "call {service}.{endpoint} timed out (client timeout {:?}, remaining {:?})",
-                settings.timeout,
-                ctx.remaining()
-            ),
-        )
-    }
-
     /// Metadata merged into a frame envelope; exposed for the API gateway and
     /// the `micro call` CLI so both share one header layout.
     #[must_use]
@@ -1316,7 +496,6 @@ impl Client {
         message
     }
 }
-
 struct BaseCall {
     client: Client,
     settings: CallSettings,
@@ -1400,82 +579,14 @@ impl StreamOpener for WrappedStreamOpener {
             .await
     }
 }
-
-/// Whether Go's proxy environment is configured for this call.
-fn env_proxy_configured(
-    proxy: Option<&str>,
-    network: Option<&str>,
-    network_address: Option<&str>,
-) -> bool {
-    [proxy, network, network_address]
-        .into_iter()
-        .flatten()
-        .any(|value| !value.is_empty())
-}
-
-/// Go's `net.Proxy` service/address rewrite.
-fn resolve_target(
-    service: &str,
-    address: &[String],
-    proxy: Option<&str>,
-    network: Option<&str>,
-    network_address: Option<&str>,
-) -> (String, Vec<String>) {
-    let mut address = address.to_vec();
-    if let Some(proxy) = proxy.filter(|value| !value.is_empty()) {
-        if proxy == "service" {
-            return ("go.micro.proxy".to_owned(), Vec::new());
-        }
-        if proxy.contains(':') {
-            address = vec![proxy.to_owned()];
-        }
-        return (proxy.to_owned(), address);
-    }
-
-    let mut service = service.to_owned();
-    if let Some(network) = network.filter(|value| !value.is_empty()) {
-        service = if network == "service" {
-            "go.micro.network".to_owned()
-        } else {
-            network.to_owned()
-        };
-    }
-    if let Some(network_address) = network_address.filter(|value| !value.is_empty()) {
-        address = vec![network_address.to_owned()];
-    }
-    (service, address)
-}
-
-fn merge_services(name: &str, services: Vec<crate::registry::Service>) -> crate::registry::Service {
-    let mut merged = crate::registry::Service {
-        name: name.to_owned(),
-        ..Default::default()
-    };
-    for service in services {
-        for node in service.nodes {
-            if !merged
-                .nodes
-                .iter()
-                .any(|known| known.id == node.id && known.address == node.address)
-            {
-                merged.nodes.push(node);
-            }
-        }
-        for endpoint in service.endpoints {
-            if merged.endpoint(&endpoint.name).is_none() {
-                merged.endpoints.push(endpoint);
-            }
-        }
-        for (key, value) in service.metadata {
-            merged.metadata.entry(key).or_insert(value);
-        }
-    }
-    merged
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use crate::{codec::CONTENT_TYPE_JSON, errors::Error, util::go_backoff};
 
     use super::*;
     use crate::{
@@ -1487,6 +598,8 @@ mod tests {
             memory::MemoryTransport,
         },
     };
+
+    use super::request::{env_proxy_configured, request_frame_for, unary_frame};
 
     struct EchoStream;
 
