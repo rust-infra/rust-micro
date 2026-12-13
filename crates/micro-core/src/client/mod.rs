@@ -102,6 +102,12 @@ impl Client {
         self
     }
 
+    /// Returns the resolved client options.
+    #[must_use]
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
     /// Attaches a broker for [`Client::publish`].
     #[must_use]
     pub fn with_broker(mut self, broker: Arc<dyn crate::broker::Broker>) -> Self {

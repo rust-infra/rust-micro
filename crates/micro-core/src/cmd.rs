@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use parking_lot::RwLock;
@@ -128,12 +129,32 @@ pub struct Config {
     pub register_ttl: u64,
     /// Re-registration interval in seconds.
     pub register_interval: u64,
+    /// Overall request timeout for one client call.
+    pub client_request_timeout: Duration,
+    /// Retries after the first client attempt.
+    pub client_retries: usize,
+    /// Maximum idle connections kept per address.
+    pub client_pool_size: usize,
+    /// Maximum age of an idle client connection.
+    pub client_pool_ttl: Duration,
+    /// Bound on closing an idle client connection.
+    pub client_pool_close_timeout: Duration,
+    /// Server name from `--server_name` / `MICRO_SERVER_NAME`.
+    pub server_name: String,
+    /// Server version from `--server_version` / `MICRO_SERVER_VERSION`.
+    pub server_version: String,
+    /// Server id from `--server_id` / `MICRO_SERVER_ID`.
+    pub server_id: String,
     /// Log filter.
     pub log_level: String,
     /// Store driver name.
     pub store: String,
     /// Store addresses/paths.
     pub store_address: Vec<String>,
+    /// Store database/schema option.
+    pub store_database: String,
+    /// Store table option.
+    pub store_table: String,
     /// Cache driver name.
     pub cache: String,
     /// Cache addresses/paths.
@@ -157,9 +178,19 @@ impl Default for Config {
             server_advertise: String::new(),
             register_ttl: 60,
             register_interval: 30,
+            client_request_timeout: Duration::from_secs(30),
+            client_retries: 5,
+            client_pool_size: 100,
+            client_pool_ttl: Duration::from_secs(60),
+            client_pool_close_timeout: Duration::from_secs(1),
+            server_name: String::new(),
+            server_version: String::new(),
+            server_id: String::new(),
             log_level: "info".to_owned(),
             store: "memory".to_owned(),
             store_address: Vec::new(),
+            store_database: "micro".to_owned(),
+            store_table: "micro".to_owned(),
             cache: "memory".to_owned(),
             cache_address: Vec::new(),
             metadata: BTreeMap::new(),
@@ -190,6 +221,63 @@ fn split_addresses(value: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+fn parse_duration(value: &str) -> Result<Duration> {
+    if value == "0" {
+        return Ok(Duration::ZERO);
+    }
+
+    let mut rest = value.strip_prefix('+').unwrap_or(value);
+    if rest.is_empty() {
+        return Err(Error::bad_request(
+            "go.micro.cmd",
+            format!("invalid duration {value}"),
+        ));
+    }
+
+    let mut total = 0.0_f64;
+    while !rest.is_empty() {
+        let number_end = rest
+            .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+            .unwrap_or(rest.len());
+        if number_end == 0 {
+            return Err(Error::bad_request(
+                "go.micro.cmd",
+                format!("invalid duration {value}"),
+            ));
+        }
+        let number = rest[..number_end].parse::<f64>().map_err(|err| {
+            Error::bad_request("go.micro.cmd", format!("invalid duration {value}: {err}"))
+        })?;
+        rest = &rest[number_end..];
+
+        let unit_end = rest
+            .find(|character: char| character.is_ascii_digit() || character == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+
+        let multiplier = match unit {
+            "ns" => 1.0e-9,
+            "us" | "µs" | "μs" => 1.0e-6,
+            "ms" => 1.0e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => {
+                return Err(Error::bad_request(
+                    "go.micro.cmd",
+                    format!("invalid duration unit in {value}"),
+                ));
+            }
+        };
+        total += number * multiplier;
+    }
+
+    Duration::try_from_secs_f64(total).map_err(|err| {
+        Error::bad_request("go.micro.cmd", format!("invalid duration {value}: {err}"))
+    })
 }
 
 impl Config {
@@ -271,9 +359,55 @@ impl Config {
                     )
                 })?;
             }
+            "client_request_timeout" => {
+                self.client_request_timeout = parse_duration(value)?;
+            }
+            "client_retries" => {
+                let retries = value.parse::<i64>().map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.cmd",
+                        format!("invalid client_retries {value}: {err}"),
+                    )
+                })?;
+                if retries >= 0 {
+                    self.client_retries = usize::try_from(retries).map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.cmd",
+                            format!("invalid client_retries {value}: {err}"),
+                        )
+                    })?;
+                }
+            }
+            "client_pool_size" => {
+                let size = value.parse::<i64>().map_err(|err| {
+                    Error::bad_request(
+                        "go.micro.cmd",
+                        format!("invalid client_pool_size {value}: {err}"),
+                    )
+                })?;
+                if size > 0 {
+                    self.client_pool_size = usize::try_from(size).map_err(|err| {
+                        Error::bad_request(
+                            "go.micro.cmd",
+                            format!("invalid client_pool_size {value}: {err}"),
+                        )
+                    })?;
+                }
+            }
+            "client_pool_ttl" => {
+                self.client_pool_ttl = parse_duration(value)?;
+            }
+            "client_pool_close_timeout" => {
+                self.client_pool_close_timeout = parse_duration(value)?;
+            }
+            "server_name" => self.server_name = value.to_owned(),
+            "server_version" => self.server_version = value.to_owned(),
+            "server_id" => self.server_id = value.to_owned(),
             "log_level" => self.log_level = value.to_owned(),
             "store" => self.store = value.to_owned(),
             "store_address" => self.store_address = split_addresses(value),
+            "store_database" => self.store_database = value.to_owned(),
+            "store_table" => self.store_table = value.to_owned(),
             "cache" => self.cache = value.to_owned(),
             "cache_address" => self.cache_address = split_addresses(value),
             "metadata" | "server_metadata" => {
@@ -287,6 +421,19 @@ impl Config {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Builds client options from the Go-compatible duration and pool flags.
+    #[must_use]
+    pub fn client_options(&self) -> crate::client::Options {
+        crate::client::Options {
+            timeout: self.client_request_timeout,
+            retries: self.client_retries,
+            pool_size: self.client_pool_size,
+            pool_ttl: self.client_pool_ttl,
+            pool_close_timeout: self.client_pool_close_timeout,
+            ..crate::client::Options::default()
+        }
     }
 
     /// Builds the configured registry.
@@ -463,6 +610,58 @@ mod tests {
         assert_eq!(config.register_ttl, 15);
         assert_eq!(config.register_interval, 5);
         Ok(())
+    }
+
+    #[test]
+    fn parses_client_durations_and_pool_options() -> Result<()> {
+        let config = Config::from_parts(
+            &args(&[
+                "--client_request_timeout=500ms",
+                "--client_retries=2",
+                "--client_pool_size=7",
+                "--client_pool_ttl=1m30s",
+                "--client_pool_close_timeout=250ms",
+            ]),
+            &[],
+        )?;
+        assert_eq!(config.client_request_timeout, Duration::from_millis(500));
+        assert_eq!(config.client_retries, 2);
+        assert_eq!(config.client_pool_size, 7);
+        assert_eq!(config.client_pool_ttl, Duration::from_secs(90));
+        assert_eq!(config.client_pool_close_timeout, Duration::from_millis(250));
+
+        let options = config.client_options();
+        assert_eq!(options.timeout, Duration::from_millis(500));
+        assert_eq!(options.retries, 2);
+        assert_eq!(options.pool_size, 7);
+        assert_eq!(options.pool_ttl, Duration::from_secs(90));
+        assert_eq!(options.pool_close_timeout, Duration::from_millis(250));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_server_identity_and_store_options() -> Result<()> {
+        let config = Config::from_parts(
+            &args(&["--server_name=greeter", "--store_table=records"]),
+            &[
+                ("MICRO_SERVER_VERSION".to_owned(), "1.2.3".to_owned()),
+                ("MICRO_SERVER_ID".to_owned(), "node-a".to_owned()),
+                ("MICRO_STORE_DATABASE".to_owned(), "services".to_owned()),
+            ],
+        )?;
+        assert_eq!(config.server_name, "greeter");
+        assert_eq!(config.server_version, "1.2.3");
+        assert_eq!(config.server_id, "node-a");
+        assert_eq!(config.store_database, "services");
+        assert_eq!(config.store_table, "records");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_client_duration() {
+        let error = Config::from_parts(&args(&["--client_request_timeout=soon"]), &[])
+            .expect_err("invalid duration");
+        assert_eq!(error.code, 400);
     }
 
     #[test]

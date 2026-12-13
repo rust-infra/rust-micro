@@ -6,7 +6,7 @@
 
 - **D1 — Wire Compatibility**: Match Go's `mucp` headers, codecs, structured JSON errors, and registry fields for implemented paths. The interoperability docs state which peers and adapters each test uses.
 - **D2 — Alpha Module Set (No Agent)**: Deliver the currently implemented modules and label incomplete modules explicitly; full parity is not an alpha acceptance claim.
-- **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring plus one `micro` binary (`services`, `call`, `stream`, `health`, `plugins`, `new`).
+- **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring for drivers, server identity, store database/table, and client request/pool durations, plus one `micro` binary (`services`, `call`, `stream`, `health`, `plugins`, `new`).
 - **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
 - **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
 - **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli`.

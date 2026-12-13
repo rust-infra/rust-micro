@@ -57,6 +57,7 @@ pub struct Service {
     broker: Option<Arc<dyn Broker>>,
     transport: Arc<dyn Transport>,
     started: AtomicBool,
+    handle_signal: bool,
 }
 
 /// A modular-monolith group of services sharing one registry and broker.
@@ -189,8 +190,25 @@ impl Group {
     /// # Errors
     /// Propagates startup or shutdown failures.
     pub async fn run(&self) -> Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Runs until `shutdown` resolves or a termination signal arrives, then
+    /// stops every service in reverse order.
+    ///
+    /// This is the Rust equivalent of Go's service context shutdown.
+    ///
+    /// # Errors
+    /// Propagates startup or shutdown failures.
+    pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         self.start().await?;
-        wait_for_shutdown().await;
+        tokio::select! {
+            _ = shutdown => {}
+            _ = wait_for_shutdown() => {}
+        }
         self.stop().await
     }
 }
@@ -414,6 +432,22 @@ impl Service {
     /// # Errors
     /// Propagates startup failures.
     pub async fn run(&self) -> Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Runs until `shutdown` resolves or, when signal handling is enabled, a
+    /// termination signal arrives.
+    ///
+    /// Set [`Builder::handle_signal`] to `false` to control shutdown entirely
+    /// through `shutdown`, matching Go's `service.HandleSignal(false)` plus
+    /// `context.Done()`.
+    ///
+    /// # Errors
+    /// Propagates startup or shutdown failures.
+    pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         self.start().await?;
         tracing::info!(
             micro.service = %self.name,
@@ -422,7 +456,10 @@ impl Service {
             "service started"
         );
 
-        wait_for_shutdown().await;
+        tokio::select! {
+            _ = shutdown => {}
+            _ = wait_for_shutdown(), if self.handle_signal => {}
+        }
         tracing::info!(micro.service = %self.name, "shutting down");
         self.stop().await
     }
@@ -480,6 +517,7 @@ pub struct Builder {
     wrappers: Vec<HandlerWrapper>,
     config: Option<Config>,
     client_options: ClientOptions,
+    client_options_explicit: bool,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
     subscriber_wrappers: Vec<SubscriberWrapper>,
@@ -488,6 +526,7 @@ pub struct Builder {
     register_check: Option<RegisterCheck>,
     trace: Option<Arc<dyn TraceStore>>,
     debug_log: Option<Arc<dyn DebugLogStore>>,
+    handle_signal: bool,
 }
 
 impl Default for Builder {
@@ -506,6 +545,7 @@ impl Default for Builder {
             wrappers: Vec::new(),
             config: None,
             client_options: ClientOptions::default(),
+            client_options_explicit: false,
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
             subscriber_wrappers: Vec::new(),
@@ -514,6 +554,7 @@ impl Default for Builder {
             register_check: None,
             trace: None,
             debug_log: None,
+            handle_signal: true,
         }
     }
 }
@@ -653,10 +694,22 @@ impl Builder {
         self
     }
 
+    /// Enables or disables the built-in `SIGINT`/`SIGTERM`/`SIGQUIT` handler,
+    /// matching Go's `service.HandleSignal`.
+    ///
+    /// When disabled, use [`Service::run_until`] or a shutdown future to stop
+    /// the service.
+    #[must_use]
+    pub fn handle_signal(mut self, enabled: bool) -> Self {
+        self.handle_signal = enabled;
+        self
+    }
+
     /// Client options.
     #[must_use]
     pub fn client_options(mut self, options: ClientOptions) -> Self {
         self.client_options = options;
+        self.client_options_explicit = true;
         self
     }
 
@@ -687,16 +740,25 @@ impl Builder {
     /// Fails when the name is missing, a handler is invalid, or a driver cannot
     /// be built.
     pub fn build(self) -> Result<Service> {
-        if self.name.is_empty() {
+        let config = match self.config {
+            Some(config) => config,
+            None => Config::from_env_and_args()?,
+        };
+        let name = if config.server_name.is_empty() {
+            self.name
+        } else {
+            config.server_name.clone()
+        };
+        if name.is_empty() {
             return Err(Error::bad_request(
                 "go.micro.service",
                 "service name is required",
             ));
         }
-
-        let config = match self.config {
-            Some(config) => config,
-            None => Config::from_env_and_args()?,
+        let version = if config.server_version.is_empty() {
+            self.version
+        } else {
+            config.server_version.clone()
         };
         let register_ttl = self
             .register_ttl
@@ -724,10 +786,17 @@ impl Builder {
             })
         };
 
-        let id = if self.id.is_empty() {
+        let id = if !config.server_id.is_empty() {
+            config.server_id.clone()
+        } else if self.id.is_empty() {
             crate::util::unique_id("")
         } else {
             self.id
+        };
+        let client_options = if self.client_options_explicit {
+            self.client_options
+        } else {
+            config.client_options()
         };
         let trace = self.trace.unwrap_or_else(crate::trace::global_store);
         let debug_log = self
@@ -735,8 +804,8 @@ impl Builder {
             .unwrap_or_else(crate::debug_log::global_store);
 
         let server = Arc::new(Server::new(ServerOptions {
-            name: self.name.clone(),
-            version: self.version.clone(),
+            name: name.clone(),
+            version: version.clone(),
             id: id.clone(),
             address: config.server_address.clone(),
             advertise: config.server_advertise.clone(),
@@ -764,7 +833,7 @@ impl Builder {
 
         let selector: Arc<dyn Selector> = self.selector.unwrap_or_else(|| Arc::new(RandomSelector));
         let mut client = Client::new(Arc::clone(&registry), selector, Arc::clone(&transport))
-            .with_options(self.client_options)
+            .with_options(client_options)
             .with_trace_store(trace);
         if let Some(broker) = &broker {
             client = client.with_broker(Arc::clone(broker));
@@ -778,8 +847,8 @@ impl Builder {
 
         Ok(Service {
             id,
-            name: self.name,
-            version: self.version,
+            name,
+            version,
             metadata: self.metadata,
             server,
             client,
@@ -787,6 +856,7 @@ impl Builder {
             broker,
             transport,
             started: AtomicBool::new(false),
+            handle_signal: self.handle_signal,
         })
     }
 }
@@ -1179,6 +1249,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn config_sets_server_identity_and_client_options() {
+        let config = crate::cmd::Config {
+            server_name: "greeter-from-env".to_owned(),
+            server_version: "1.2.3".to_owned(),
+            server_id: "node-a".to_owned(),
+            client_request_timeout: Duration::from_millis(750),
+            client_retries: 2,
+            client_pool_size: 7,
+            client_pool_ttl: Duration::from_secs(45),
+            client_pool_close_timeout: Duration::from_millis(125),
+            ..crate::cmd::Config::default()
+        };
+        let service = Service::builder()
+            .name("builder-name")
+            .registry(Arc::new(MemoryRegistry::new()) as Arc<dyn Registry>)
+            .broker(Arc::new(MemoryBroker::new()) as Arc<dyn Broker>)
+            .transport(Arc::new(MemoryTransport::new()) as Arc<dyn Transport>)
+            .from_config(config)
+            .build()
+            .expect("build");
+
+        assert_eq!(service.name(), "greeter-from-env");
+        assert_eq!(service.version(), "1.2.3");
+        assert_eq!(service.id(), "node-a");
+        let options = service.client().options();
+        assert_eq!(options.timeout, Duration::from_millis(750));
+        assert_eq!(options.retries, 2);
+        assert_eq!(options.pool_size, 7);
+        assert_eq!(options.pool_ttl, Duration::from_secs(45));
+        assert_eq!(options.pool_close_timeout, Duration::from_millis(125));
+    }
+
     #[tokio::test]
     async fn builds_starts_and_stops() {
         let registry = Arc::new(MemoryRegistry::new());
@@ -1214,6 +1317,29 @@ mod tests {
         assert_eq!(reply, bytes::Bytes::from_static(b"hi"));
 
         service.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn run_until_uses_the_shutdown_future_and_deregisters() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let service = Service::builder()
+            .name("shutdown-future")
+            .registry(Arc::clone(&registry) as Arc<dyn Registry>)
+            .broker(Arc::new(MemoryBroker::new()) as Arc<dyn Broker>)
+            .transport(Arc::new(MemoryTransport::new()) as Arc<dyn Transport>)
+            .handle_signal(false)
+            .from_config(crate::cmd::Config::default())
+            .build()
+            .expect("build");
+
+        service
+            .run_until(async {
+                tokio::task::yield_now().await;
+            })
+            .await
+            .expect("run");
+        assert!(!service.started.load(Ordering::SeqCst));
+        assert!(registry.list_services().await.expect("list").is_empty());
     }
 
     #[test]

@@ -129,7 +129,8 @@ fn positional(arguments: &[String]) -> Vec<&String> {
 fn client_for(config: &Config) -> Result<Client> {
     let registry: Arc<dyn Registry> = config.build_registry()?;
     let transport = config.build_transport()?;
-    Ok(Client::new(registry, Arc::new(RandomSelector), transport))
+    Ok(Client::new(registry, Arc::new(RandomSelector), transport)
+        .with_options(config.client_options()))
 }
 
 async fn services(arguments: &[String]) -> Result<()> {
