@@ -5,8 +5,13 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +26,10 @@ import (
 	"time"
 
 	"github.com/golang/protobuf/proto"
+	jwttoken "github.com/micro/plugins/v5/auth/jwt/token"
 	"github.com/miekg/dns"
 	micro "go-micro.dev/v5"
+	goauth "go-micro.dev/v5/auth"
 	"go-micro.dev/v5/broker"
 	"go-micro.dev/v5/client"
 	debughandler "go-micro.dev/v5/debug/handler"
@@ -93,6 +100,83 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
+}
+
+func TestJWTInterop(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privatePEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
+	})
+	publicDER, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal RSA public key: %v", err)
+	}
+	publicPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER})
+	privateB64 := base64.StdEncoding.EncodeToString(privatePEM)
+	publicB64 := base64.StdEncoding.EncodeToString(publicPEM)
+
+	provider := jwttoken.New(
+		jwttoken.WithPrivateKey(privateB64),
+		jwttoken.WithPublicKey(publicB64),
+	)
+	goToken, err := provider.Generate(&goauth.Account{
+		ID:       "go-alice",
+		Type:     "service",
+		Issuer:   "go.micro.auth",
+		Scopes:   []string{"admin"},
+		Metadata: map[string]string{"team": "platform"},
+	}, jwttoken.WithExpiry(time.Hour))
+	if err != nil {
+		t.Fatalf("generate Go JWT: %v", err)
+	}
+
+	jwtBinary := filepath.Join(filepath.Dir(rustBinary), "jwt")
+	baseEnv := append(os.Environ(),
+		"JWT_PRIVATE_KEY="+privateB64,
+		"JWT_PUBLIC_KEY="+publicB64,
+	)
+	run := func(mode string, extra ...string) string {
+		cmd := exec.Command(jwtBinary, mode)
+		cmd.Env = append(append([]string{}, baseEnv...), extra...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("rust JWT %s: %v\n%s", mode, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	var verified struct {
+		ID       string            `json:"id"`
+		Kind     string            `json:"kind"`
+		Issuer   string            `json:"issuer"`
+		Scopes   []string          `json:"scopes"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.Unmarshal(
+		[]byte(run("verify", "JWT_TOKEN="+goToken.Token)),
+		&verified,
+	); err != nil {
+		t.Fatalf("decode Rust JWT account: %v", err)
+	}
+	if verified.ID != "go-alice" || verified.Kind != "service" ||
+		verified.Issuer != "go.micro.auth" || len(verified.Scopes) != 1 ||
+		verified.Scopes[0] != "admin" || verified.Metadata["team"] != "platform" {
+		t.Fatalf("Rust verified Go JWT as %+v", verified)
+	}
+
+	rustAccount, err := provider.Inspect(run("generate"))
+	if err != nil {
+		t.Fatalf("Go inspect Rust JWT: %v", err)
+	}
+	if rustAccount.ID != "rust-alice" || rustAccount.Type != "service" ||
+		rustAccount.Issuer != "go.micro.auth" || len(rustAccount.Scopes) != 1 ||
+		rustAccount.Scopes[0] != "admin" || rustAccount.Metadata["team"] != "platform" {
+		t.Fatalf("Go inspected Rust JWT as %+v", rustAccount)
+	}
 }
 
 func defaultMulticastInterface() (string, error) {

@@ -10,10 +10,14 @@ publish = false
 name = "interop"
 path = "src/main.rs"
 
+[[bin]]
+name = "jwt"
+path = "src/jwt.rs"
+
 [dependencies]
 async-trait = "0.1"
 prost = "0.14"
-rust-micro = { path = "../../../", features = ["grpc", "http-transport", "mdns"] }
+rust-micro = { path = "../../../", features = ["grpc", "http-transport", "mdns", "jwt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

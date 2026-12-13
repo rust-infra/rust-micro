@@ -86,8 +86,9 @@ cargo clippy -p rust-micro --all-features
 Built-in drivers need no external process: `mdns` / `memory` registry,
 `http` (HTTP/1.1 + H2C, with optional length-framed H2C) / `memory` transport,
 `http` / `memory` broker,
-`file` / `memory` store and cache, JSON config with file watching, `noop` / HS256
-JWT auth. The client and server expose bidirectional streams, `service::Group`
+`file` / `memory` store and cache, JSON config with file watching, `noop` /
+HS256 and Go-compatible RS256 JWT auth. The client and server expose
+bidirectional streams, `service::Group`
 manages services that share a registry and broker, `web::Service` hosts an axum
 router (including WebSocket routes), and `api::Gateway` provides `rpc`, `api`,
 `event`, and `proxy` modes. The `api` mode returns a JSON envelope with

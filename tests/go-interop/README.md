@@ -16,6 +16,7 @@ harness auto-selects an interface; set `INTEROP_MDNS_INTERFACE` to pin one.
 
 The suite covers both call directions for JSON and protobuf over HTTP/1.1,
 request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`),
+RS256 JWT issuance/verification in both directions with Go's JWT plugin,
 bidirectional streaming over HTTP/1.1 and H2C, structured errors, HTTP broker
 events, `Debug.Health`, Go→Rust `Debug.Stats`/`Debug.Trace`/`Debug.Log`/
 `Debug.MessageBus` over the Go protobuf wire, and the `go-micro.dev/v5` gRPC

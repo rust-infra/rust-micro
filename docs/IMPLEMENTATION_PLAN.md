@@ -230,7 +230,7 @@ async fn main() -> Result<()> {
 | **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
-| **安全与可观测** | `NoopAuth`、HS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring；`otel` feature 提供 W3C `traceparent` 传播与 OTLP/gRPC 导出 | - |
+| **安全与可观测** | `NoopAuth`、HS256/RS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring；`otel` feature 提供 W3C `traceparent` 传播与 OTLP/gRPC 导出 | - |
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
 | **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
 

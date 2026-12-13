@@ -2111,6 +2111,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "reqwest",
+ "rsa",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",

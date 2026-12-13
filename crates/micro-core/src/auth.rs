@@ -21,6 +21,9 @@ pub struct Account {
     pub id: String,
     /// Issuer that created the account.
     pub issuer: String,
+    /// Account type, for example `service`.
+    #[serde(rename = "type", default)]
+    pub kind: String,
     /// Shared secret (never serialized over the wire by the framework).
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub secret: String,
@@ -181,38 +184,82 @@ impl<A: Auth> Handler for AuthHandler<A> {
     }
 }
 
-/// HS256 JWT issuer and verifier.
+/// JWT issuer and verifier.
+///
+/// [`JwtAuth::new`] keeps the HMAC-SHA256 shape used by the original Rust
+/// implementation. [`JwtAuth::rs256`] matches Go Micro's JWT plugin: RS256
+/// with base64-encoded PEM keys and Go's claim names.
 #[cfg(feature = "jwt")]
 #[derive(Clone, Debug)]
 pub struct JwtAuth {
-    secret: Vec<u8>,
+    mode: JwtMode,
     issuer: String,
     ttl_seconds: i64,
     rules: Vec<Rule>,
 }
 
 #[cfg(feature = "jwt")]
+#[derive(Clone, Debug)]
+enum JwtMode {
+    Hmac(Vec<u8>),
+    Rsa {
+        private_key: String,
+        public_key: String,
+    },
+}
+
+#[cfg(feature = "jwt")]
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
-    sub: String,
-    iss: String,
-    exp: i64,
-    iat: i64,
+    #[serde(rename = "type", default)]
+    kind: String,
     #[serde(default)]
     scopes: Vec<String>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    sub: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    iss: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    exp: i64,
+}
+
+#[cfg(feature = "jwt")]
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[cfg(feature = "jwt")]
 impl JwtAuth {
-    /// Creates an issuer using `secret` and `issuer`.
+    /// Creates an HS256 issuer using `secret` and `issuer`.
     #[must_use]
     pub fn new(secret: impl Into<Vec<u8>>, issuer: impl Into<String>) -> Self {
         Self {
-            secret: secret.into(),
+            mode: JwtMode::Hmac(secret.into()),
             issuer: issuer.into(),
-            ttl_seconds: 3600,
+            ttl_seconds: 900,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Creates an RS256 issuer and verifier from Go-style PEM keys.
+    ///
+    /// `private_key` and `public_key` may be raw PEM or base64-encoded PEM, as
+    /// accepted by Go Micro's `auth.PrivateKey` / `auth.PublicKey` options.
+    #[must_use]
+    pub fn rs256(
+        private_key: impl Into<String>,
+        public_key: impl Into<String>,
+        issuer: impl Into<String>,
+    ) -> Self {
+        Self {
+            mode: JwtMode::Rsa {
+                private_key: private_key.into(),
+                public_key: public_key.into(),
+            },
+            issuer: issuer.into(),
+            ttl_seconds: 900,
             rules: Vec::new(),
         }
     }
@@ -244,23 +291,29 @@ impl Auth for JwtAuth {
     async fn generate(&self, account: &Account) -> Result<Token> {
         let now = crate::util::unix_seconds();
         let claims = Claims {
+            kind: account.kind.clone(),
+            scopes: account.scopes.clone(),
+            metadata: account.metadata.clone(),
             sub: account.id.clone(),
             iss: self.issuer.clone(),
             exp: now + self.ttl_seconds,
-            iat: now,
-            scopes: account.scopes.clone(),
-            metadata: account.metadata.clone(),
+        };
+        let algorithm = match &self.mode {
+            JwtMode::Hmac(_) => "HS256",
+            JwtMode::Rsa { .. } => "RS256",
         };
         let header = encode_segment(&serde_json::json!({
-            "alg": "HS256",
+            "alg": algorithm,
             "typ": "JWT"
         }))?;
         let payload = encode_segment(&claims)?;
         let signing_input = format!("{header}.{payload}");
-        let signature = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            self.sign(&signing_input)?,
-        );
+        let signature = match &self.mode {
+            JwtMode::Hmac(secret) => sign_hmac(secret, &signing_input)?,
+            JwtMode::Rsa { private_key, .. } => sign_rsa(private_key, &signing_input)?,
+        };
+        let signature =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, signature);
         let token = format!("{signing_input}.{signature}");
         Ok(Token {
             access_token: token,
@@ -281,30 +334,34 @@ impl Auth for JwtAuth {
             return Err(Error::unauthorized("go.micro.auth.jwt", "malformed token"));
         };
         let header: serde_json::Value = decode_segment(header_segment)?;
-        if header.get("alg").and_then(serde_json::Value::as_str) != Some("HS256") {
-            return Err(Error::unauthorized(
-                "go.micro.auth.jwt",
-                "unsupported JWT algorithm",
-            ));
-        }
+        let algorithm = header
+            .get("alg")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::unauthorized("go.micro.auth.jwt", "missing JWT algorithm"))?;
         let signing_input = format!("{header_segment}.{payload_segment}");
         let signature =
             base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, signature)
                 .map_err(|err| Error::unauthorized("go.micro.auth.jwt", err.to_string()))?;
-        self.verify_signature(&signing_input, &signature)?;
-        let claims: Claims = decode_segment(payload_segment)?;
-        if claims.iss != self.issuer {
-            return Err(Error::unauthorized(
-                "go.micro.auth.jwt",
-                "unexpected issuer",
-            ));
+        match (algorithm, &self.mode) {
+            ("HS256", JwtMode::Hmac(secret)) => verify_hmac(secret, &signing_input, &signature)?,
+            ("RS256", JwtMode::Rsa { public_key, .. }) => {
+                verify_rsa(public_key, &signing_input, &signature)?;
+            }
+            _ => {
+                return Err(Error::unauthorized(
+                    "go.micro.auth.jwt",
+                    "unsupported JWT algorithm",
+                ));
+            }
         }
-        if claims.exp <= crate::util::unix_seconds() {
+        let claims: Claims = decode_segment(payload_segment)?;
+        if claims.exp != 0 && claims.exp <= crate::util::unix_seconds() {
             return Err(Error::unauthorized("go.micro.auth.jwt", "token expired"));
         }
         Ok(Account {
             id: claims.sub,
             issuer: claims.iss,
+            kind: claims.kind,
             scopes: claims.scopes,
             metadata: claims.metadata,
             ..Account::default()
@@ -350,25 +407,110 @@ impl Auth for JwtAuth {
 }
 
 #[cfg(feature = "jwt")]
-impl JwtAuth {
-    fn sign(&self, signing_input: &str) -> Result<Vec<u8>> {
-        use hmac::Mac as _;
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.secret).map_err(|err| {
-            Error::internal_server_error("go.micro.auth.jwt", format!("HMAC key: {err}"))
-        })?;
-        mac.update(signing_input.as_bytes());
-        Ok(mac.finalize().into_bytes().to_vec())
-    }
+fn sign_hmac(secret: &[u8], signing_input: &str) -> Result<Vec<u8>> {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).map_err(|err| {
+        Error::internal_server_error("go.micro.auth.jwt", format!("HMAC key: {err}"))
+    })?;
+    mac.update(signing_input.as_bytes());
+    Ok(mac.finalize().into_bytes().to_vec())
+}
 
-    fn verify_signature(&self, signing_input: &str, signature: &[u8]) -> Result<()> {
-        use hmac::Mac as _;
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.secret).map_err(|err| {
-            Error::internal_server_error("go.micro.auth.jwt", format!("HMAC key: {err}"))
-        })?;
-        mac.update(signing_input.as_bytes());
-        mac.verify_slice(signature)
-            .map_err(|_| Error::unauthorized("go.micro.auth.jwt", "invalid signature"))
+#[cfg(feature = "jwt")]
+fn verify_hmac(secret: &[u8], signing_input: &str, signature: &[u8]) -> Result<()> {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).map_err(|err| {
+        Error::internal_server_error("go.micro.auth.jwt", format!("HMAC key: {err}"))
+    })?;
+    mac.update(signing_input.as_bytes());
+    mac.verify_slice(signature)
+        .map_err(|_| Error::unauthorized("go.micro.auth.jwt", "invalid signature"))
+}
+
+#[cfg(feature = "jwt")]
+fn sign_rsa(private_key: &str, signing_input: &str) -> Result<Vec<u8>> {
+    use rsa::{
+        pkcs1v15::SigningKey,
+        signature::{SignatureEncoding as _, Signer as _},
+    };
+
+    let signing_key = SigningKey::<sha2::Sha256>::new(parse_private_key(private_key)?);
+    let signature = signing_key
+        .try_sign(signing_input.as_bytes())
+        .map_err(|err| Error::internal_server_error("go.micro.auth.jwt", err.to_string()))?;
+    Ok(signature.to_vec())
+}
+
+#[cfg(feature = "jwt")]
+fn verify_rsa(public_key: &str, signing_input: &str, signature: &[u8]) -> Result<()> {
+    use rsa::{
+        pkcs1v15::{Signature, VerifyingKey},
+        signature::Verifier as _,
+    };
+
+    let verifying_key = VerifyingKey::<sha2::Sha256>::new(parse_public_key(public_key)?);
+    let signature = Signature::try_from(signature)
+        .map_err(|_| Error::unauthorized("go.micro.auth.jwt", "invalid signature"))?;
+    verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| Error::unauthorized("go.micro.auth.jwt", "invalid signature"))
+}
+
+#[cfg(feature = "jwt")]
+fn key_material(value: &str, label: &str) -> Result<Vec<u8>> {
+    let trimmed = value.trim();
+    if trimmed.contains("-----BEGIN") {
+        return Ok(trimmed.as_bytes().to_vec());
     }
+    let compact: String = trimmed
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, compact).map_err(|err| {
+        Error::internal_server_error("go.micro.auth.jwt", format!("invalid {label}: {err}"))
+    })
+}
+
+#[cfg(feature = "jwt")]
+fn parse_private_key(value: &str) -> Result<rsa::RsaPrivateKey> {
+    use rsa::{RsaPrivateKey, pkcs1::DecodeRsaPrivateKey as _, pkcs8::DecodePrivateKey as _};
+
+    let key = key_material(value, "RSA private key")?;
+    let pem = std::str::from_utf8(&key).map_err(|err| {
+        Error::internal_server_error(
+            "go.micro.auth.jwt",
+            format!("invalid RSA private key: {err}"),
+        )
+    })?;
+    RsaPrivateKey::from_pkcs1_pem(pem)
+        .or_else(|_| RsaPrivateKey::from_pkcs8_pem(pem))
+        .map_err(|err| {
+            Error::internal_server_error(
+                "go.micro.auth.jwt",
+                format!("invalid RSA private key: {err}"),
+            )
+        })
+}
+
+#[cfg(feature = "jwt")]
+fn parse_public_key(value: &str) -> Result<rsa::RsaPublicKey> {
+    use rsa::{RsaPublicKey, pkcs1::DecodeRsaPublicKey as _, pkcs8::DecodePublicKey as _};
+
+    let key = key_material(value, "RSA public key")?;
+    let pem = std::str::from_utf8(&key).map_err(|err| {
+        Error::internal_server_error(
+            "go.micro.auth.jwt",
+            format!("invalid RSA public key: {err}"),
+        )
+    })?;
+    RsaPublicKey::from_public_key_pem(pem)
+        .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem))
+        .map_err(|err| {
+            Error::internal_server_error(
+                "go.micro.auth.jwt",
+                format!("invalid RSA public key: {err}"),
+            )
+        })
 }
 
 #[cfg(feature = "jwt")]
@@ -407,6 +549,39 @@ mod tests {
         }])
     }
 
+    fn rsa_keys() -> (String, String) {
+        use base64::Engine as _;
+        use rsa::{
+            RsaPrivateKey,
+            pkcs1::{EncodeRsaPrivateKey as _, LineEnding},
+            pkcs8::EncodePublicKey as _,
+        };
+
+        static KEYS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| {
+            let private =
+                RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("RSA private key");
+            let private_pem = private
+                .to_pkcs1_pem(LineEnding::LF)
+                .expect("private PEM")
+                .to_string();
+            let public_pem = private
+                .to_public_key()
+                .to_public_key_pem(LineEnding::LF)
+                .expect("public PEM");
+            (
+                base64::engine::general_purpose::STANDARD.encode(private_pem),
+                base64::engine::general_purpose::STANDARD.encode(public_pem),
+            )
+        })
+        .clone()
+    }
+
+    fn rsa_jwt(issuer: &str) -> JwtAuth {
+        let (private_key, public_key) = rsa_keys();
+        JwtAuth::rs256(private_key, public_key, issuer)
+    }
+
     #[tokio::test]
     async fn signs_and_verifies_tokens() {
         let auth = jwt();
@@ -420,6 +595,78 @@ mod tests {
         let verified = auth.verify(&token.access_token).await.expect("verify");
         assert_eq!(verified.id, "alice");
         assert_eq!(verified.scopes, vec!["user"]);
+    }
+
+    #[tokio::test]
+    async fn rs256_tokens_use_go_claims_and_keys() {
+        let auth = rsa_jwt("go.micro.auth");
+        let account = Account {
+            id: "alice".to_owned(),
+            kind: "service".to_owned(),
+            scopes: vec!["admin".to_owned()],
+            metadata: BTreeMap::from([("team".to_owned(), "platform".to_owned())]),
+            ..Account::default()
+        };
+        let token = auth.generate(&account).await.expect("token");
+        let mut parts = token.access_token.split('.');
+        let header = decode_segment::<serde_json::Value>(parts.next().expect("header"))
+            .expect("header JSON");
+        let payload = decode_segment::<serde_json::Value>(parts.next().expect("payload"))
+            .expect("payload JSON");
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["typ"], "JWT");
+        assert_eq!(payload["type"], "service");
+        assert_eq!(payload["sub"], "alice");
+        assert_eq!(payload["iss"], "go.micro.auth");
+        assert_eq!(payload["scopes"][0], "admin");
+        assert_eq!(payload["metadata"]["team"], "platform");
+        assert!(payload.get("iat").is_none());
+        let now = crate::util::unix_seconds();
+        assert!((890..=900).contains(&(token.expiry - now)));
+
+        let verified = auth.verify(&token.access_token).await.expect("verify");
+        assert_eq!(verified.id, "alice");
+        assert_eq!(verified.kind, "service");
+        assert_eq!(verified.issuer, "go.micro.auth");
+        assert_eq!(verified.scopes, vec!["admin"]);
+    }
+
+    #[tokio::test]
+    async fn rs256_does_not_require_the_configured_issuer() {
+        let auth = rsa_jwt("issuer-a");
+        let token = auth
+            .generate(&Account {
+                id: "alice".to_owned(),
+                ..Account::default()
+            })
+            .await
+            .expect("token");
+
+        let verifier = rsa_jwt("issuer-b");
+        let verified = verifier
+            .verify(&token.access_token)
+            .await
+            .expect("Go does not enforce iss");
+        assert_eq!(verified.issuer, "issuer-a");
+    }
+
+    #[tokio::test]
+    async fn rejects_tampered_rs256_tokens() {
+        let auth = rsa_jwt("go.micro.auth");
+        let token = auth
+            .generate(&Account {
+                id: "alice".to_owned(),
+                ..Account::default()
+            })
+            .await
+            .expect("token");
+        let parts: Vec<&str> = token.access_token.split('.').collect();
+        let mut payload = parts[1].to_owned();
+        if let Some(last) = payload.pop() {
+            payload.push(if last == 'A' { 'B' } else { 'A' });
+        }
+        let rebuilt = format!("{}.{payload}.{}", parts[0], parts[2]);
+        assert!(auth.verify(&rebuilt).await.is_err());
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
 cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-./tests/go-interop/run.sh                          pass, 25 leaf cases, 0 skipped
+./tests/go-interop/run.sh                          pass, 26 leaf cases, 0 skipped
 ```
 
 The `cargo test -p micro-plugins --all-features`, `tests/proto-interop`, and
@@ -116,8 +116,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
   `notify`, Go-style `-`/`_` flag paths, and a unified
   `Source::{File, Env, Args, Memory}` interface merged in declaration order by
   `Config::from_sources`.
-* `auth`: `NoopAuth`, HS256 `JwtAuth` (issue/verify/rules), and an
-  `auth::handler_wrapper` that enforces `Rule` and attaches the account.
+* `auth`: `NoopAuth`, HS256 and Go-compatible RS256 `JwtAuth` (base64 PEM
+  keys, `type`/`scopes`/`metadata`/`sub`/`iss`/`exp` claims, 15-minute default),
+  and an `auth::handler_wrapper` that enforces `Rule` and attaches the account.
 * `events`: memory event store with replay and live streams.
 * `Debug.Trace` exposes the Go tracer's span ring buffer (inbound spans plus opt-in outbound client spans, `service.Endpoint` names, duration, error metadata).
 * The `otel` feature bridges W3C `traceparent` into/out of the Micro trace ids and exports spans to an OTLP/gRPC endpoint when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
@@ -171,8 +172,9 @@ plugin module.
 
 ## Go interop
 
-Run `./tests/go-interop/run.sh`. The report contains 25 leaf cases:
+Run `./tests/go-interop/run.sh`. The report contains 26 leaf cases:
 
+* RS256 JWT issuance and verification in both directions with the Go JWT plugin;
 * two-node mDNS discovery on the configured multicast interface;
 * `Debug.Health` in both directions and Go→Rust `Debug.Stats`/`Debug.Trace`/`Debug.Log`/`Debug.MessageBus` over the Go protobuf wire;
 * JSON and protobuf calls in both directions;

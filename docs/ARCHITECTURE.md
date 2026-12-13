@@ -55,6 +55,14 @@ PTR names use go-micro's `<service>.<domain>` shape, not the DNS-SD
 `_<service>._tcp.<domain>` convention.
 `ListServices` returns unique service names, matching go-micro's mDNS registry.
 
+### 2.5 JWT Auth
+
+`JwtAuth::rs256` matches Go Micro's JWT plugin: RS256 signatures over
+base64-encoded PEM keys, with claims `type`, `scopes`, `metadata`, `sub`, `iss`,
+and `exp`. Issuer values are returned to the caller but not enforced during
+verification, matching `jwt.Library`'s default validation. HS256 remains
+available through `JwtAuth::new` for Rust-only deployments.
+
 ## 3. Code Style & `tracing` Standards
 
 Full specification: [`docs/CODE_STYLE.md`](./CODE_STYLE.md). Summary of the enforced rules:

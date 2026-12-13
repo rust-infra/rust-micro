@@ -30,6 +30,7 @@ prost.workspace = true
 rand.workspace = true
 rcgen = { workspace = true, optional = true }
 reqwest.workspace = true
+rsa = { version = "0.9", features = ["getrandom"], optional = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
@@ -65,7 +66,7 @@ http-transport = [
     "dep:webpki-roots",
 ]
 mdns = ["dep:flate2", "dep:hex"]
-jwt = ["dep:base64", "dep:hmac", "dep:sha2"]
+jwt = ["dep:base64", "dep:hmac", "dep:rsa", "dep:sha2"]
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry-otlp",
