@@ -1,6 +1,7 @@
 //! RPC client.
 
 use std::{
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -92,6 +93,66 @@ pub struct CallOptions {
     pub retries: Option<usize>,
     /// Send `Connection: close` for this call.
     pub conn_close: Option<bool>,
+}
+
+/// Retry limits for one call path.
+struct RetryPolicy {
+    retries: usize,
+    operation: &'static str,
+}
+
+/// Resolved transport settings for one call.
+#[derive(Clone, Debug)]
+struct CallSettings {
+    /// `None` falls back to the client's fixed addresses.
+    address: Option<Vec<String>>,
+    timeout: Duration,
+    connection_timeout: Duration,
+    dial_timeout: Duration,
+    retries: usize,
+    conn_close: bool,
+}
+
+impl CallSettings {
+    fn from_options(options: &Options) -> Self {
+        Self {
+            address: None,
+            timeout: options.timeout,
+            connection_timeout: options.connection_timeout,
+            dial_timeout: options.dial_timeout,
+            retries: options.retries,
+            conn_close: options.conn_close,
+        }
+    }
+
+    fn resolve(options: &Options, call: &CallOptions) -> Self {
+        Self {
+            address: call.address.clone(),
+            timeout: call.timeout.unwrap_or(options.timeout),
+            connection_timeout: call
+                .connection_timeout
+                .unwrap_or(options.connection_timeout),
+            dial_timeout: call.dial_timeout.unwrap_or(options.dial_timeout),
+            retries: call.retries.unwrap_or(options.retries),
+            conn_close: call.conn_close.unwrap_or(options.conn_close),
+        }
+    }
+
+    fn connection_timeout(&self) -> Duration {
+        if self.connection_timeout.is_zero() {
+            DEFAULT_CONNECTION_TIMEOUT
+        } else {
+            self.connection_timeout
+        }
+    }
+
+    fn dial_timeout(&self) -> Duration {
+        if self.dial_timeout.is_zero() {
+            DEFAULT_DIAL_TIMEOUT
+        } else {
+            self.dial_timeout
+        }
+    }
 }
 
 /// One unary call as seen by a [`CallWrapper`].
@@ -498,29 +559,6 @@ impl Client {
         self
     }
 
-    fn overridden(&self, call: &CallOptions) -> Self {
-        let mut client = self.clone();
-        if let Some(address) = &call.address {
-            client.options.address.clone_from(address);
-        }
-        if let Some(timeout) = call.timeout {
-            client.options.timeout = timeout;
-        }
-        if let Some(timeout) = call.connection_timeout {
-            client.options.connection_timeout = timeout;
-        }
-        if let Some(timeout) = call.dial_timeout {
-            client.options.dial_timeout = timeout;
-        }
-        if let Some(retries) = call.retries {
-            client.options.retries = retries;
-        }
-        if let Some(conn_close) = call.conn_close {
-            client.options.conn_close = conn_close;
-        }
-        client
-    }
-
     /// Adds a unary-call middleware.
     #[must_use]
     pub fn with_call_wrapper(mut self, wrapper: CallWrapper) -> Self {
@@ -553,7 +591,16 @@ impl Client {
     }
 
     pub(crate) async fn select_node(&self, service: &str) -> Result<crate::registry::Node> {
-        let (service, address) = self.target(service);
+        self.select_node_with(service, &CallSettings::from_options(&self.options))
+            .await
+    }
+
+    async fn select_node_with(
+        &self,
+        service: &str,
+        settings: &CallSettings,
+    ) -> Result<crate::registry::Node> {
+        let (service, address) = self.target(service, settings);
         if !address.is_empty() {
             let index = self.next_address.fetch_add(1, Ordering::Relaxed);
             let address = &address[index % address.len()];
@@ -572,10 +619,13 @@ impl Client {
     }
 
     /// Applies Go's `net.Proxy` environment rules to this call.
-    fn target(&self, service: &str) -> (String, Vec<String>) {
+    fn target(&self, service: &str, settings: &CallSettings) -> (String, Vec<String>) {
         resolve_target(
             service,
-            &self.options.address,
+            settings
+                .address
+                .as_deref()
+                .unwrap_or(self.options.address.as_slice()),
             std::env::var("MICRO_PROXY").ok().as_deref(),
             std::env::var("MICRO_NETWORK").ok().as_deref(),
             std::env::var("MICRO_NETWORK_ADDRESS").ok().as_deref(),
@@ -650,8 +700,14 @@ impl Client {
     {
         let body = codec::json::encode(request)?;
         let response = self
-            .overridden(&options)
-            .call_raw(ctx, service, endpoint, body, &self.options.content_type)
+            .call_raw_with_options(
+                ctx,
+                service,
+                endpoint,
+                body,
+                &self.options.content_type,
+                options,
+            )
             .await?;
         codec::json::decode(&response)
     }
@@ -661,18 +717,6 @@ impl Client {
     /// # Errors
     /// Returns a structured [`Error`] when discovery, transport, the remote
     /// handler, or the correlation id check fails.
-    #[tracing::instrument(
-        name = "rpc.call",
-        skip(self, body),
-        fields(
-            micro.service = %service,
-            micro.endpoint = %endpoint,
-            micro.id = %ctx.id(),
-            micro.codec = %content_type,
-            micro.traceparent = %ctx.value("traceparent").unwrap_or("")
-        ),
-        err
-    )]
     pub async fn call_raw(
         &self,
         ctx: &Context,
@@ -681,22 +725,15 @@ impl Client {
         body: Bytes,
         content_type: &str,
     ) -> Result<Bytes> {
-        let base: Arc<dyn CallHandler> = Arc::new(BaseCall {
-            client: self.clone(),
-        });
-        let handler = self
-            .call_wrappers
-            .iter()
-            .rev()
-            .fold(base, |handler, wrapper| {
-                Arc::new(WrappedCall {
-                    inner: handler,
-                    wrapper: Arc::clone(wrapper),
-                }) as Arc<dyn CallHandler>
-            });
-        handler
-            .call(ctx, service, endpoint, body, content_type)
-            .await
+        self.call_raw_with_settings(
+            ctx,
+            service,
+            endpoint,
+            body,
+            content_type,
+            CallSettings::from_options(&self.options),
+        )
+        .await
     }
 
     /// Untyped call with per-call overrides.
@@ -712,8 +749,54 @@ impl Client {
         content_type: &str,
         options: CallOptions,
     ) -> Result<Bytes> {
-        self.overridden(&options)
-            .call_raw(ctx, service, endpoint, body, content_type)
+        self.call_raw_with_settings(
+            ctx,
+            service,
+            endpoint,
+            body,
+            content_type,
+            CallSettings::resolve(&self.options, &options),
+        )
+        .await
+    }
+
+    #[tracing::instrument(
+        name = "rpc.call",
+        skip(self, body, settings),
+        fields(
+            micro.service = %service,
+            micro.endpoint = %endpoint,
+            micro.id = %ctx.id(),
+            micro.codec = %content_type,
+            micro.traceparent = %ctx.value("traceparent").unwrap_or("")
+        ),
+        err
+    )]
+    async fn call_raw_with_settings(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+        settings: CallSettings,
+    ) -> Result<Bytes> {
+        let base: Arc<dyn CallHandler> = Arc::new(BaseCall {
+            client: self.clone(),
+            settings,
+        });
+        let handler = self
+            .call_wrappers
+            .iter()
+            .rev()
+            .fold(base, |handler, wrapper| {
+                Arc::new(WrappedCall {
+                    inner: handler,
+                    wrapper: Arc::clone(wrapper),
+                }) as Arc<dyn CallHandler>
+            });
+        handler
+            .call(ctx, service, endpoint, body, content_type)
             .await
     }
 
@@ -768,49 +851,86 @@ impl Client {
         endpoint: &str,
         body: Bytes,
         content_type: &str,
+        settings: &CallSettings,
     ) -> Result<Bytes> {
-        let deadline = Instant::now()
-            .checked_add(self.timeout_for(ctx)?)
-            .ok_or_else(|| self.timeout_error(ctx, service, endpoint))?;
-        let connection_timeout = self.connection_timeout();
+        self.with_retry(
+            ctx,
+            service,
+            endpoint,
+            settings,
+            RetryPolicy {
+                retries: settings.retries,
+                operation: "call",
+            },
+            || async {
+                self.attempt(ctx, service, endpoint, body.clone(), content_type, settings)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Runs `operation` until it succeeds, a non-408 error occurs, or the
+    /// overall deadline passes.
+    async fn with_retry<T, F, Fut>(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        settings: &CallSettings,
+        policy: RetryPolicy,
+        mut run: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let deadline = self.deadline(ctx, service, endpoint, settings)?;
+        let connection_timeout = settings.connection_timeout();
         let mut attempt = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(self.timeout_error(ctx, service, endpoint));
+                return Err(self.timeout_error(ctx, service, endpoint, settings));
             }
             if attempt > 0 {
                 tokio::time::sleep(go_backoff(attempt).min(remaining)).await;
                 if Instant::now() >= deadline {
-                    return Err(self.timeout_error(ctx, service, endpoint));
+                    return Err(self.timeout_error(ctx, service, endpoint, settings));
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let result = match tokio::time::timeout(
-                remaining.min(connection_timeout),
-                self.attempt(
-                    ctx,
-                    service,
-                    endpoint,
-                    body.clone(),
-                    content_type,
-                    connection_timeout,
-                ),
-            )
-            .await
+            let result = match tokio::time::timeout(remaining.min(connection_timeout), run()).await
             {
                 Ok(result) => result,
-                Err(_) => Err(self.timeout_error(ctx, service, endpoint)),
+                Err(_) => Err(self.timeout_error(ctx, service, endpoint, settings)),
             };
             match result {
-                Ok(response) => return Ok(response),
-                Err(err) if err.code == 408 && attempt < self.options.retries => {
+                Ok(value) => return Ok(value),
+                Err(err) if err.code == 408 && attempt < policy.retries => {
                     attempt += 1;
-                    tracing::warn!(code = err.code, attempt, "retrying call");
+                    tracing::warn!(
+                        code = err.code,
+                        attempt,
+                        operation = policy.operation,
+                        "retrying request"
+                    );
                 }
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    fn deadline(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        settings: &CallSettings,
+    ) -> Result<Instant> {
+        Instant::now()
+            .checked_add(self.timeout_for(ctx, settings)?)
+            .ok_or_else(|| self.timeout_error(ctx, service, endpoint, settings))
     }
 
     /// Opens a bidirectional JSON stream.
@@ -867,9 +987,52 @@ impl Client {
     ///
     /// # Errors
     /// Fails when discovery, dialing, or the initial send fails.
+    pub async fn stream_raw(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Stream> {
+        self.stream_raw_with_settings(
+            ctx,
+            service,
+            endpoint,
+            body,
+            content_type,
+            CallSettings::from_options(&self.options),
+        )
+        .await
+    }
+
+    /// Opens an untyped stream with per-call overrides.
+    ///
+    /// # Errors
+    /// See [`Client::stream_raw`].
+    pub async fn stream_raw_with_options(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        body: Bytes,
+        content_type: &str,
+        options: CallOptions,
+    ) -> Result<Stream> {
+        self.stream_raw_with_settings(
+            ctx,
+            service,
+            endpoint,
+            body,
+            content_type,
+            CallSettings::resolve(&self.options, &options),
+        )
+        .await
+    }
+
     #[tracing::instrument(
         name = "rpc.stream.open",
-        skip(self, body),
+        skip(self, body, settings),
         fields(
             micro.service = %service,
             micro.endpoint = %endpoint,
@@ -879,16 +1042,18 @@ impl Client {
         ),
         err
     )]
-    pub async fn stream_raw(
+    async fn stream_raw_with_settings(
         &self,
         ctx: &Context,
         service: &str,
         endpoint: &str,
         body: Bytes,
         content_type: &str,
+        settings: CallSettings,
     ) -> Result<Stream> {
         let base: Arc<dyn StreamOpener> = Arc::new(BaseStreamOpener {
             client: self.clone(),
+            settings,
         });
         let opener = self
             .stream_wrappers
@@ -905,24 +1070,6 @@ impl Client {
             .await
     }
 
-    /// Opens an untyped stream with per-call overrides.
-    ///
-    /// # Errors
-    /// See [`Client::stream_raw`].
-    pub async fn stream_raw_with_options(
-        &self,
-        ctx: &Context,
-        service: &str,
-        endpoint: &str,
-        body: Bytes,
-        content_type: &str,
-        options: CallOptions,
-    ) -> Result<Stream> {
-        self.overridden(&options)
-            .stream_raw(ctx, service, endpoint, body, content_type)
-            .await
-    }
-
     async fn stream_raw_inner(
         &self,
         ctx: &Context,
@@ -930,11 +1077,8 @@ impl Client {
         endpoint: &str,
         body: Bytes,
         content_type: &str,
+        settings: &CallSettings,
     ) -> Result<Stream> {
-        let deadline = Instant::now()
-            .checked_add(self.timeout_for(ctx)?)
-            .ok_or_else(|| self.timeout_error(ctx, service, endpoint))?;
-        let connection_timeout = self.connection_timeout();
         let stream_timeout =
             (!self.options.stream_timeout.is_zero()).then_some(self.options.stream_timeout);
         // Go disables stream retries only when the proxy environment is set,
@@ -946,25 +1090,21 @@ impl Client {
         ) {
             0
         } else {
-            self.options.retries
+            settings.retries
         };
-        let mut attempt = 0;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(self.timeout_error(ctx, service, endpoint));
-            }
-            if attempt > 0 {
-                tokio::time::sleep(go_backoff(attempt).min(remaining)).await;
-                if Instant::now() >= deadline {
-                    return Err(self.timeout_error(ctx, service, endpoint));
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let id = self.next_id();
-            let opened = tokio::time::timeout(remaining.min(connection_timeout), async {
-                let node = self.select_node(service).await?;
-                let mut socket = self.dial_socket(&node.address).await?;
+        self.with_retry(
+            ctx,
+            service,
+            endpoint,
+            settings,
+            RetryPolicy {
+                retries,
+                operation: "stream open",
+            },
+            || async {
+                let id = self.next_id();
+                let node = self.select_node_with(service, settings).await?;
+                let mut socket = self.dial_socket(&node.address, settings).await?;
                 let initial = request_frame_for(
                     ctx,
                     service,
@@ -976,7 +1116,7 @@ impl Client {
                     stream_timeout,
                 );
                 socket.send(initial).await?;
-                Ok::<Stream, Error>(Stream {
+                Ok(Stream {
                     socket,
                     context: ctx.clone(),
                     service: service.to_owned(),
@@ -988,26 +1128,9 @@ impl Client {
                     input_closed: false,
                     peer_closed: false,
                 })
-            })
-            .await;
-            match opened {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(err)) if err.code == 408 && attempt < retries => {
-                    attempt += 1;
-                    tracing::warn!(code = err.code, attempt, "retrying stream open");
-                }
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
-                    let err = self.timeout_error(ctx, service, endpoint);
-                    if attempt < retries {
-                        attempt += 1;
-                        tracing::warn!(code = err.code, attempt, "retrying stream open");
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-        }
+            },
+        )
+        .await
     }
 
     async fn attempt(
@@ -1017,16 +1140,24 @@ impl Client {
         endpoint: &str,
         body: Bytes,
         content_type: &str,
-        timeout: Duration,
+        settings: &CallSettings,
     ) -> Result<Bytes> {
-        let node = self.select_node(service).await?;
+        let node = self.select_node_with(service, settings).await?;
         let id = self.next_id();
-        let mut frame = unary_frame(ctx, service, endpoint, &id, content_type, body, timeout);
-        if self.options.conn_close {
+        let mut frame = unary_frame(
+            ctx,
+            service,
+            endpoint,
+            &id,
+            content_type,
+            body,
+            settings.connection_timeout(),
+        );
+        if settings.conn_close {
             frame.header_set("Connection", "close");
         }
 
-        let (mut socket, created) = self.acquire_socket(&node.address).await?;
+        let (mut socket, created) = self.acquire_socket(&node.address, settings).await?;
         let exchange = async {
             socket.send(frame).await?;
             socket.recv().await
@@ -1035,7 +1166,7 @@ impl Client {
         let response = match exchange.await {
             Ok(response) => response,
             Err(err) => {
-                self.release_socket(&node.address, socket, created, false)
+                self.release_socket(&node.address, socket, created, false, settings.conn_close)
                     .await;
                 return Err(err);
             }
@@ -1050,8 +1181,14 @@ impl Client {
             self.selector.mark(&node, true).await;
             Ok(response.body)
         };
-        self.release_socket(&node.address, socket, created, result.is_ok())
-            .await;
+        self.release_socket(
+            &node.address,
+            socket,
+            created,
+            result.is_ok(),
+            settings.conn_close,
+        )
+        .await;
         result
     }
 
@@ -1062,6 +1199,7 @@ impl Client {
     async fn acquire_socket(
         &self,
         address: &str,
+        settings: &CallSettings,
     ) -> Result<(Box<dyn crate::transport::Socket>, Instant)> {
         loop {
             let expired = {
@@ -1080,7 +1218,7 @@ impl Client {
                 None => break,
             }
         }
-        let socket = self.dial_socket(address).await?;
+        let socket = self.dial_socket(address, settings).await?;
         Ok((socket, Instant::now()))
     }
 
@@ -1091,8 +1229,9 @@ impl Client {
         socket: Box<dyn crate::transport::Socket>,
         created: Instant,
         ok: bool,
+        conn_close: bool,
     ) {
-        if !ok || self.options.conn_close || !socket.reusable() {
+        if !ok || conn_close || !socket.reusable() {
             self.close_socket(socket).await;
             return;
         }
@@ -1124,47 +1263,44 @@ impl Client {
         }
     }
 
-    fn connection_timeout(&self) -> Duration {
-        if self.options.connection_timeout.is_zero() {
-            DEFAULT_CONNECTION_TIMEOUT
-        } else {
-            self.options.connection_timeout
-        }
-    }
-
-    fn dial_timeout(&self) -> Duration {
-        if self.options.dial_timeout.is_zero() {
-            DEFAULT_DIAL_TIMEOUT
-        } else {
-            self.options.dial_timeout
-        }
-    }
-
     /// Dials `address` with Go's separate `DialTimeout`.
-    async fn dial_socket(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
-        match tokio::time::timeout(self.dial_timeout(), self.transport.dial(address)).await {
+    async fn dial_socket(
+        &self,
+        address: &str,
+        settings: &CallSettings,
+    ) -> Result<Box<dyn crate::transport::Socket>> {
+        let timeout = settings.dial_timeout();
+        match tokio::time::timeout(timeout, self.transport.dial(address)).await {
             Ok(result) => result,
             Err(_) => Err(Error::timeout(
                 "go.micro.client",
-                format!("dial {address} timed out after {:?}", self.dial_timeout()),
+                format!("dial {address} timed out after {timeout:?}"),
             )),
         }
     }
 
-    fn timeout_for(&self, ctx: &Context) -> Result<Duration> {
+    fn timeout_for(&self, ctx: &Context, settings: &CallSettings) -> Result<Duration> {
         match ctx.remaining() {
-            Some(remaining) if remaining.is_zero() => Err(self.timeout_error(ctx, "", "")),
-            Some(remaining) => Ok(remaining.min(self.options.timeout)),
-            None => Ok(self.options.timeout),
+            Some(remaining) if remaining.is_zero() => {
+                Err(self.timeout_error(ctx, "", "", settings))
+            }
+            Some(remaining) => Ok(remaining.min(settings.timeout)),
+            None => Ok(settings.timeout),
         }
     }
 
-    fn timeout_error(&self, ctx: &Context, service: &str, endpoint: &str) -> Error {
+    fn timeout_error(
+        &self,
+        ctx: &Context,
+        service: &str,
+        endpoint: &str,
+        settings: &CallSettings,
+    ) -> Error {
         Error::timeout(
             "go.micro.client",
             format!(
                 "call {service}.{endpoint} timed out (client timeout {:?}, remaining {:?})",
-                self.options.timeout,
+                settings.timeout,
                 ctx.remaining()
             ),
         )
@@ -1183,6 +1319,7 @@ impl Client {
 
 struct BaseCall {
     client: Client,
+    settings: CallSettings,
 }
 
 #[async_trait]
@@ -1196,7 +1333,7 @@ impl CallHandler for BaseCall {
         content_type: &str,
     ) -> Result<Bytes> {
         self.client
-            .call_raw_inner(ctx, service, endpoint, body, content_type)
+            .call_raw_inner(ctx, service, endpoint, body, content_type, &self.settings)
             .await
     }
 }
@@ -1224,6 +1361,7 @@ impl CallHandler for WrappedCall {
 
 struct BaseStreamOpener {
     client: Client,
+    settings: CallSettings,
 }
 
 #[async_trait]
@@ -1237,7 +1375,7 @@ impl StreamOpener for BaseStreamOpener {
         content_type: &str,
     ) -> Result<Stream> {
         self.client
-            .stream_raw_inner(ctx, service, endpoint, body, content_type)
+            .stream_raw_inner(ctx, service, endpoint, body, content_type, &self.settings)
             .await
     }
 }
@@ -2374,6 +2512,146 @@ mod tests {
             .await
             .expect("call with per-call address");
         assert_eq!(response["per_call"], true);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn per_call_settings_control_deadline_and_conn_close() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("per-call-settings")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Inspect",
+                |ctx, _body| async move {
+                    let bounded = ctx
+                        .remaining()
+                        .is_some_and(|remaining| remaining <= Duration::from_millis(50));
+                    let connection = ctx.value("Connection").unwrap_or_default().to_owned();
+                    codec::json::encode(&(bounded, connection))
+                },
+            )))
+            .expect("inspect handler");
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Slow",
+                |_ctx, _body| async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(Bytes::from_static(br#"{"ok":true}"#))
+                },
+            )))
+            .expect("slow handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        );
+        let (bounded, connection): (bool, String) = client
+            .call_with_context_options(
+                &Context::new("inspect"),
+                "per-call-settings",
+                "Test.Inspect",
+                &serde_json::json!({}),
+                CallOptions {
+                    connection_timeout: Some(Duration::from_millis(20)),
+                    conn_close: Some(true),
+                    retries: Some(0),
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect("inspect call");
+        assert!(bounded, "per-call connection timeout was not sent");
+        assert_eq!(connection, "close");
+
+        let error = client
+            .call_with_context_options::<_, serde_json::Value>(
+                &Context::new("slow"),
+                "per-call-settings",
+                "Test.Slow",
+                &serde_json::json!({}),
+                CallOptions {
+                    timeout: Some(Duration::from_millis(10)),
+                    retries: Some(0),
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect_err("per-call timeout must bound the call");
+        assert_eq!(error.code, 408);
+
+        let response: serde_json::Value = client
+            .call("per-call-settings", "Test.Slow", &serde_json::json!({}))
+            .await
+            .expect("client default timeout still applies");
+        assert_eq!(response["ok"], true);
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn per_call_retries_override_the_client() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("per-call-retries")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Retry",
+                move |_ctx, _body| {
+                    let calls = Arc::clone(&handler_calls);
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(Error::timeout("test", "retry"))
+                        } else {
+                            Ok(Bytes::from_static(br#"{"ok":true}"#))
+                        }
+                    }
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            retries: 0,
+            ..Options::default()
+        });
+        let response: serde_json::Value = client
+            .call_with_context_options(
+                &Context::new("retry"),
+                "per-call-retries",
+                "Test.Retry",
+                &serde_json::json!({}),
+                CallOptions {
+                    retries: Some(1),
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect("per-call retry succeeds");
+        assert_eq!(response["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         server.stop().await.expect("stop");
     }
