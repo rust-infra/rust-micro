@@ -727,6 +727,7 @@ mod tests {
     #[test]
     fn service_metadata_is_advertised_on_the_node() {
         let mut options = Options::new("meta");
+        options.registry = Arc::new(MemoryRegistry::new());
         options
             .metadata
             .insert("region".to_owned(), "eu".to_owned());

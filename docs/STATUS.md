@@ -3,7 +3,7 @@
 Milestone definitions live in [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md);
 this file tracks what of them is actually built.
 
-Verified on this machine on 2026-12-12 (macOS, rustc 1.102.0-nightly):
+Verified on this machine on 2026-12-13 (macOS, rustc 1.100.1 stable):
 
 ```text
 cargo fmt --all -- --check                         clean
@@ -12,12 +12,13 @@ cargo clippy -p micro-plugins --all-features --all-targets -- -D warnings
 cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
 cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
-cargo test -p micro-plugins --all-features         pass
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ./tests/go-interop/run.sh                          pass, 25 leaf cases, 0 skipped
-./tests/proto-interop/run.sh                       pass, 2 unary + 3 streaming
-./tests/plugin-interop/run.sh                      pass, Rust 18/18 + Go cross-language
 ```
+
+The `cargo test -p micro-plugins --all-features`, `tests/proto-interop`, and
+`tests/plugin-interop` results were last verified on 2026-12-12; this run did
+not repeat them.
 
 The all-features driver checks set `PROTOC` from
 `tests/proto-interop/dumper`, so they do not depend on a system protobuf
@@ -56,11 +57,10 @@ active multicast IPv4 interface, and writes
 `tests/go-interop/interop-report.json`. A failed, timed-out, or skipped test
 fails the gate. Its mDNS and Go→Rust length-framed H2C cases use documented test
 adapters; the scripts and tests do not benchmark every official transport
-combination. The 2026-12-12 local run used a temporary, uncommitted loopback
-opt-in (`INTEROP_ALLOW_LOOPBACK=1` with `INTEROP_MDNS_INTERFACE=lo0`) because
-the installed Tailscale network extension blocked direct multicast sends on en0.
-The committed gate still rejects loopback; CI must select a real multicast
-interface.
+combination. The 2026-12-13 local run passed the committed gate on en0 with no
+loopback opt-in; an earlier 2026-12-12 run needed a temporary loopback opt-in
+while the Tailscale network extension blocked multicast. The committed gate
+still rejects loopback; CI selects a real multicast interface.
 
 ## M1 — kernel and protocol foundation
 
@@ -80,7 +80,7 @@ interface.
 | `server` | routing table, structured errors, Go-compatible context metadata (`Micro-*` plus `Local`/`Remote`), legacy `X-Micro-*` aliases, Go-shaped node metadata (`server`/`protocol` = `mucp`) and `<service>-<id>` node ids, endpoint request/response schemas, Go `Debug.Health`/`Stats`/`Trace`/`Log`/`MessageBus` endpoints with Go protobuf responses (installed by `Service` composition, not `Server::new`), a configurable `TraceStore` defaulting to a process-wide 256-entry span ring (`service.Endpoint` names) shared with opt-in client tracing, a configurable `DebugLogStore` defaulting to a 1024-entry buffer, `Connection: close` handling, registration retry, register check, and TTL renewal (90s TTL, 30s interval), stream endpoints in the registry record, wildcard binds advertised as a local interface IP, graceful stop, and public bidirectional `server::Stream` |
 | `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints and `MICRO_PROXY`/`MICRO_NETWORK`/`MICRO_NETWORK_ADDRESS` rewrites, unary calls with the Go `Timeout`/`Accept` headers, per-client request-id sequence, and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout), per-call address/timeout/connection-timeout/dial-timeout/retry/`ConnClose` overrides resolved once (`CallOptions`), a shared unary/stream retry-on-408 backoff policy, broker-backed `publish` with Go event headers, optional outbound trace spans (`with_tracing`) backed by an injectable `TraceStore`, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder with registration TTL/interval/check options, `MICRO_*`/flag wiring, Go-order lifecycle (listen → broker connect → register check/register, reverse shutdown), idempotent start/stop with startup rollback, initial registration failures logged and retried by renewal, SIGINT/SIGTERM/SIGQUIT shutdown, injectable trace/debug-log stores shared by the server and client, Debug endpoint installation, `subscribe` with subscriber endpoint advertising, `publish` with Go event headers, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
-| `cmd` | env+flag parsing, the Go default `http` broker, and registry/broker/transport/store/cache driver factories |
+| `cmd` | env+flag parsing with Go's `server_metadata` spelling, the Go default `http` broker, and registry/broker/transport/store/cache driver factories |
 | `debug` | `Debug.Health`, `Debug.Stats`, `Debug.Trace`, `Debug.Log`, `Debug.MessageBus` |
 
 Tests cover the kernel and both HTTP versions, streams, broker delivery, common
@@ -113,8 +113,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
 * `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset.
 * `cache`: `MemoryCache` and `FileCache`.
 * `config`: dotted-path merge, JSON file loading, `FileWatcher` hot reload via
-  `notify`, and a unified `Source::{File, Env, Args, Memory}` interface merged
-  in declaration order by `Config::from_sources`.
+  `notify`, Go-style `-`/`_` flag paths, and a unified
+  `Source::{File, Env, Args, Memory}` interface merged in declaration order by
+  `Config::from_sources`.
 * `auth`: `NoopAuth`, HS256 `JwtAuth` (issue/verify/rules), and an
   `auth::handler_wrapper` that enforces `Rule` and attaches the account.
 * `events`: memory event store with replay and live streams.

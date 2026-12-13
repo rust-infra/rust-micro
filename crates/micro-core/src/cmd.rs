@@ -276,7 +276,7 @@ impl Config {
             "store_address" => self.store_address = split_addresses(value),
             "cache" => self.cache = value.to_owned(),
             "cache_address" => self.cache_address = split_addresses(value),
-            "metadata" => {
+            "metadata" | "server_metadata" => {
                 for pair in value.split(',') {
                     if let Some((key, value)) = pair.split_once('=') {
                         self.metadata
@@ -492,6 +492,20 @@ mod tests {
     #[test]
     fn default_broker_matches_go_http_broker() {
         assert_eq!(Config::default().broker, "http");
+    }
+
+    #[test]
+    fn parses_go_server_metadata_spelling() -> Result<()> {
+        let config = Config::from_parts(
+            &args(&["--server_metadata=env=prod"]),
+            &[("MICRO_SERVER_METADATA".to_owned(), "region=eu".to_owned())],
+        )?;
+        assert_eq!(config.metadata.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(
+            config.metadata.get("region").map(String::as_str),
+            Some("eu")
+        );
+        Ok(())
     }
 
     #[test]

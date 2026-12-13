@@ -58,7 +58,7 @@ impl std::fmt::Debug for Options {
 }
 
 impl Options {
-    /// Defaults: `http` transport, `memory` registry, random id.
+    /// Defaults: `http` transport, the feature-default registry, random id.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
@@ -72,7 +72,7 @@ impl Options {
             advertise: String::new(),
             metadata: BTreeMap::new(),
             transport: crate::transport::http_or_memory(),
-            registry: Arc::new(crate::registry::memory::MemoryRegistry::new()),
+            registry: crate::registry::default_registry(),
             broker: "http".to_owned(),
             wrappers: Vec::new(),
             register_ttl: Duration::from_secs(90),

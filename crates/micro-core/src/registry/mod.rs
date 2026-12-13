@@ -231,6 +231,19 @@ pub trait Registry: Send + Sync + 'static {
     fn string(&self) -> String;
 }
 
+/// Default registry: `mdns` when the feature is on, otherwise `memory`.
+#[must_use]
+pub fn default_registry() -> std::sync::Arc<dyn Registry> {
+    #[cfg(feature = "mdns")]
+    {
+        std::sync::Arc::new(mdns::MdnsRegistry::new())
+    }
+    #[cfg(not(feature = "mdns"))]
+    {
+        std::sync::Arc::new(memory::MemoryRegistry::new())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,7 +100,7 @@ impl Config {
                     format!("invalid flag {argument}"),
                 ));
             }
-            config.set(key.to_ascii_lowercase().replace('-', "."), value);
+            config.set(key.to_ascii_lowercase().replace(['-', '_'], "."), value);
             index += 1;
         }
         Ok(config)
@@ -386,6 +386,13 @@ mod tests {
         assert_eq!(config.get("server.address"), Some(":9100"));
         assert_eq!(config.get("name"), Some("memory"));
         assert_eq!(config.get("mode"), Some("prod"));
+        Ok(())
+    }
+
+    #[test]
+    fn flag_underscores_become_nested_paths() -> Result<()> {
+        let config = Config::from_args(&["--server_address=:9200".to_owned()])?;
+        assert_eq!(config.get("server.address"), Some(":9200"));
         Ok(())
     }
 
