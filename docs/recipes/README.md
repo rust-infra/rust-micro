@@ -14,6 +14,7 @@ the mistakes agents make most often.
 | Share application state | [state.md](state.md) |
 | Write deterministic tests | [testing.md](testing.md) |
 | Generate a service from `.proto` | [proto.md](proto.md) |
+| Build a custom tool with the `micro-cli` library | [library.md](library.md) |
 | Enable etcd, NATS, and other drivers | [plugins.md](plugins.md) |
 | Host a web service or API gateway | [web-api.md](web-api.md) |
 

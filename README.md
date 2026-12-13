@@ -58,6 +58,35 @@ Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
 environment).
 
+## Library API
+
+`micro-cli` is also a library; the `micro` binary is a thin wrapper. Reuse its
+generation, scaffolding, describe, and client helpers from your own tooling:
+
+```rust
+use micro_cli::{generate, scaffold};
+
+fn main() -> micro_cli::Result<()> {
+    let output = generate::run(&generate::Options {
+        protos: vec!["proto/greeter.proto".into()],
+        ..generate::Options::default()
+    })?;
+    println!("wrote {}", output.bindings.display());
+
+    struct BusinessTemplate;
+    impl scaffold::Template for BusinessTemplate {
+        fn files(&self, options: &scaffold::Options) -> micro_cli::Result<Vec<scaffold::File>> {
+            Ok(vec![scaffold::File {
+                path: "src/business.rs".into(),
+                contents: format!("// {}\n", options.name),
+            }])
+        }
+    }
+    scaffold::run(&scaffold::Options::new("orders"), &BusinessTemplate)?;
+    Ok(())
+}
+```
+
 If you are using Codex, Claude Code, or another coding agent, start with the
 task recipes: [`docs/recipes/README.md`](docs/recipes/README.md).
 

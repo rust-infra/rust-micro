@@ -142,6 +142,8 @@ registry semantics, service groups, and the full Go/Rust matrix.
   not a renamed `/rpc` call.
 * `micro` CLI: `services`, `describe`, `generate`, `call`, `stream`, `health`,
   `plugins`, `new`, `help`.
+  `micro-cli` is both a library and a binary; `generate`, `scaffold`,
+  `describe`, and `runtime` are reusable by custom business tooling.
   `micro generate` wraps `micro-build` for `.proto` files, defaults to
   `src/generated` plus `src/services` implementation scaffolds, and emits
   relative includes plus an optional JSON descriptor. Existing service files

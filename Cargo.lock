@@ -2084,6 +2084,7 @@ dependencies = [
  "micro-build",
  "micro-core",
  "micro-plugins",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
