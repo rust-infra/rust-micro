@@ -264,11 +264,8 @@ impl StreamHandler for MessageBusHandler {
         if stream.request_raw().is_some() {
             send_bus_reply(stream, proto).await?;
         }
-        loop {
-            match stream.recv_raw().await {
-                Ok(Some(_)) => send_bus_reply(stream, proto).await?,
-                Ok(None) | Err(_) => break,
-            }
+        while let Ok(Some(_)) = stream.recv_raw().await {
+            send_bus_reply(stream, proto).await?;
         }
         Ok(())
     }
