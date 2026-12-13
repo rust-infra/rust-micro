@@ -104,7 +104,9 @@ src/
 `greeter_service.rs` is an editable implementation skeleton for the proto
 service. Existing service files and `services/mod.rs` are never overwritten, so
 implementations survive regeneration. Each generated method returns a
-structured 500 error until you replace the stub.
+structured 500 error until you replace the stub. When a generator upgrade adds
+new scaffold fields, regenerate into a clean directory or add those fields to
+existing service files manually.
 
 Wire the generated modules from `src/main.rs` or `src/lib.rs`:
 
@@ -123,11 +125,16 @@ use rust_micro::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let service = Service::builder().name("greeter").build()?;
+    let service = Service::builder().name(services::Greeter::NAME).build()?;
     services::register_greeter(service.server())?;
     service.run().await
 }
 ```
+
+Generated service traits expose the default registry name as
+`const NAME: &'static str`, and each scaffold mirrors it as `Greeter::NAME`.
+Override the constant in your implementation if the deployed service name
+differs from the proto service name.
 
 Keep using `micro_build::Builder` in `build.rs` when generation should happen
 automatically during Cargo builds.
