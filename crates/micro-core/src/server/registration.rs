@@ -204,14 +204,8 @@ fn build_service_record(
     node_metadata.insert("transport".to_owned(), options.transport.string());
     node_metadata.insert("server".to_owned(), "mucp".to_owned());
     // Go always has a broker and records its driver name; the HTTP broker is
-    // the default when this server was built without one.
-    node_metadata.insert(
-        "broker".to_owned(),
-        options
-            .broker
-            .as_ref()
-            .map_or_else(|| "http".to_owned(), |b| b.string()),
-    );
+    // the default when the composition root did not supply one.
+    node_metadata.insert("broker".to_owned(), options.broker.clone());
     node_metadata.insert("registry".to_owned(), options.registry.string());
     node_metadata.insert("protocol".to_owned(), "mucp".to_owned());
 

@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use crate::broker::Broker;
 use crate::debug_log::DebugLogStore;
 use crate::errors::Result;
 use crate::registry::Registry;
@@ -32,8 +31,8 @@ pub struct Options {
     pub transport: Arc<dyn Transport>,
     /// Registry.
     pub registry: Arc<dyn Registry>,
-    /// Broker, needed for subscriber endpoints.
-    pub broker: Option<Arc<dyn Broker>>,
+    /// Broker driver name advertised in the node metadata.
+    pub broker: String,
     /// Handler wrappers, applied outermost first.
     pub wrappers: Vec<HandlerWrapper>,
     /// Registration TTL in seconds, matching Go's `RegisterTTL`.
@@ -72,7 +71,7 @@ impl Options {
             metadata: BTreeMap::new(),
             transport: crate::transport::http_or_memory(),
             registry: Arc::new(crate::registry::memory::MemoryRegistry::new()),
-            broker: None,
+            broker: "http".to_owned(),
             wrappers: Vec::new(),
             register_ttl: Duration::from_secs(90),
             register_interval: Duration::from_secs(30),

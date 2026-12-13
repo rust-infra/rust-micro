@@ -728,7 +728,9 @@ impl Builder {
             metadata: self.metadata.clone(),
             transport: Arc::clone(&transport),
             registry: Arc::clone(&registry),
-            broker: broker.clone(),
+            broker: broker
+                .as_ref()
+                .map_or_else(|| "http".to_owned(), |b| b.string()),
             wrappers: self.wrappers,
             register_ttl,
             register_interval,
@@ -736,6 +738,7 @@ impl Builder {
             trace: Arc::clone(&trace),
             debug_log: Arc::clone(&debug_log),
         }));
+        crate::debug::register(&server);
 
         for handler in self.handlers {
             server.handle(handler)?;
@@ -1196,6 +1199,27 @@ mod tests {
         assert_eq!(reply, bytes::Bytes::from_static(b"hi"));
 
         service.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn build_installs_debug_endpoints_and_broker_metadata() {
+        let broker: Arc<dyn Broker> = Arc::new(MemoryBroker::new());
+        let service = Service::builder()
+            .name("debug-composed")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::clone(&broker))
+            .build()
+            .expect("service");
+
+        for endpoint in ["Debug.Health", "Debug.Stats", "Debug.Trace"] {
+            assert!(
+                service.server().handler(endpoint).is_some(),
+                "missing {endpoint}"
+            );
+        }
+        let record = service.server().service_record();
+        assert_eq!(record.nodes[0].metadata["broker"], "memory");
     }
 
     #[test]

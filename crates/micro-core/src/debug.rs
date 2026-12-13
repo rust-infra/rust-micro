@@ -436,6 +436,7 @@ mod tests {
             debug_log: Arc::clone(&debug_log) as Arc<dyn DebugLogStore>,
             ..Options::new("debug")
         }));
+        register(&server);
         server
             .handle(Arc::new(HandlerFunc::new(
                 "Echo.Call",
@@ -507,6 +508,7 @@ mod tests {
             debug_log: Arc::clone(&log_store) as Arc<dyn DebugLogStore>,
             ..Options::new("debug-log")
         }));
+        register(&server);
         server.start().await.expect("start");
 
         let mut socket = transport
@@ -546,6 +548,7 @@ mod tests {
             registry: Arc::clone(&registry) as Arc<dyn Registry>,
             ..Options::new("debug-bus")
         }));
+        register(&server);
         server.start().await.expect("start");
 
         let mut socket = transport

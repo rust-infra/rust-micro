@@ -76,12 +76,15 @@ impl std::fmt::Debug for Server {
 }
 
 impl Server {
-    /// Builds a server, registering `Debug.Health` and `Debug.Stats`.
+    /// Builds a server without installing `Debug.*` endpoints.
+    ///
+    /// [`crate::debug::register`] installs them; [`crate::service::Service`]
+    /// does so as part of composition.
     #[must_use]
     pub fn new(options: Options) -> Self {
         let trace = Arc::clone(&options.trace);
         let debug_log = Arc::clone(&options.debug_log);
-        let server = Self {
+        Self {
             options: Arc::new(options),
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
             stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
@@ -97,9 +100,7 @@ impl Server {
             debug_log,
             started: SystemTime::now(),
             uptime: Instant::now(),
-        };
-        crate::debug::register(&server);
-        server
+        }
     }
 
     /// Configuration.
@@ -402,6 +403,7 @@ mod tests {
             ..Options::new("echo")
         };
         let server = Arc::new(Server::new(options));
+        crate::debug::register(&server);
         server
             .handle(Arc::new(HandlerFunc::new(
                 "Echo.Call",
@@ -632,6 +634,18 @@ mod tests {
         );
 
         server.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn server_new_does_not_install_debug_endpoints() {
+        let server = Server::new(Options::new("bare"));
+        assert!(server.handler("Debug.Health").is_none());
+        assert!(server.handler("Debug.Stats").is_none());
+
+        crate::debug::register(&server);
+        assert!(server.handler("Debug.Health").is_some());
+        assert!(server.handler("Debug.Stats").is_some());
+        assert!(server.handler("Debug.Trace").is_some());
     }
 
     #[tokio::test]
