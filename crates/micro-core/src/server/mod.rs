@@ -415,8 +415,10 @@ pub struct Server {
     listener: Mutex<Option<Box<dyn Listener>>>,
     bound: Arc<RwLock<Option<SocketAddr>>>,
     running: AtomicBool,
+    registered: Arc<AtomicBool>,
     cancel: Mutex<CancellationToken>,
     renewal: Mutex<Option<JoinHandle<()>>>,
+    accept: Mutex<Option<JoinHandle<()>>>,
     state: Arc<ServerState>,
 }
 
@@ -441,8 +443,10 @@ impl Server {
             listener: Mutex::new(None),
             bound: Arc::new(RwLock::new(None)),
             running: AtomicBool::new(false),
+            registered: Arc::new(AtomicBool::new(false)),
             cancel: Mutex::new(CancellationToken::new()),
             renewal: Mutex::new(None),
+            accept: Mutex::new(None),
             state: Arc::new(ServerState::new()),
         };
         crate::debug::register(&server);
@@ -481,6 +485,12 @@ impl Server {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// Whether this node is currently registered.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
     }
 
     /// Adds a handler.
@@ -594,17 +604,24 @@ impl Server {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let listener = self
-            .options
-            .transport
-            .listen(&self.options.address)
-            .await
-            .map_err(|err| {
-                Error::service_unavailable(
+        // A stopped server carries a cancelled token; replace it so a restarted
+        // server's accept and renewal loops run again.
+        {
+            let mut cancel = self.cancel.lock();
+            if cancel.is_cancelled() {
+                *cancel = CancellationToken::new();
+            }
+        }
+        let listener = match self.options.transport.listen(&self.options.address).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                return Err(Error::service_unavailable(
                     "go.micro.server",
                     format!("listen {}: {err}", self.options.address),
-                )
-            })?;
+                ));
+            }
+        };
         let addr = listener.addr();
         *self.bound.write() = Some(addr);
         *self.listener.lock() = Some(listener);
@@ -619,7 +636,7 @@ impl Server {
         let state = Arc::clone(&self.state);
         let mut listener = self.listener.lock().take();
 
-        tokio::spawn(tracing::Instrument::instrument(
+        let accept = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 let Some(listener) = listener.as_mut() else {
                     return;
@@ -666,19 +683,29 @@ impl Server {
             },
             tracing::Span::current(),
         ));
+        *self.accept.lock() = Some(accept);
 
         Ok(())
     }
 
     /// Stops accepting and closes the listener.
     ///
+    /// Waits for in-flight connection tasks to be cancelled and for the
+    /// listener to close before returning.
+    ///
     /// # Errors
-    /// Never fails today; kept fallible to match the Go signature.
+    /// Propagates a listener close failure.
     pub async fn stop(&self) -> Result<()> {
         self.running.store(false, Ordering::SeqCst);
         self.cancel.lock().cancel();
         if let Some(handle) = self.renewal.lock().take() {
             handle.abort();
+        }
+        let accept = self.accept.lock().take();
+        if let Some(handle) = accept
+            && let Err(err) = handle.await
+        {
+            tracing::warn!(error = %err, "server accept task failed");
         }
         let listener = self.listener.lock().take();
         if let Some(mut listener) = listener {
@@ -719,12 +746,15 @@ impl Server {
                 .await
             {
                 Ok(()) => {
-                    self.ensure_renewal();
+                    self.registered.store(true, Ordering::Relaxed);
+                    self.start_renewal();
                     return Ok(());
                 }
                 Err(err) => {
                     last_error = Some(err);
-                    tokio::time::sleep(crate::util::go_backoff(attempt + 1)).await;
+                    if attempt + 1 < 3 {
+                        tokio::time::sleep(crate::util::go_backoff(attempt + 1)).await;
+                    }
                 }
             }
         }
@@ -741,10 +771,26 @@ impl Server {
         if let Some(handle) = self.renewal.lock().take() {
             handle.abort();
         }
-        self.options
+        let result = self
+            .options
             .registry
             .deregister(self.service_record())
-            .await
+            .await;
+        if result.is_ok() {
+            self.registered.store(false, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Runs the configured pre-registration health check.
+    ///
+    /// # Errors
+    /// Propagates the check's error.
+    pub(crate) async fn check_registration(&self) -> Result<()> {
+        match &self.options.register_check {
+            Some(check) => check().await,
+            None => Ok(()),
+        }
     }
 
     fn register_options(&self) -> registry::RegisterOptions {
@@ -754,7 +800,7 @@ impl Server {
         }
     }
 
-    fn ensure_renewal(&self) {
+    pub(crate) fn start_renewal(&self) {
         let interval = self.options.register_interval;
         if interval.is_zero() {
             return;
@@ -769,12 +815,12 @@ impl Server {
         let stream_handlers = Arc::clone(&self.stream_handlers);
         let subscribers = Arc::clone(&self.subscriber_endpoints);
         let bound = Arc::clone(&self.bound);
+        let registered = Arc::clone(&self.registered);
         *renewal = Some(tokio::spawn(tracing::Instrument::instrument(
             async move {
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
-                let mut registered = true;
                 loop {
                     tokio::select! {
                         _ = token.cancelled() => break,
@@ -783,7 +829,7 @@ impl Server {
                                 && let Err(err) = check().await
                             {
                                 tracing::warn!(error = %err, "register check failed");
-                                if !registered {
+                                if !registered.load(Ordering::Relaxed) {
                                     continue;
                                 }
                                 let record = build_service_record(
@@ -793,10 +839,10 @@ impl Server {
                                     &stream_handlers,
                                     &subscribers,
                                 );
-                                if let Err(err) = options.registry.deregister(record).await {
-                                    tracing::warn!(error = %err, "deregister after failed register check failed");
+                                match options.registry.deregister(record).await {
+                                    Ok(()) => registered.store(false, Ordering::Relaxed),
+                                    Err(err) => tracing::warn!(error = %err, "deregister after failed register check failed"),
                                 }
-                                registered = false;
                                 // Go's registrar falls through and registers
                                 // again on the same tick after deregistering.
                             }
@@ -812,7 +858,7 @@ impl Server {
                                 ..Default::default()
                             };
                             match options.registry.register(record, renew).await {
-                                Ok(()) => registered = true,
+                                Ok(()) => registered.store(true, Ordering::Relaxed),
                                 Err(err) => tracing::warn!(error = %err, "registry renewal failed"),
                             }
                         }

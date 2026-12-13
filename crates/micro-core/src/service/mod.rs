@@ -18,7 +18,14 @@
 //! # Ok(()) }
 //! ```
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -30,7 +37,9 @@ use crate::{
     errors::{Error, Result},
     registry::Registry,
     selector::{RandomSelector, Selector},
-    server::{Handler, HandlerWrapper, Options as ServerOptions, Server, StreamHandler},
+    server::{
+        Handler, HandlerWrapper, Options as ServerOptions, RegisterCheck, Server, StreamHandler,
+    },
     transport::Transport,
 };
 
@@ -45,6 +54,7 @@ pub struct Service {
     registry: Arc<dyn Registry>,
     broker: Option<Arc<dyn Broker>>,
     transport: Arc<dyn Transport>,
+    started: AtomicBool,
 }
 
 /// A modular-monolith group of services sharing one registry and broker.
@@ -322,29 +332,79 @@ impl Service {
             .await
     }
 
-    /// Starts the server and registers with the registry.
+    /// Starts the service using go-micro's lifecycle order.
+    ///
+    /// Listens on the transport, connects the broker, runs the registration
+    /// check, then registers. A failed initial check or registration is logged
+    /// and retried by the renewal loop, matching Go's `rpcServer.Start`. Bind
+    /// or broker connection failures roll back the partial startup.
     ///
     /// # Errors
-    /// Propagates bind or registry failures.
+    /// Propagates bind or broker connection failures.
     pub async fn start(&self) -> Result<()> {
-        self.server.start().await?;
-        self.server.register().await?;
-        if let Some(broker) = &self.broker {
-            broker.connect().await?;
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Ok(());
         }
+
+        let mut broker_connected = false;
+        let startup: Result<()> = async {
+            self.server.start().await?;
+            if let Some(broker) = &self.broker {
+                broker.connect().await?;
+                broker_connected = true;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = startup {
+            self.started.store(false, Ordering::SeqCst);
+            if let Err(rollback) = self.server.stop().await {
+                tracing::warn!(error = %rollback, "server startup rollback failed");
+            }
+            if broker_connected
+                && let Some(broker) = &self.broker
+                && let Err(rollback) = broker.disconnect().await
+            {
+                tracing::warn!(error = %rollback, "broker startup rollback failed");
+            }
+            return Err(err);
+        }
+
+        match self.server.check_registration().await {
+            Ok(()) => {
+                if let Err(err) = self.server.register().await {
+                    tracing::warn!(error = %err, "initial registration failed");
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "initial register check failed"),
+        }
+        self.server.start_renewal();
         Ok(())
     }
 
-    /// Deregisters and stops the server.
+    /// Deregisters, stops the server, then disconnects the broker.
+    ///
+    /// Safe to call more than once.
     ///
     /// # Errors
-    /// Propagates registry or transport failures.
+    /// Propagates a listener close failure.
     pub async fn stop(&self) -> Result<()> {
-        if let Some(broker) = &self.broker {
-            let _ = broker.disconnect().await;
+        if !self.started.swap(false, Ordering::SeqCst) {
+            return Ok(());
         }
-        let _ = self.server.deregister().await;
-        self.server.stop().await
+        if self.server.is_registered()
+            && let Err(err) = self.server.deregister().await
+        {
+            tracing::warn!(error = %err, "deregister failed");
+        }
+        let stopped = self.server.stop().await;
+        if let Some(broker) = &self.broker
+            && let Err(err) = broker.disconnect().await
+        {
+            tracing::warn!(error = %err, "broker disconnect failed");
+        }
+        stopped
     }
 
     /// Runs until `SIGINT`/`SIGTERM`, then shuts down gracefully.
@@ -408,6 +468,7 @@ pub struct Builder {
     subscriber_wrappers: Vec<SubscriberWrapper>,
     register_ttl: Option<Duration>,
     register_interval: Option<Duration>,
+    register_check: Option<RegisterCheck>,
 }
 
 impl Default for Builder {
@@ -431,6 +492,7 @@ impl Default for Builder {
             subscriber_wrappers: Vec::new(),
             register_ttl: None,
             register_interval: None,
+            register_check: None,
         }
     }
 }
@@ -547,6 +609,14 @@ impl Builder {
         self
     }
 
+    /// Health check run before initial registration and on every renewal,
+    /// matching Go's `RegisterCheck`.
+    #[must_use]
+    pub fn register_check(mut self, check: RegisterCheck) -> Self {
+        self.register_check = Some(check);
+        self
+    }
+
     /// Client options.
     #[must_use]
     pub fn client_options(mut self, options: ClientOptions) -> Self {
@@ -637,7 +707,7 @@ impl Builder {
             wrappers: self.wrappers,
             register_ttl,
             register_interval,
-            register_check: None,
+            register_check: self.register_check,
         }));
 
         for handler in self.handlers {
@@ -670,16 +740,288 @@ impl Builder {
             registry,
             broker,
             transport,
+            started: AtomicBool::new(false),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
     use crate::{
-        registry::memory::MemoryRegistry, server::HandlerFunc, transport::memory::MemoryTransport,
+        broker::{Message as BrokerMessage, Subscriber, memory::MemoryBroker},
+        registry::memory::MemoryRegistry,
+        server::HandlerFunc,
+        transport::{Listener, Socket, memory::MemoryTransport},
     };
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+
+    impl Events {
+        fn push(&self, event: &'static str) {
+            self.0.lock().push(event);
+        }
+
+        fn snapshot(&self) -> Vec<&'static str> {
+            self.0.lock().clone()
+        }
+    }
+
+    struct RecordingTransport {
+        inner: MemoryTransport,
+        events: Events,
+    }
+
+    #[async_trait]
+    impl Transport for RecordingTransport {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
+            self.inner.dial(address).await
+        }
+
+        async fn listen(&self, address: &str) -> Result<Box<dyn Listener>> {
+            self.events.push("listen");
+            Ok(Box::new(RecordingListener {
+                inner: self.inner.listen(address).await?,
+                events: self.events.clone(),
+            }))
+        }
+
+        fn string(&self) -> String {
+            self.inner.string()
+        }
+    }
+
+    struct RecordingListener {
+        inner: Box<dyn Listener>,
+        events: Events,
+    }
+
+    #[async_trait]
+    impl Listener for RecordingListener {
+        async fn accept(&mut self) -> Result<Box<dyn Socket>> {
+            self.inner.accept().await
+        }
+
+        fn addr(&self) -> std::net::SocketAddr {
+            self.inner.addr()
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            self.events.push("close");
+            self.inner.close().await
+        }
+    }
+
+    struct RecordingRegistry {
+        inner: MemoryRegistry,
+        events: Events,
+        failures: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Registry for RecordingRegistry {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn register(
+            &self,
+            service: crate::registry::Service,
+            opts: crate::registry::RegisterOptions,
+        ) -> Result<()> {
+            self.events.push("register");
+            if self.failures.load(Ordering::SeqCst) > 0 {
+                self.failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(Error::service_unavailable("test", "register failed"));
+            }
+            self.inner.register(service, opts).await
+        }
+
+        async fn deregister(&self, service: crate::registry::Service) -> Result<()> {
+            self.events.push("deregister");
+            self.inner.deregister(service).await
+        }
+
+        async fn get_service(&self, name: &str) -> Result<crate::registry::Service> {
+            self.inner.get_service(name).await
+        }
+
+        async fn list_services(&self) -> Result<Vec<crate::registry::Service>> {
+            self.inner.list_services().await
+        }
+
+        async fn watch(
+            &self,
+            opts: crate::registry::WatchOptions,
+        ) -> Result<Box<dyn crate::registry::Watcher>> {
+            self.inner.watch(opts).await
+        }
+
+        fn string(&self) -> String {
+            self.inner.string()
+        }
+    }
+
+    struct RecordingBroker {
+        inner: MemoryBroker,
+        events: Events,
+    }
+
+    #[async_trait]
+    impl Broker for RecordingBroker {
+        async fn connect(&self) -> Result<()> {
+            self.events.push("broker.connect");
+            self.inner.connect().await
+        }
+
+        async fn disconnect(&self) -> Result<()> {
+            self.events.push("broker.disconnect");
+            self.inner.disconnect().await
+        }
+
+        async fn publish(&self, topic: &str, message: BrokerMessage) -> Result<()> {
+            self.inner.publish(topic, message).await
+        }
+
+        async fn subscribe(
+            &self,
+            topic: &str,
+            handler: crate::broker::Handler,
+        ) -> Result<Box<dyn Subscriber>> {
+            self.inner.subscribe(topic, handler).await
+        }
+
+        fn string(&self) -> String {
+            self.inner.string()
+        }
+    }
+
+    struct LifecycleFixture {
+        service: Service,
+        registry: Arc<RecordingRegistry>,
+        events: Events,
+    }
+
+    fn lifecycle_fixture(
+        name: &str,
+        failures: usize,
+        register_interval: Duration,
+        check: Option<RegisterCheck>,
+    ) -> LifecycleFixture {
+        let events = Events::default();
+        let registry = Arc::new(RecordingRegistry {
+            inner: MemoryRegistry::new(),
+            events: events.clone(),
+            failures: Arc::new(std::sync::atomic::AtomicUsize::new(failures)),
+        });
+        let broker: Arc<dyn Broker> = Arc::new(RecordingBroker {
+            inner: MemoryBroker::new(),
+            events: events.clone(),
+        });
+        let transport: Arc<dyn Transport> = Arc::new(RecordingTransport {
+            inner: MemoryTransport::new(),
+            events: events.clone(),
+        });
+
+        let mut builder = Service::builder()
+            .name(name)
+            .registry(Arc::clone(&registry) as Arc<dyn Registry>)
+            .transport(transport)
+            .broker(broker)
+            .register_interval(register_interval);
+        if let Some(check) = check {
+            builder = builder.register_check(check);
+        }
+        let service = builder.build().expect("service");
+        LifecycleFixture {
+            service,
+            registry,
+            events,
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_uses_go_start_and_stop_order() {
+        let LifecycleFixture {
+            service, events, ..
+        } = lifecycle_fixture("lifecycle", 0, Duration::ZERO, None);
+
+        service.start().await.expect("start");
+        service.start().await.expect("idempotent start");
+        assert!(service.server().is_registered());
+        assert_eq!(events.snapshot(), ["listen", "broker.connect", "register"]);
+
+        service.stop().await.expect("stop");
+        service.stop().await.expect("idempotent stop");
+        assert!(!service.server().is_registered());
+        assert_eq!(
+            events.snapshot(),
+            [
+                "listen",
+                "broker.connect",
+                "register",
+                "deregister",
+                "close",
+                "broker.disconnect",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_registration_failure_is_retried_by_renewal() {
+        let LifecycleFixture {
+            service, registry, ..
+        } = lifecycle_fixture("registration-retry", 3, Duration::from_millis(50), None);
+
+        service
+            .start()
+            .await
+            .expect("start tolerates registration failure");
+        assert!(!service.server().is_registered());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !service.server().is_registered() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("renewal never registered the node");
+
+        assert!(
+            registry.get_service("registration-retry").await.is_ok(),
+            "renewal did not reach the registry"
+        );
+        service.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn failed_register_check_skips_initial_registration() {
+        let check: RegisterCheck =
+            Arc::new(|| Box::pin(async { Err(Error::service_unavailable("test", "unhealthy")) }));
+        let LifecycleFixture {
+            service,
+            registry,
+            events,
+        } = lifecycle_fixture("unhealthy", 0, Duration::from_millis(20), Some(check));
+
+        service.start().await.expect("start");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!service.server().is_registered());
+        assert!(
+            !events.snapshot().contains(&"register"),
+            "an unhealthy node must not register"
+        );
+        assert!(registry.get_service("unhealthy").await.is_err());
+
+        service.stop().await.expect("stop");
+    }
 
     #[test]
     fn builder_sets_registration_options() {
