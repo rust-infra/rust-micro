@@ -111,6 +111,8 @@ registry semantics, service groups, and the full Go/Rust matrix.
 **Done.**
 
 * `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset.
+  `FileStore` uses Go's record JSON names (`Key`, `Value`, `Metadata`,
+  `ExpiresAt`) and still reads the legacy lowercase shape.
 * `cache`: `MemoryCache` and `FileCache`.
 * `config`: dotted-path merge, JSON file loading, `FileWatcher` hot reload via
   `notify`, Go-style `-`/`_` flag paths, and a unified
@@ -119,7 +121,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
 * `auth`: `NoopAuth`, HS256 and Go-compatible RS256 `JwtAuth` (base64 PEM
   keys, `type`/`scopes`/`metadata`/`sub`/`iss`/`exp` claims, 15-minute default),
   and an `auth::handler_wrapper` that enforces `Rule` and attaches the account.
-* `events`: memory event store with replay and live streams.
+* `events`: memory event store with replay and live streams; event JSON uses
+  Go's `ID`/`Topic`/`Timestamp`/`Metadata`/`Payload` names, base64 payloads,
+  and RFC3339 timestamps.
 * `Debug.Trace` exposes the Go tracer's span ring buffer (inbound spans plus opt-in outbound client spans, `service.Endpoint` names, duration, error metadata).
 * The `otel` feature bridges W3C `traceparent` into/out of the Micro trace ids and exports spans to an OTLP/gRPC endpoint when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 

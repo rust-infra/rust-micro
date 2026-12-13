@@ -63,6 +63,20 @@ and `exp`. Issuer values are returned to the caller but not enforced during
 verification, matching `jwt.Library`'s default validation. HS256 remains
 available through `JwtAuth::new` for Rust-only deployments.
 
+### 2.6 Events JSON
+
+An events `Event` serializes with Go's field names:
+`ID`, `Topic`, `Timestamp`, `Metadata`, and `Payload`. `Payload` is base64 in
+JSON, and `Timestamp` is RFC3339. Deserialization also accepts the previous
+lowercase Rust field names and integer timestamps.
+
+### 2.7 File Store JSON
+
+Each file-store record uses Go's record shape: `Key`, `Value` (base64),
+`Metadata`, and `ExpiresAt` (RFC3339; Go's zero time means no expiry). The
+legacy lowercase map remains readable so existing development stores can be
+opened after upgrade.
+
 ## 3. Code Style & `tracing` Standards
 
 Full specification: [`docs/CODE_STYLE.md`](./CODE_STYLE.md). Summary of the enforced rules:

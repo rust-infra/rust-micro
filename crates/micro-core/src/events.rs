@@ -18,16 +18,27 @@ use crate::errors::Result;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     /// Event id.
+    #[serde(rename = "ID", alias = "id")]
     pub id: String,
     /// Topic.
+    #[serde(rename = "Topic", alias = "topic")]
     pub topic: String,
     /// Unix seconds.
+    #[serde(
+        rename = "Timestamp",
+        alias = "timestamp",
+        with = "crate::util::timestamp"
+    )]
     pub timestamp: i64,
     /// Headers.
-    #[serde(default)]
+    #[serde(rename = "Metadata", alias = "metadata", default)]
     pub metadata: BTreeMap<String, String>,
-    /// Payload, base64 in JSON.
-    #[serde(with = "serde_bytes")]
+    /// Payload, base64 in Go's JSON encoding.
+    #[serde(
+        rename = "Payload",
+        alias = "payload",
+        with = "crate::util::base64_bytes"
+    )]
     pub payload: Vec<u8>,
 }
 
@@ -184,5 +195,41 @@ mod tests {
             .expect("timeout")
             .expect("event");
         assert_eq!(event.payload, bytes::Bytes::from_static(b"live"));
+    }
+
+    #[test]
+    fn event_json_matches_go_field_names_and_encodings() {
+        let event = Event {
+            id: "event-1".to_owned(),
+            topic: "orders".to_owned(),
+            timestamp: 1_700_000_000,
+            metadata: BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
+            payload: b"hello".to_vec(),
+        };
+        let json = serde_json::to_value(&event).expect("encode");
+        assert_eq!(json["ID"], "event-1");
+        assert_eq!(json["Topic"], "orders");
+        assert_eq!(json["Timestamp"], "2023-11-14T22:13:20Z");
+        assert_eq!(json["Metadata"]["tenant"], "acme");
+        assert_eq!(json["Payload"], "aGVsbG8=");
+        assert!(json.get("id").is_none());
+        assert!(json.get("payload").is_none());
+
+        let decoded: Event = serde_json::from_value(json).expect("decode");
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn event_json_accepts_legacy_lowercase_and_offsets() {
+        let decoded: Event = serde_json::from_value(serde_json::json!({
+            "id": "event-2",
+            "topic": "orders",
+            "timestamp": "2023-11-15T06:13:20+08:00",
+            "metadata": {},
+            "payload": [104, 105]
+        }))
+        .expect("decode legacy");
+        assert_eq!(decoded.timestamp, 1_700_000_000);
+        assert_eq!(decoded.payload, b"hi");
     }
 }

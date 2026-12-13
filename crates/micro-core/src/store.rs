@@ -181,6 +181,115 @@ pub struct FileStore {
     records: std::sync::Arc<RwLock<BTreeMap<String, Record>>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct FileRecord {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "Value", with = "crate::util::base64_bytes")]
+    value: Vec<u8>,
+    #[serde(rename = "Metadata", default)]
+    _metadata: BTreeMap<String, serde_json::Value>,
+    #[serde(rename = "ExpiresAt", with = "expires_at", default)]
+    expires_at: Option<i64>,
+}
+
+impl FileRecord {
+    fn from_record(record: &Record) -> Self {
+        Self {
+            key: record.key.clone(),
+            value: record.value.clone(),
+            _metadata: BTreeMap::new(),
+            expires_at: (record.expiry != 0).then_some(record.expiry),
+        }
+    }
+
+    fn into_record(self) -> Record {
+        Record {
+            key: self.key,
+            value: self.value,
+            expiry: self.expires_at.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacyFileRecord {
+    #[serde(default)]
+    key: String,
+    #[serde(with = "crate::util::base64_bytes")]
+    value: Vec<u8>,
+    #[serde(default)]
+    expiry: i64,
+}
+
+mod expires_at {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
+    pub(super) fn serialize<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value = match value {
+            Some(seconds) => crate::util::timestamp::format(*seconds),
+            None => Ok(ZERO_TIME.to_owned()),
+        };
+        serializer.serialize_str(&value.map_err(serde::ser::Error::custom)?)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Text(String),
+            Integer(i64),
+            Null,
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Text(value) if value.starts_with("0001-01-01T00:00:00") => Ok(None),
+            Wire::Text(value) => crate::util::timestamp::parse(&value)
+                .map(Some)
+                .map_err(de::Error::custom),
+            Wire::Integer(value) => Ok((value != 0).then_some(value)),
+            Wire::Null => Ok(None),
+        }
+    }
+}
+
+fn decode_records(raw: &[u8]) -> std::result::Result<BTreeMap<String, Record>, serde_json::Error> {
+    if let Ok(records) = serde_json::from_slice::<Vec<FileRecord>>(raw) {
+        return Ok(records
+            .into_iter()
+            .map(|record| (record.key.clone(), record.into_record()))
+            .collect());
+    }
+
+    let legacy: BTreeMap<String, LegacyFileRecord> = serde_json::from_slice(raw)?;
+    Ok(legacy
+        .into_iter()
+        .map(|(map_key, record)| {
+            let key = if record.key.is_empty() {
+                map_key
+            } else {
+                record.key
+            };
+            (
+                key.clone(),
+                Record {
+                    key,
+                    value: record.value,
+                    expiry: record.expiry,
+                },
+            )
+        })
+        .collect())
+}
+
 impl FileStore {
     /// Opens (or creates) a store at `path`.
     #[must_use]
@@ -198,7 +307,12 @@ impl FileStore {
     }
 
     async fn persist(&self) -> Result<()> {
-        let snapshot = self.records.read().clone();
+        let snapshot: Vec<FileRecord> = self
+            .records
+            .read()
+            .values()
+            .map(FileRecord::from_record)
+            .collect();
         let encoded = serde_json::to_vec_pretty(&snapshot).map_err(|err| {
             crate::errors::Error::internal_server_error(
                 "go.micro.store.file",
@@ -241,7 +355,7 @@ impl Store for FileStore {
             }
             Err(err) => return Err(file_error("read", &self.path, err)),
         };
-        let records: BTreeMap<String, Record> = serde_json::from_slice(&raw).map_err(|err| {
+        let records = decode_records(&raw).map_err(|err| {
             crate::errors::Error::bad_request(
                 "go.micro.store.file",
                 format!("decode {}: {err}", self.path.display()),
@@ -429,5 +543,82 @@ mod tests {
         reopened.delete("a/1").await.expect("delete");
         assert!(reopened.read("a/1").await.expect("read").is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn file_store_json_uses_go_record_names_and_encodings() {
+        let path = std::env::temp_dir().join(format!(
+            "{}.json",
+            crate::util::unique_id("rust-micro-store-shape")
+        ));
+        let store = FileStore::new(&path);
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "a/1".to_owned(),
+                    value: b"one".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+
+        let raw = tokio::fs::read_to_string(&path).await.expect("read file");
+        let records: Vec<serde_json::Value> = serde_json::from_str(&raw).expect("decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["Key"], "a/1");
+        assert_eq!(records[0]["Value"], "b25l");
+        assert_eq!(records[0]["Metadata"], serde_json::json!({}));
+        assert_eq!(records[0]["ExpiresAt"], "0001-01-01T00:00:00Z");
+        assert!(records[0].get("key").is_none());
+        assert!(records[0].get("value").is_none());
+
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn file_store_reads_legacy_lowercase_records() {
+        let path = std::env::temp_dir().join(format!(
+            "{}.json",
+            crate::util::unique_id("rust-micro-store-legacy")
+        ));
+        tokio::fs::write(
+            &path,
+            r#"{"a/1":{"key":"a/1","value":[111,110,101],"expiry":0}}"#,
+        )
+        .await
+        .expect("write legacy");
+
+        let store = FileStore::new(&path);
+        store.init().await.expect("init");
+        assert_eq!(
+            store
+                .read("a/1")
+                .await
+                .expect("read")
+                .expect("record")
+                .value,
+            b"one"
+        );
+
+        store
+            .write(
+                Record {
+                    key: "a/2".to_owned(),
+                    value: b"two".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("rewrite");
+        let raw = tokio::fs::read_to_string(&path).await.expect("read file");
+        let records: Vec<serde_json::Value> = serde_json::from_str(&raw).expect("decode");
+        assert_eq!(records[0]["Key"], "a/1");
+        assert_eq!(records[1]["Key"], "a/2");
+
+        let _ = tokio::fs::remove_file(&path).await;
     }
 }
