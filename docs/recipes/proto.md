@@ -131,9 +131,8 @@ async fn main() -> Result<()> {
 }
 ```
 
-Generated service traits expose the default registry name as
-`const NAME: &'static str`, and each scaffold mirrors it as `Greeter::NAME`.
-Override the constant in your implementation if the deployed service name
+Each generated service scaffold exposes the default registry name as
+`Greeter::NAME`. Edit the constant in the scaffold if the deployed service name
 differs from the proto service name.
 
 Keep using `micro_build::Builder` in `build.rs` when generation should happen

@@ -97,9 +97,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
   `service_builder()`, including every handler.
 * `micro-build` uses `prost-build` plus a vendored `protoc`, emits prost message
   types, a server trait, typed client stubs, streaming stubs, and an optional
-  `rust_micro.json` service descriptor. Service traits include a default `NAME`
-  constant derived from the proto service, and CLI-generated service scaffolds
-  mirror it as `ServiceType::NAME`. The facade includes a generated fixture
+  `rust_micro.json` service descriptor. CLI-generated service scaffolds include
+  a default `NAME` constant derived from the proto service. The facade includes
+  a generated fixture
   in its test build, so the generator is compile-tested end to end.
   `tests/proto-interop` compares its descriptor against the real Go
   `protoc-gen-micro`.

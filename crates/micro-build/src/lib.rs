@@ -377,7 +377,10 @@ fn service_scaffold(
     )?;
     write_line(
         &mut source,
-        format!("    pub const NAME: &'static str = <Self as {trait_name}>::NAME;"),
+        format!(
+            "    pub const NAME: &'static str = \"{}\";",
+            snake_case(service_name)
+        ),
     )?;
     write_line(&mut source, "}")?;
     write_line(&mut source, "")?;
@@ -496,17 +499,6 @@ fn emit_service(
     write_line(
         out,
         format!("\tpub trait {trait_name}: Send + Sync + 'static {{"),
-    )?;
-    write_line(
-        out,
-        format!("\t\t/// Default registry name derived from the proto service `{service_name}`."),
-    )?;
-    write_line(
-        out,
-        format!(
-            "\t\tconst NAME: &'static str = \"{}\";",
-            snake_case(service_name)
-        ),
     )?;
     for method in &service.method {
         emit_trait_method(out, file, method, packages)?;
@@ -934,7 +926,7 @@ service Greeter {
         assert!(source.contains("pub trait GreeterService"));
         assert!(source.contains("pub struct GreeterClient"));
         assert!(source.contains("Greeter.Hello"));
-        assert!(source.contains("const NAME: &'static str = \"greeter\";"));
+        assert!(!source.contains("const NAME"));
         assert!(source.contains("register_greeter"));
         assert!(out.join("demo.v1.rs").is_file());
         assert!(out.join("rust_micro.json").is_file());
@@ -965,9 +957,7 @@ service Greeter {
         let scaffold = std::fs::read_to_string(&scaffold_path).expect("scaffold");
         assert!(scaffold.contains("pub struct Greeter"));
         assert!(scaffold.contains("impl GreeterService for Greeter"));
-        assert!(
-            scaffold.contains("pub const NAME: &'static str = <Self as GreeterService>::NAME;")
-        );
+        assert!(scaffold.contains("pub const NAME: &'static str = \"greeter\";"));
         assert!(scaffold.contains("crate::generated::demo::v1::HelloRequest"));
         assert!(scaffold.contains("register_greeter"));
         let module = std::fs::read_to_string(service_dir.join("mod.rs")).expect("module");
