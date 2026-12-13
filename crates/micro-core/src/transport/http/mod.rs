@@ -186,7 +186,7 @@ impl Transport for HttpTransport {
     }
 
     async fn listen(&self, address: &str) -> Result<Box<dyn Listener>> {
-        let address = super::normalize_address(strip_scheme(address), 8080);
+        let address = super::normalize_listen_address(strip_scheme(address), 8080);
         let listener = TcpListener::bind(&address).await.map_err(|err| {
             Error::service_unavailable(
                 "go.micro.transport.http",

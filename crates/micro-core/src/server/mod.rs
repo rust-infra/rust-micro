@@ -10,7 +10,7 @@
 
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -141,7 +141,10 @@ impl Server {
         &self.options.id
     }
 
-    /// Bound address, once started.
+    /// Address advertised to peers once started.
+    ///
+    /// A wildcard bind is replaced with a local interface IP, matching Go's
+    /// `addr.Extract`.
     #[must_use]
     pub fn address(&self) -> Option<String> {
         self.bound.read().as_ref().map(ToString::to_string)
@@ -288,11 +291,12 @@ impl Server {
                 ));
             }
         };
-        let addr = listener.addr();
+        let bound = listener.addr();
+        let addr = advertised_address(bound);
         *self.bound.write() = Some(addr);
         *self.listener.lock() = Some(listener);
 
-        tracing::info!(address = %addr, "server listening");
+        tracing::info!(address = %addr, bound = %bound, "server listening");
 
         let cancel = self.cancel.lock().clone();
         let handlers = Arc::clone(&self.handlers);
@@ -381,6 +385,18 @@ impl Server {
     }
 }
 
+/// Replaces a wildcard bind address with a local interface IP, matching Go's
+/// `addr.Extract`, so registry peers receive a dialable node address.
+fn advertised_address(bound: SocketAddr) -> SocketAddr {
+    if !bound.ip().is_unspecified() {
+        return bound;
+    }
+    let ip = crate::util::local_ip()
+        .filter(IpAddr::is_ipv4)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    SocketAddr::new(ip, bound.port())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -397,6 +413,19 @@ mod tests {
         registry::{Registry, memory::MemoryRegistry},
         transport::{Message as Frame, Transport, memory::MemoryTransport},
     };
+
+    #[tokio::test]
+    async fn wildcard_bind_advertises_a_dialable_address() {
+        let server = Server::new(Options::new("wildcard"));
+        server.start().await.expect("start");
+        let address: SocketAddr = server
+            .address()
+            .expect("bound")
+            .parse()
+            .expect("socket address");
+        assert!(!address.ip().is_unspecified());
+        server.stop().await.expect("stop");
+    }
 
     #[test]
     fn new_generates_a_bare_id_when_empty() {

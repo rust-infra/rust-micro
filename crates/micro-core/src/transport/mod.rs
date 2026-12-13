@@ -163,6 +163,26 @@ pub fn normalize_address(address: &str, default_port: u16) -> String {
     }
 }
 
+/// Normalises a listen address.
+///
+/// A missing host and `:port` bind every IPv4 interface, matching Go's
+/// `net.Listen("tcp", ":port")`; an explicit host is kept.
+#[must_use]
+pub fn normalize_listen_address(address: &str, default_port: u16) -> String {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return format!("0.0.0.0:{default_port}");
+    }
+    if let Some(port) = trimmed.strip_prefix(':') {
+        return format!("0.0.0.0:{port}");
+    }
+    if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:{default_port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +193,19 @@ mod tests {
         assert_eq!(normalize_address("127.0.0.1", 8080), "127.0.0.1:8080");
         assert_eq!(normalize_address("", 8080), "127.0.0.1:8080");
         assert_eq!(normalize_address("0.0.0.0:9000", 8080), "0.0.0.0:9000");
+    }
+
+    #[test]
+    fn listen_addresses_default_to_every_interface() {
+        assert_eq!(normalize_listen_address(":8081", 8080), "0.0.0.0:8081");
+        assert_eq!(normalize_listen_address("", 8080), "0.0.0.0:8080");
+        assert_eq!(
+            normalize_listen_address("127.0.0.1", 8080),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_listen_address("0.0.0.0:9000", 8080),
+            "0.0.0.0:9000"
+        );
     }
 }

@@ -621,18 +621,16 @@ impl Registry for MdnsRegistry {
         Ok(())
     }
 
-    async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
+    async fn register(&self, service: Service, _opts: RegisterOptions) -> Result<()> {
         if service.name.is_empty() {
             return Err(Error::bad_request(
                 "go.micro.registry.mdns",
                 "service name is required",
             ));
         }
-        let ttl = if opts.ttl > 0 {
-            u32::try_from(opts.ttl).unwrap_or(self.ttl)
-        } else {
-            self.ttl
-        };
+        // Go's mDNS registry always publishes DNS-SD's 120s default TTL and
+        // ignores the registry RegisterTTL option.
+        let ttl = self.ttl;
         let key = format!("{}/{}", service.name, service.version);
         self.entries.write().insert(key, service.clone());
         self.local_services

@@ -21,7 +21,7 @@ pub struct Options {
     pub version: String,
     /// Node id; generated when empty.
     pub id: String,
-    /// Listen address (`:0` picks a free port).
+    /// Listen address (`:0` binds every IPv4 interface and picks a free port).
     pub address: String,
     /// Address advertised in the registry; defaults to the bound address.
     pub advertise: String,
