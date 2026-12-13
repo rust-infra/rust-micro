@@ -7,6 +7,7 @@ use micro_core::{
     errors::{Error, Result},
     registry::Service as RegistryService,
 };
+use semver::Version;
 use serde::Serialize;
 
 /// Command usage text.
@@ -233,7 +234,8 @@ pub fn select_latest(
     Ok((selected, version))
 }
 
-/// Orders versions numerically, then by pre-release/release and raw label.
+/// Orders semantic versions with `semver`, falling back to numeric/release/raw
+/// ordering for labels such as `latest` or `v1`.
 #[must_use]
 pub fn compare_versions(left: &str, right: &str) -> Ordering {
     version_key(left).cmp(&version_key(right))
@@ -252,6 +254,13 @@ fn version_key(version: &str) -> VersionKey<'_> {
         .or_else(|| version.strip_prefix('V'))
         .filter(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
         .unwrap_or(version);
+    if let Ok(parsed) = Version::parse(without_v) {
+        return VersionKey {
+            numeric: Some(vec![parsed.major, parsed.minor, parsed.patch]),
+            release: parsed.pre.is_empty(),
+            raw: version,
+        };
+    }
     let without_build = without_v
         .split_once('+')
         .map_or(without_v, |(head, _)| head);
@@ -418,6 +427,15 @@ mod tests {
         let (_, version) = select_latest("greeter", named)?;
         assert_eq!(version, "latest");
         Ok(())
+    }
+
+    #[test]
+    fn compares_semver_and_falls_back_for_named_versions() {
+        assert_eq!(compare_versions("1.9.0", "1.10.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0-alpha", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0+a", "1.0.0+b"), Ordering::Less);
+        assert_eq!(compare_versions("latest", "beta"), Ordering::Greater);
     }
 
     #[test]

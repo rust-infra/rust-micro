@@ -2085,6 +2085,7 @@ dependencies = [
  "micro-build",
  "micro-core",
  "micro-plugins",
+ "semver",
  "serde",
  "serde_json",
  "tokio",
