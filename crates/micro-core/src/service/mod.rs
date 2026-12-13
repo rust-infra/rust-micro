@@ -224,7 +224,7 @@ impl Service {
         &self.version
     }
 
-    /// Node id.
+    /// Service id, matching Go's `Options.Id`.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
@@ -409,7 +409,7 @@ impl Service {
         stopped
     }
 
-    /// Runs until `SIGINT`/`SIGTERM`, then shuts down gracefully.
+    /// Runs until `SIGINT`/`SIGTERM`/`SIGQUIT`, then shuts down gracefully.
     ///
     /// # Errors
     /// Propagates startup failures.
@@ -439,9 +439,24 @@ async fn wait_for_shutdown() {
             return;
         }
     };
+    let mut quit = match signal(SignalKind::quit()) {
+        Ok(signal) => Some(signal),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot listen for SIGQUIT");
+            None
+        }
+    };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        _ = async {
+            match quit.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
     }
 }
 
@@ -710,7 +725,7 @@ impl Builder {
         };
 
         let id = if self.id.is_empty() {
-            crate::util::unique_id(&self.name)
+            crate::util::unique_id("")
         } else {
             self.id
         };
@@ -1223,6 +1238,38 @@ mod tests {
     }
 
     #[test]
+    fn node_id_combines_service_name_and_bare_server_id() {
+        let service = Service::builder()
+            .name("node-id")
+            .id("server-1")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::new(MemoryBroker::new()))
+            .build()
+            .expect("service");
+        assert_eq!(service.id(), "server-1");
+        assert_eq!(service.server().id(), "server-1");
+        let record = service.server().service_record();
+        assert_eq!(record.nodes[0].id, "node-id-server-1");
+    }
+
+    #[test]
+    fn generated_ids_are_bare_and_node_ids_are_prefixed() {
+        let service = Service::builder()
+            .name("generated-id")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::new(MemoryBroker::new()))
+            .build()
+            .expect("service");
+        let id = service.id().to_owned();
+        assert!(!id.is_empty());
+        assert!(!id.starts_with("generated-id-"));
+        let record = service.server().service_record();
+        assert_eq!(record.nodes[0].id, format!("generated-id-{id}"));
+    }
+
+    #[test]
     fn requires_a_name() {
         let err = Service::builder().build().expect_err("name required");
         assert_eq!(err.code, 400);
@@ -1251,6 +1298,7 @@ mod tests {
             .name("subscriber-endpoint")
             .registry(Arc::new(MemoryRegistry::new()))
             .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::new(MemoryBroker::new()))
             .build()
             .expect("service");
         let subscriber = service

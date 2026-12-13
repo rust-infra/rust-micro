@@ -209,13 +209,16 @@ fn build_service_record(
     node_metadata.insert("registry".to_owned(), options.registry.string());
     node_metadata.insert("protocol".to_owned(), "mucp".to_owned());
 
+    // Go registers nodes as `<service>-<id>`; `Options.id` stays bare.
+    let node_id = format!("{}-{}", options.name, options.id);
+
     registry::Service {
         name: options.name.clone(),
         version: options.version.clone(),
         metadata: BTreeMap::new(),
         endpoints,
         nodes: vec![registry::Node {
-            id: options.id.clone(),
+            id: node_id,
             address,
             metadata: node_metadata,
         }],

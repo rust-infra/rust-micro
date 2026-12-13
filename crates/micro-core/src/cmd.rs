@@ -148,7 +148,8 @@ impl Default for Config {
             registry: default_registry(),
             registry_address: Vec::new(),
             registry_interface: None,
-            broker: "memory".to_owned(),
+            // Go's `broker.DefaultBroker` is the HTTP broker.
+            broker: "http".to_owned(),
             broker_address: Vec::new(),
             transport: default_transport(),
             http_version: "http1".to_owned(),
@@ -486,6 +487,11 @@ mod tests {
         let config = Config::from_parts(&args(&["--http-version=h2c"]), &[])?;
         assert_eq!(config.http_version, "h2c");
         Ok(())
+    }
+
+    #[test]
+    fn default_broker_matches_go_http_broker() {
+        assert_eq!(Config::default().broker, "http");
     }
 
     #[test]

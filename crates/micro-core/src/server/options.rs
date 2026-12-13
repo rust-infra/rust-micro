@@ -64,7 +64,9 @@ impl Options {
         let name = name.into();
         Self {
             version: "latest".to_owned(),
-            id: crate::util::unique_id(&name),
+            // Go keeps a bare id here and prefixes it with the service name
+            // when building the registry node id.
+            id: crate::util::unique_id(""),
             name,
             address: ":0".to_owned(),
             advertise: String::new(),

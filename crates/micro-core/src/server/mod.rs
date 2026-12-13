@@ -81,7 +81,10 @@ impl Server {
     /// [`crate::debug::register`] installs them; [`crate::service::Service`]
     /// does so as part of composition.
     #[must_use]
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        if options.id.is_empty() {
+            options.id = crate::util::unique_id("");
+        }
         let trace = Arc::clone(&options.trace);
         let debug_log = Arc::clone(&options.debug_log);
         Self {
@@ -131,7 +134,8 @@ impl Server {
         &self.options.name
     }
 
-    /// Node id.
+    /// Server id, matching Go's `Options.Id`; the registry node id is
+    /// `<name>-<id>`.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.options.id
@@ -376,6 +380,7 @@ impl Server {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -392,6 +397,17 @@ mod tests {
         registry::{Registry, memory::MemoryRegistry},
         transport::{Message as Frame, Transport, memory::MemoryTransport},
     };
+
+    #[test]
+    fn new_generates_a_bare_id_when_empty() {
+        let mut options = Options::new("empty-id");
+        options.id.clear();
+        let server = Server::new(options);
+        assert!(!server.id().is_empty());
+        assert!(!server.id().starts_with("empty-id-"));
+        let record = server.service_record();
+        assert_eq!(record.nodes[0].id, format!("empty-id-{}", server.id()));
+    }
 
     async fn echo_server() -> (Arc<Server>, MemoryRegistry, MemoryTransport) {
         let registry = MemoryRegistry::new();
