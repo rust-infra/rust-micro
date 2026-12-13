@@ -3242,14 +3242,17 @@ name = "rust-micro"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "micro-build",
  "micro-core",
  "micro-macros",
  "micro-plugins",
  "prost",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
 ]
 

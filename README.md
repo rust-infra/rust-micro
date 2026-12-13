@@ -47,6 +47,8 @@ cargo run --example greeter                       # mDNS + HTTP on :8080
 cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
 cargo run -p micro-cli -- stream greeter Greeter.Chat '{}'
 cargo run -p micro-cli -- services                 # registry listing
+cargo run -p micro-cli -- describe greeter --latest --json
+cargo run -p micro-cli -- describe greeter --version 1.0.0 --json
 cargo run -p micro-cli -- plugins                  # driver availability
 cargo run -p micro-cli --features plugins -- plugins # compile external drivers into the CLI
 ```
@@ -54,6 +56,9 @@ cargo run -p micro-cli --features plugins -- plugins # compile external drivers 
 Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
 environment).
+
+If you are using Codex, Claude Code, or another coding agent, start with the
+task recipes: [`docs/recipes/README.md`](docs/recipes/README.md).
 
 The facade exposes feature flags for `jwt`, `otel`, `grpc`, `etcd`, `consul`,
 `nats`, `redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated
@@ -119,6 +124,9 @@ and sets `offline = true`.
   `tracing` observability standard.
 * [`docs/STATUS.md`](docs/STATUS.md) — what is implemented, what is blocked, and
   why.
+* [`docs/recipes/README.md`](docs/recipes/README.md) — task-oriented recipes for
+  unary endpoints, streams, pub/sub, middleware, auth, state, testing, proto
+  generation, and external drivers.
 
 ## Checks
 
@@ -129,5 +137,6 @@ cargo test --workspace
 ./tests/go-interop/run.sh
 ./tests/proto-interop/run.sh
 ./tests/plugin-interop/run.sh   # Docker-backed M5 matrix
+cargo test -p micro-cli --test cli_describe -- --ignored # multicast-capable interface
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

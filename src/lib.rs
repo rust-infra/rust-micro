@@ -7,19 +7,38 @@
 //!
 //! ```no_run
 //! use rust_micro::prelude::*;
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! pub struct HelloRequest {
+//!     pub name: String,
+//! }
+//!
+//! #[derive(Serialize, Deserialize)]
+//! pub struct HelloResponse {
+//!     pub greeting: String,
+//! }
+//!
+//! #[derive(Default)]
+//! pub struct Greeter;
+//!
+//! #[rust_micro::service(name = "greeter")]
+//! impl Greeter {
+//!     pub async fn hello(&self, req: HelloRequest) -> Result<HelloResponse> {
+//!         Ok(HelloResponse {
+//!             greeting: format!("hello {}", req.name),
+//!         })
+//!     }
+//! }
 //!
 //! # async fn run() -> rust_micro::Result<()> {
-//! let service = Service::builder()
-//!     .name("greeter")
-//!     .handle(Arc::new(HandlerFunc::new(
-//!         "Greeter.Hello",
-//!         |_ctx, body| async move { Ok(body) },
-//!     )))
-//!     .build()?;
-//!
+//! let service = Greeter::service_builder().build()?;
 //! service.run().await
 //! # }
 //! ```
+//!
+//! `#[rust_micro::service]` is the recommended path. The lower-level
+//! `server::HandlerFunc` remains available for dynamic routing.
 //!
 //! See `docs/ARCHITECTURE.md` for the protocol contract and
 //! `docs/CODE_STYLE.md` for the conventions this crate is held to.
@@ -31,6 +50,8 @@ extern crate self as rust_micro;
 
 /// The kernel, for code that wants to be explicit about the split.
 pub use micro_core as core;
+/// `#[async_trait]`; use as `#[rust_micro::async_trait]`.
+pub use micro_core::async_trait::async_trait;
 pub use micro_core::{
     Context, Error, Result, api, async_trait, auth, broker, bytes, cache, cmd, codec, config,
     context, debug, debug_log, errors, events, logger, metadata, registry, selector, server,
