@@ -155,7 +155,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
 | `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe, `amqps` TLS with a trusted CA chain (lapin has no insecure-verification hook) |
 | `kafka` | krafka idempotent producer and consumer groups with committed offsets (Kafka 3.9+); `queue` selects the group; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
-| `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite |
+| `sql` | sqlx `Any` store for Postgres, MySQL, and SQLite, defaulting to Go's `micro` database/schema and `micro` table, with `store_database`/`store_table` options and native binary values |
 
 `docker-compose.yml` and `tests/plugin-interop/run.sh` define the infrastructure
 matrix. The complete wrapper was run end to end with every Compose host port

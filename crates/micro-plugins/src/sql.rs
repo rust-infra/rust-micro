@@ -1,12 +1,12 @@
 //! SQL store driver for Postgres, MySQL, and SQLite.
 //!
-//! Values are base64-encoded text so one table definition works across all three
-//! backends.
+//! The default database/schema and table names are Go Micro's `micro`/`micro`.
+//! Identifiers are restricted to ASCII letters, digits, and underscores so they
+//! can be quoted safely; values are stored as native binary columns.
 
 use std::sync::{Arc, Once};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use micro_core::{
     errors::{Error, Result},
     store::{ListOptions, Record, Store, WriteOptions},
@@ -16,15 +16,31 @@ use tokio::sync::Mutex;
 
 static INSTALL_DRIVERS: Once = Once::new();
 
+const DEFAULT_DATABASE: &str = "micro";
+const DEFAULT_TABLE: &str = "micro";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Postgres,
+    MySql,
+    Sqlite,
+}
+
 /// SQL-backed store.
 pub struct SqlStore {
     url: String,
+    database: String,
+    table: String,
     pool: Mutex<Option<AnyPool>>,
 }
 
 impl std::fmt::Debug for SqlStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlStore").field("url", &self.url).finish()
+        f.debug_struct("SqlStore")
+            .field("url", &self.url)
+            .field("database", &self.database)
+            .field("table", &self.table)
+            .finish()
     }
 }
 
@@ -34,8 +50,77 @@ impl SqlStore {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            database: DEFAULT_DATABASE.to_owned(),
+            table: DEFAULT_TABLE.to_owned(),
             pool: Mutex::new(None),
         }
+    }
+
+    /// Sets the database (Postgres schema) option.
+    #[must_use]
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        self.database = database.into();
+        self
+    }
+
+    /// Sets the table option.
+    #[must_use]
+    pub fn with_table(mut self, table: impl Into<String>) -> Self {
+        self.table = table.into();
+        self
+    }
+
+    /// Configured database/schema name.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Configured table name.
+    #[must_use]
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    fn backend(&self) -> Backend {
+        if self.url.starts_with("mysql:") {
+            Backend::MySql
+        } else if self.url.starts_with("postgres:") || self.url.starts_with("postgresql:") {
+            Backend::Postgres
+        } else {
+            Backend::Sqlite
+        }
+    }
+
+    fn identifier(&self, name: &str, value: &str) -> Result<String> {
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            return Err(Error::bad_request(
+                "go.micro.store.sql",
+                format!("invalid {name} {value:?}; use letters, digits, or underscores"),
+            ));
+        }
+        Ok(value.to_owned())
+    }
+
+    fn quote(&self, identifier: &str) -> String {
+        match self.backend() {
+            Backend::MySql => format!("`{identifier}`"),
+            Backend::Postgres | Backend::Sqlite => format!("\"{identifier}\""),
+        }
+    }
+
+    fn qualified_table(&self) -> Result<String> {
+        let database = self.identifier("store_database", &self.database)?;
+        let table = self.identifier("store_table", &self.table)?;
+        Ok(match self.backend() {
+            Backend::Postgres => format!("\"{database}\".\"{table}\""),
+            Backend::MySql => format!("`{database}`.`{table}`"),
+            Backend::Sqlite => format!("\"{table}\""),
+        })
     }
 
     async fn pool(&self) -> Result<AnyPool> {
@@ -58,12 +143,12 @@ impl SqlStore {
         Ok(connected)
     }
 
-    fn mysql(&self) -> bool {
-        self.url.starts_with("mysql:")
-    }
-
-    fn postgres(&self) -> bool {
-        self.url.starts_with("postgres:") || self.url.starts_with("postgresql:")
+    async fn execute(&self, pool: &AnyPool, query: &str) -> Result<()> {
+        sqlx::query(query)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))
     }
 }
 
@@ -72,27 +157,75 @@ impl Store for SqlStore {
     #[tracing::instrument(name = "store.init", skip(self), fields(micro.store = "sql"), err)]
     async fn init(&self) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS micro_store (\
-             store_key VARCHAR(255) PRIMARY KEY, \
-             value TEXT NOT NULL, \
-             expiry BIGINT NOT NULL DEFAULT 0)",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
+        let database = self.identifier("store_database", &self.database)?;
+        let table = self.identifier("store_table", &self.table)?;
+        match self.backend() {
+            Backend::Postgres => {
+                self.execute(
+                    &pool,
+                    &format!("CREATE SCHEMA IF NOT EXISTS \"{database}\""),
+                )
+                .await?;
+                self.execute(
+                    &pool,
+                    &format!(
+                        "CREATE TABLE IF NOT EXISTS \"{database}\".\"{table}\" (\
+                         \"key\" TEXT PRIMARY KEY, \
+                         \"value\" BYTEA, \
+                         \"expiry\" BIGINT NOT NULL DEFAULT 0)"
+                    ),
+                )
+                .await?;
+            }
+            Backend::MySql => {
+                self.execute(
+                    &pool,
+                    &format!("CREATE DATABASE IF NOT EXISTS `{database}`"),
+                )
+                .await?;
+                self.execute(
+                    &pool,
+                    &format!(
+                        "CREATE TABLE IF NOT EXISTS `{database}`.`{table}` (\
+                         `key` VARCHAR(255) PRIMARY KEY, \
+                         `value` BLOB, \
+                         `expiry` BIGINT NOT NULL DEFAULT 0)"
+                    ),
+                )
+                .await?;
+            }
+            Backend::Sqlite => {
+                self.execute(
+                    &pool,
+                    &format!(
+                        "CREATE TABLE IF NOT EXISTS \"{table}\" (\
+                         \"key\" VARCHAR(255) PRIMARY KEY, \
+                         \"value\" BLOB, \
+                         \"expiry\" BIGINT NOT NULL DEFAULT 0)"
+                    ),
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
     #[tracing::instrument(name = "store.read", skip(self, key), fields(micro.store = "sql"), err)]
     async fn read(&self, key: &str) -> Result<Option<Record>> {
         let pool = self.pool().await?;
-        let query = if self.postgres() {
-            "SELECT value, expiry FROM micro_store WHERE store_key = $1"
-        } else {
-            "SELECT value, expiry FROM micro_store WHERE store_key = ?"
+        let table = self.qualified_table()?;
+        let key_column = self.quote("key");
+        let value_column = self.quote("value");
+        let expiry_column = self.quote("expiry");
+        let placeholder = match self.backend() {
+            Backend::Postgres => "$1",
+            Backend::MySql | Backend::Sqlite => "?",
         };
-        let row = sqlx::query(query)
+        let query = format!(
+            "SELECT {value_column}, {expiry_column} FROM {table} \
+             WHERE {key_column} = {placeholder}"
+        );
+        let row = sqlx::query(&query)
             .bind(key)
             .fetch_optional(&pool)
             .await
@@ -100,21 +233,9 @@ impl Store for SqlStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let value = if self.mysql() {
-            let bytes: Vec<u8> = row.try_get("value").map_err(|err| {
-                Error::internal_server_error("go.micro.store.sql", err.to_string())
-            })?;
-            String::from_utf8(bytes).map_err(|err| {
-                Error::internal_server_error(
-                    "go.micro.store.sql",
-                    format!("invalid UTF-8 store value: {err}"),
-                )
-            })?
-        } else {
-            row.try_get("value").map_err(|err| {
-                Error::internal_server_error("go.micro.store.sql", err.to_string())
-            })?
-        };
+        let value: Vec<u8> = row
+            .try_get("value")
+            .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
         let expiry: i64 = row
             .try_get("expiry")
             .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
@@ -124,9 +245,7 @@ impl Store for SqlStore {
         }
         Ok(Some(Record {
             key: key.to_owned(),
-            value: base64::engine::general_purpose::STANDARD
-                .decode(value)
-                .unwrap_or_default(),
+            value,
             expiry,
         }))
     }
@@ -150,20 +269,36 @@ impl Store for SqlStore {
         } else {
             record.expiry
         };
-        let value = base64::engine::general_purpose::STANDARD.encode(record.value);
-        let query = if self.mysql() {
-            "INSERT INTO micro_store (store_key, value, expiry) VALUES (?, ?, ?) \
-             ON DUPLICATE KEY UPDATE value = VALUES(value), expiry = VALUES(expiry)"
-        } else if self.postgres() {
-            "INSERT INTO micro_store (store_key, value, expiry) VALUES ($1, $2, $3) \
-             ON CONFLICT (store_key) DO UPDATE SET value = excluded.value, expiry = excluded.expiry"
-        } else {
-            "INSERT INTO micro_store (store_key, value, expiry) VALUES (?, ?, ?) \
-             ON CONFLICT(store_key) DO UPDATE SET value = excluded.value, expiry = excluded.expiry"
+        let table = self.qualified_table()?;
+        let key_column = self.quote("key");
+        let value_column = self.quote("value");
+        let expiry_column = self.quote("expiry");
+        let query = match self.backend() {
+            Backend::MySql => format!(
+                "INSERT INTO {table} ({key_column}, {value_column}, {expiry_column}) \
+                 VALUES (?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE \
+                 {value_column} = VALUES({value_column}), \
+                 {expiry_column} = VALUES({expiry_column})"
+            ),
+            Backend::Postgres => format!(
+                "INSERT INTO {table} ({key_column}, {value_column}, {expiry_column}) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT ({key_column}) DO UPDATE SET \
+                 {value_column} = excluded.{value_column}, \
+                 {expiry_column} = excluded.{expiry_column}"
+            ),
+            Backend::Sqlite => format!(
+                "INSERT INTO {table} ({key_column}, {value_column}, {expiry_column}) \
+                 VALUES (?, ?, ?) \
+                 ON CONFLICT({key_column}) DO UPDATE SET \
+                 {value_column} = excluded.{value_column}, \
+                 {expiry_column} = excluded.{expiry_column}"
+            ),
         };
-        sqlx::query(query)
+        sqlx::query(&query)
             .bind(record.key)
-            .bind(value)
+            .bind(record.value)
             .bind(expiry)
             .execute(&pool)
             .await
@@ -174,12 +309,14 @@ impl Store for SqlStore {
     #[tracing::instrument(name = "store.delete", skip(self, key), fields(micro.store = "sql"), err)]
     async fn delete(&self, key: &str) -> Result<()> {
         let pool = self.pool().await?;
-        let query = if self.postgres() {
-            "DELETE FROM micro_store WHERE store_key = $1"
-        } else {
-            "DELETE FROM micro_store WHERE store_key = ?"
+        let table = self.qualified_table()?;
+        let key_column = self.quote("key");
+        let placeholder = match self.backend() {
+            Backend::Postgres => "$1",
+            Backend::MySql | Backend::Sqlite => "?",
         };
-        sqlx::query(query)
+        let query = format!("DELETE FROM {table} WHERE {key_column} = {placeholder}");
+        sqlx::query(&query)
             .bind(key)
             .execute(&pool)
             .await
@@ -191,21 +328,26 @@ impl Store for SqlStore {
     async fn list(&self, opts: ListOptions) -> Result<Vec<String>> {
         let pool = self.pool().await?;
         let now = micro_core::util::unix_seconds();
-        let query = if self.postgres() {
-            "SELECT store_key, expiry FROM micro_store \
-             WHERE expiry = 0 OR expiry > $1 ORDER BY store_key"
-        } else {
-            "SELECT store_key, expiry FROM micro_store \
-             WHERE expiry = 0 OR expiry > ? ORDER BY store_key"
+        let table = self.qualified_table()?;
+        let key_column = self.quote("key");
+        let expiry_column = self.quote("expiry");
+        let placeholder = match self.backend() {
+            Backend::Postgres => "$1",
+            Backend::MySql | Backend::Sqlite => "?",
         };
-        let rows = sqlx::query(query)
+        let query = format!(
+            "SELECT {key_column}, {expiry_column} FROM {table} \
+             WHERE {expiry_column} = 0 OR {expiry_column} > {placeholder} \
+             ORDER BY {key_column}"
+        );
+        let rows = sqlx::query(&query)
             .bind(now)
             .fetch_all(&pool)
             .await
             .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))?;
         let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
-            let key = row.try_get::<String, _>("store_key").map_err(|err| {
+            let key = row.try_get::<String, _>("key").map_err(|err| {
                 Error::internal_server_error("go.micro.store.sql", err.to_string())
             })?;
             let expiry: i64 = row.try_get("expiry").map_err(|err| {
@@ -239,6 +381,16 @@ pub fn store(url: impl Into<String>) -> Arc<dyn Store> {
     Arc::new(SqlStore::new(url))
 }
 
+/// Creates a SQL store with explicit database and table names.
+#[must_use]
+pub fn store_with_options(
+    url: impl Into<String>,
+    database: impl Into<String>,
+    table: impl Into<String>,
+) -> Arc<dyn Store> {
+    Arc::new(SqlStore::new(url).with_database(database).with_table(table))
+}
+
 /// Registers the SQL store driver with `micro_core::cmd`.
 pub fn register() {
     let factory: micro_core::cmd::StoreFactory = Arc::new(|config: &micro_core::cmd::Config| {
@@ -247,7 +399,11 @@ pub fn register() {
             .first()
             .cloned()
             .unwrap_or_else(|| "sqlite::memory:".to_owned());
-        Ok(Arc::new(SqlStore::new(url)) as Arc<dyn Store>)
+        Ok(store_with_options(
+            url,
+            config.store_database.clone(),
+            config.store_table.clone(),
+        ))
     });
     for name in ["sql", "postgres", "mysql", "sqlite"] {
         micro_core::cmd::register_store(name, Arc::clone(&factory));
@@ -332,6 +488,48 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(keys, ["a%b-tail"]);
+    }
+
+    #[tokio::test]
+    async fn sqlite_uses_configured_database_and_table_options() {
+        let store = SqlStore::new("sqlite::memory:")
+            .with_database("services")
+            .with_table("records");
+        assert_eq!(store.database(), "services");
+        assert_eq!(store.table(), "records");
+        assert_eq!(store.qualified_table().expect("table"), "\"records\"");
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "plugin/custom".to_owned(),
+                    value: b"value".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+        assert_eq!(
+            store
+                .read("plugin/custom")
+                .await
+                .expect("read")
+                .expect("record")
+                .value,
+            b"value"
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_store_identifiers() {
+        let store = SqlStore::new("sqlite::memory:").with_table("records; DROP TABLE");
+        let error = store.qualified_table().expect_err("invalid table");
+        assert_eq!(error.code, 400);
+
+        let store = SqlStore::new("sqlite::memory:").with_database("");
+        let error = store.qualified_table().expect_err("empty database");
+        assert_eq!(error.code, 400);
     }
 
     #[test]
