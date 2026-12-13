@@ -33,8 +33,8 @@ extern crate self as rust_micro;
 pub use micro_core as core;
 pub use micro_core::{
     Context, Error, Result, api, async_trait, auth, broker, bytes, cache, cmd, codec, config,
-    context, debug, errors, events, logger, metadata, registry, selector, server, service, store,
-    transport, util, web,
+    context, debug, debug_log, errors, events, logger, metadata, registry, selector, server,
+    service, store, trace, transport, util, web,
 };
 /// Feature-gated infrastructure drivers when any plugin feature is enabled.
 #[cfg(any(

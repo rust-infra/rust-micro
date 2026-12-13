@@ -34,12 +34,14 @@ use crate::{
     broker::{Broker, SubscriberWrapper, WrappedBroker},
     client::{CallWrapper, Client, Options as ClientOptions, StreamWrapper},
     cmd::Config,
+    debug_log::DebugLogStore,
     errors::{Error, Result},
     registry::Registry,
     selector::{RandomSelector, Selector},
     server::{
         Handler, HandlerWrapper, Options as ServerOptions, RegisterCheck, Server, StreamHandler,
     },
+    trace::TraceStore,
     transport::Transport,
 };
 
@@ -469,6 +471,8 @@ pub struct Builder {
     register_ttl: Option<Duration>,
     register_interval: Option<Duration>,
     register_check: Option<RegisterCheck>,
+    trace: Option<Arc<dyn TraceStore>>,
+    debug_log: Option<Arc<dyn DebugLogStore>>,
 }
 
 impl Default for Builder {
@@ -493,6 +497,8 @@ impl Default for Builder {
             register_ttl: None,
             register_interval: None,
             register_check: None,
+            trace: None,
+            debug_log: None,
         }
     }
 }
@@ -617,6 +623,21 @@ impl Builder {
         self
     }
 
+    /// Overrides the trace store used by the server, client, and
+    /// `Debug.Trace`.
+    #[must_use]
+    pub fn trace_store(mut self, trace: Arc<dyn TraceStore>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// Overrides the debug log store read by `Debug.Log`.
+    #[must_use]
+    pub fn debug_log_store(mut self, log: Arc<dyn DebugLogStore>) -> Self {
+        self.debug_log = Some(log);
+        self
+    }
+
     /// Client options.
     #[must_use]
     pub fn client_options(mut self, options: ClientOptions) -> Self {
@@ -693,6 +714,10 @@ impl Builder {
         } else {
             self.id
         };
+        let trace = self.trace.unwrap_or_else(crate::trace::global_store);
+        let debug_log = self
+            .debug_log
+            .unwrap_or_else(crate::debug_log::global_store);
 
         let server = Arc::new(Server::new(ServerOptions {
             name: self.name.clone(),
@@ -708,6 +733,8 @@ impl Builder {
             register_ttl,
             register_interval,
             register_check: self.register_check,
+            trace: Arc::clone(&trace),
+            debug_log: Arc::clone(&debug_log),
         }));
 
         for handler in self.handlers {
@@ -719,7 +746,8 @@ impl Builder {
 
         let selector: Arc<dyn Selector> = self.selector.unwrap_or_else(|| Arc::new(RandomSelector));
         let mut client = Client::new(Arc::clone(&registry), selector, Arc::clone(&transport))
-            .with_options(self.client_options);
+            .with_options(self.client_options)
+            .with_trace_store(trace);
         if let Some(broker) = &broker {
             client = client.with_broker(Arc::clone(broker));
         }
@@ -972,6 +1000,76 @@ mod tests {
                 "broker.disconnect",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn services_keep_injected_traces_separate() {
+        let registry: Arc<dyn Registry> = Arc::new(MemoryRegistry::new());
+        let transport: Arc<dyn Transport> = Arc::new(MemoryTransport::new());
+        let broker: Arc<dyn Broker> = Arc::new(MemoryBroker::new());
+        let left_trace = Arc::new(crate::trace::testing::MemoryTraceStore::new());
+        let right_trace = Arc::new(crate::trace::testing::MemoryTraceStore::new());
+
+        let left = Service::builder()
+            .name("left-trace")
+            .registry(Arc::clone(&registry))
+            .transport(Arc::clone(&transport))
+            .broker(Arc::clone(&broker))
+            .trace_store(Arc::clone(&left_trace) as Arc<dyn crate::trace::TraceStore>)
+            .register_interval(Duration::ZERO)
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .build()
+            .expect("left service");
+        let right = Service::builder()
+            .name("right-trace")
+            .registry(Arc::clone(&registry))
+            .transport(transport)
+            .broker(broker)
+            .trace_store(Arc::clone(&right_trace) as Arc<dyn crate::trace::TraceStore>)
+            .register_interval(Duration::ZERO)
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Call",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .build()
+            .expect("right service");
+
+        left.start().await.expect("left start");
+        right.start().await.expect("right start");
+        left.client()
+            .call_raw(
+                &crate::Context::new("left-request"),
+                "left-trace",
+                "Echo.Call",
+                bytes::Bytes::from_static(b"left"),
+                crate::codec::CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("left call");
+        right
+            .client()
+            .call_raw(
+                &crate::Context::new("right-request"),
+                "right-trace",
+                "Echo.Call",
+                bytes::Bytes::from_static(b"right"),
+                crate::codec::CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("right call");
+
+        let left_spans = left_trace.spans("");
+        assert_eq!(left_spans.len(), 1);
+        assert_eq!(left_spans[0].name, "left-trace.Echo.Call");
+        let right_spans = right_trace.spans("");
+        assert_eq!(right_spans.len(), 1);
+        assert_eq!(right_spans[0].name, "right-trace.Echo.Call");
+
+        left.stop().await.expect("left stop");
+        right.stop().await.expect("right stop");
     }
 
     #[tokio::test]

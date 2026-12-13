@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -31,9 +31,11 @@ use crate::{
     broker::Broker,
     codec::{self, CONTENT_TYPE_PROTO},
     context::Context,
+    debug_log::DebugLogStore,
     errors::{Error, Result},
     metadata::Metadata,
     registry::{self, Registry},
+    trace::TraceStore,
     transport::{Listener, Message as Frame, Socket, Transport},
 };
 
@@ -337,6 +339,10 @@ pub struct Options {
     pub register_interval: Duration,
     /// Optional health check run before re-registration.
     pub register_check: Option<RegisterCheck>,
+    /// Trace store for inbound spans and `Debug.Trace`.
+    pub trace: Arc<dyn TraceStore>,
+    /// Debug log store for `Debug.Log`.
+    pub debug_log: Arc<dyn DebugLogStore>,
 }
 
 impl std::fmt::Debug for Options {
@@ -368,41 +374,9 @@ impl Options {
             register_ttl: Duration::from_secs(90),
             register_interval: Duration::from_secs(30),
             register_check: None,
+            trace: crate::trace::global_store(),
+            debug_log: crate::debug_log::global_store(),
         }
-    }
-}
-
-pub(crate) use crate::trace::TraceSpan;
-
-pub(crate) struct ServerState {
-    started: SystemTime,
-    uptime: Instant,
-}
-
-impl ServerState {
-    fn new() -> Self {
-        Self {
-            started: SystemTime::now(),
-            uptime: Instant::now(),
-        }
-    }
-
-    pub(crate) fn record(&self, span: TraceSpan) {
-        crate::trace::record(span);
-    }
-
-    pub(crate) fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
-        crate::trace::spans(trace_id)
-    }
-
-    pub(crate) fn started_unix_secs(&self) -> u64 {
-        self.started
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs())
-    }
-
-    pub(crate) fn uptime_secs(&self) -> u64 {
-        self.uptime.elapsed().as_secs()
     }
 }
 
@@ -419,7 +393,10 @@ pub struct Server {
     cancel: Mutex<CancellationToken>,
     renewal: Mutex<Option<JoinHandle<()>>>,
     accept: Mutex<Option<JoinHandle<()>>>,
-    state: Arc<ServerState>,
+    trace: Arc<dyn TraceStore>,
+    debug_log: Arc<dyn DebugLogStore>,
+    started: SystemTime,
+    uptime: Instant,
 }
 
 impl std::fmt::Debug for Server {
@@ -435,6 +412,8 @@ impl Server {
     /// Builds a server, registering `Debug.Health` and `Debug.Stats`.
     #[must_use]
     pub fn new(options: Options) -> Self {
+        let trace = Arc::clone(&options.trace);
+        let debug_log = Arc::clone(&options.debug_log);
         let server = Self {
             options: Arc::new(options),
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
@@ -447,7 +426,10 @@ impl Server {
             cancel: Mutex::new(CancellationToken::new()),
             renewal: Mutex::new(None),
             accept: Mutex::new(None),
-            state: Arc::new(ServerState::new()),
+            trace,
+            debug_log,
+            started: SystemTime::now(),
+            uptime: Instant::now(),
         };
         crate::debug::register(&server);
         server
@@ -459,8 +441,20 @@ impl Server {
         &self.options
     }
 
-    pub(crate) fn state(&self) -> Arc<ServerState> {
-        Arc::clone(&self.state)
+    pub(crate) fn trace_store(&self) -> &Arc<dyn TraceStore> {
+        &self.trace
+    }
+
+    pub(crate) fn debug_log_store(&self) -> &Arc<dyn DebugLogStore> {
+        &self.debug_log
+    }
+
+    pub(crate) fn started_time(&self) -> SystemTime {
+        self.started
+    }
+
+    pub(crate) fn uptime_start(&self) -> Instant {
+        self.uptime
     }
 
     /// Service name.
@@ -633,7 +627,7 @@ impl Server {
         let stream_handlers = Arc::clone(&self.stream_handlers);
         let name = self.options.name.clone();
         let options = Arc::clone(&self.options);
-        let state = Arc::clone(&self.state);
+        let trace = Arc::clone(&self.trace);
         let mut listener = self.listener.lock().take();
 
         let accept = tokio::spawn(tracing::Instrument::instrument(
@@ -653,7 +647,7 @@ impl Server {
                                     let name = name.clone();
                                     let options = Arc::clone(&options);
                                     let token = cancel.clone();
-                                    let state = Arc::clone(&state);
+                                    let trace = Arc::clone(&trace);
                                     tasks.spawn(async move {
                                         serve_socket(
                                             socket,
@@ -662,7 +656,7 @@ impl Server {
                                             name,
                                             options,
                                             token,
-                                            state,
+                                            trace,
                                         )
                                         .await;
                                     });
@@ -931,7 +925,7 @@ fn build_service_record(
 
 #[tracing::instrument(
     name = "rpc.server.socket",
-    skip(socket, handlers, stream_handlers, options, state),
+    skip(socket, handlers, stream_handlers, options, trace),
     fields(micro.service = %options.name, micro.node = %options.id)
 )]
 async fn serve_socket(
@@ -941,7 +935,7 @@ async fn serve_socket(
     service: String,
     options: Arc<Options>,
     cancel: CancellationToken,
-    state: Arc<ServerState>,
+    trace: Arc<dyn TraceStore>,
 ) {
     let local = socket.local();
     let remote = socket.remote();
@@ -977,7 +971,7 @@ async fn serve_socket(
             frame,
             local.as_deref(),
             remote.as_deref(),
-            &state,
+            trace.as_ref(),
         )
         .await;
         if close_after {
@@ -1107,7 +1101,7 @@ fn context_from_frame(
 
 #[tracing::instrument(
     name = "rpc.server.dispatch",
-    skip(handlers, options, frame, local, remote, state),
+    skip(handlers, options, frame, local, remote, trace_store),
     fields(
         micro.service = %service,
         micro.endpoint = %request_header(&frame, "Micro-Endpoint")
@@ -1124,7 +1118,7 @@ async fn dispatch(
     frame: Frame,
     local: Option<&str>,
     remote: Option<&str>,
-    state: &ServerState,
+    trace_store: &dyn TraceStore,
 ) -> Frame {
     let endpoint = request_header(&frame, "Micro-Endpoint")
         .or_else(|| request_header(&frame, "Micro-Method"))
@@ -1174,7 +1168,7 @@ async fn dispatch(
     };
 
     if let Some(trace) = trace {
-        state.record(trace.finish(result.as_ref().err()));
+        trace_store.record(trace.finish(result.as_ref().err()));
     }
 
     let mut response = Frame::default();
@@ -1656,7 +1650,7 @@ mod tests {
         assert_ne!(span, "span-1");
         assert!(!span.is_empty());
 
-        let spans = server.state.spans("server-inbound-trace");
+        let spans = server.trace_store().spans("server-inbound-trace");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].name, "traced.Echo.Call");
         assert_eq!(spans[0].parent, "span-1");
@@ -1698,7 +1692,9 @@ mod tests {
         client.send(frame).await.expect("send");
         let _ = client.recv().await.expect("recv");
 
-        let spans = server.state.spans("11111111111111111111111111111111");
+        let spans = server
+            .trace_store()
+            .spans("11111111111111111111111111111111");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].parent, "1111111111111111");
         assert_eq!(spans[0].name, "otel-traced.Echo.Call");
@@ -1735,7 +1731,7 @@ mod tests {
         client.send(frame).await.expect("send");
         let _ = client.recv().await.expect("recv");
 
-        let spans = server.state.spans("failed-handler-trace");
+        let spans = server.trace_store().spans("failed-handler-trace");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].parent, "failed-parent");
         let expected = Error::forbidden("test", "denied").to_json();
@@ -1760,7 +1756,9 @@ mod tests {
         client.send(frame).await.expect("send");
         let _ = client.recv().await.expect("recv");
         assert!(
-            crate::trace::spans("")
+            server
+                .trace_store()
+                .spans("")
                 .iter()
                 .all(|span| !span.name.ends_with("Debug.Stats"))
         );

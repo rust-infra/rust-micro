@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,15 +19,36 @@ const TRACE_BUFFER: usize = 256;
 
 /// One recorded span.
 #[derive(Clone, Debug)]
-pub(crate) struct TraceSpan {
-    pub(crate) trace: String,
-    pub(crate) id: String,
-    pub(crate) parent: String,
-    pub(crate) name: String,
-    pub(crate) started: u64,
-    pub(crate) duration: u64,
-    pub(crate) span_type: i32,
-    pub(crate) metadata: BTreeMap<String, String>,
+pub struct TraceSpan {
+    /// Trace id shared by every span in one request.
+    pub trace: String,
+    /// Span id.
+    pub id: String,
+    /// Parent span id, empty for a new trace.
+    pub parent: String,
+    /// `service.endpoint`, matching Go's tracer.
+    pub name: String,
+    /// Start time in Unix nanoseconds.
+    pub started: u64,
+    /// Duration in nanoseconds.
+    pub duration: u64,
+    /// `0` for inbound spans, `1` for outbound spans, matching Go.
+    pub span_type: i32,
+    /// Error metadata (`error` holds the JSON envelope on failure).
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Stores recent spans behind `Debug.Trace`.
+///
+/// The default implementation is process-wide to match Go's
+/// `debug/trace.DefaultTracer`. Inject another implementation to isolate
+/// multiple services in one process or to replace the buffer.
+pub trait TraceStore: Send + Sync {
+    /// Appends a span, dropping the oldest once the ring is full.
+    fn record(&self, span: TraceSpan);
+    /// Returns spans matching `trace_id`, or every buffered span when it is
+    /// empty.
+    fn spans(&self, trace_id: &str) -> Vec<TraceSpan>;
 }
 
 fn store() -> &'static Mutex<VecDeque<TraceSpan>> {
@@ -35,9 +56,24 @@ fn store() -> &'static Mutex<VecDeque<TraceSpan>> {
     STORE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-pub(crate) fn record(span: TraceSpan) {
-    let mut spans = store().lock();
-    push_span(&mut spans, span);
+/// Returns the process-wide default store.
+#[must_use]
+pub fn global_store() -> Arc<dyn TraceStore> {
+    Arc::new(GlobalTraceStore)
+}
+
+#[derive(Debug, Default)]
+struct GlobalTraceStore;
+
+impl TraceStore for GlobalTraceStore {
+    fn record(&self, span: TraceSpan) {
+        let mut spans = store().lock();
+        push_span(&mut spans, span);
+    }
+
+    fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
+        spans_global(trace_id)
+    }
 }
 
 fn push_span(spans: &mut VecDeque<TraceSpan>, span: TraceSpan) {
@@ -47,7 +83,7 @@ fn push_span(spans: &mut VecDeque<TraceSpan>, span: TraceSpan) {
     }
 }
 
-pub(crate) fn spans(trace_id: &str) -> Vec<TraceSpan> {
+fn spans_global(trace_id: &str) -> Vec<TraceSpan> {
     store()
         .lock()
         .iter()
@@ -168,6 +204,41 @@ fn new_ids(
         _ => (crate::util::unique_id(""), String::new()),
     };
     (trace, crate::util::unique_id(""), parent)
+}
+
+/// In-memory store for tests that need an isolated buffer.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Isolated trace ring.
+    #[derive(Default)]
+    pub(crate) struct MemoryTraceStore {
+        spans: Mutex<VecDeque<TraceSpan>>,
+    }
+
+    impl MemoryTraceStore {
+        /// Creates an empty store.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    impl TraceStore for MemoryTraceStore {
+        fn record(&self, span: TraceSpan) {
+            let mut spans = self.spans.lock();
+            push_span(&mut spans, span);
+        }
+
+        fn spans(&self, trace_id: &str) -> Vec<TraceSpan> {
+            self.spans
+                .lock()
+                .iter()
+                .filter(|span| trace_id.is_empty() || span.trace == trace_id)
+                .cloned()
+                .collect()
+        }
+    }
 }
 
 #[cfg(test)]

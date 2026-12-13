@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -55,8 +55,10 @@ pub struct Trace {
 
 /// Registers `Debug.Health`, `Debug.Stats`, and `Debug.Trace` on `server`.
 pub fn register(server: &Server) {
-    let started = Instant::now();
-    let state = server.state();
+    let started = server.started_time();
+    let uptime = server.uptime_start();
+    let trace_store = Arc::clone(server.trace_store());
+    let debug_log = Arc::clone(server.debug_log_store());
 
     let _ = server.handle(Arc::new(HandlerFunc::new(
         "Debug.Health",
@@ -77,12 +79,10 @@ pub fn register(server: &Server) {
     let transport = server.options().transport.string();
     let endpoint_source = server.endpoints_source();
     let log_level = std::env::var("MICRO_LOG_LEVEL").unwrap_or_else(|_| "info".to_owned());
-    let stats_state = Arc::clone(&state);
 
     let _ = server.handle(Arc::new(HandlerFunc::new(
         "Debug.Stats",
         move |ctx: Context, _body: Bytes| {
-            let state = Arc::clone(&stats_state);
             let service = name.clone();
             let node = id.clone();
             let transport = transport.clone();
@@ -92,8 +92,8 @@ pub fn register(server: &Server) {
                 if is_proto(&ctx) {
                     let stats = ProtoStatsResponse {
                         timestamp: unix_secs(SystemTime::now()),
-                        started: state.started_unix_secs(),
-                        uptime: state.uptime_secs(),
+                        started: unix_secs(started),
+                        uptime: uptime.elapsed().as_secs(),
                         // Go-runtime memory/threads/gc metrics are explicitly
                         // out of scope; only the wire fields are preserved.
                         memory: 0,
@@ -110,7 +110,7 @@ pub fn register(server: &Server) {
                 let stats = Stats {
                     service,
                     node,
-                    uptime: started.elapsed().as_secs(),
+                    uptime: uptime.elapsed().as_secs(),
                     endpoints: endpoints(),
                     transport,
                     log_level,
@@ -121,17 +121,16 @@ pub fn register(server: &Server) {
     )));
 
     let trace_service = server.name().to_owned();
-    let trace_state = Arc::clone(&state);
     let _ = server.handle(Arc::new(HandlerFunc::new(
         "Debug.Trace",
         move |ctx: Context, body: Bytes| {
-            let state = Arc::clone(&trace_state);
+            let trace_store = Arc::clone(&trace_store);
             let service = trace_service.clone();
             async move {
                 if is_proto(&ctx) {
                     let request = crate::codec::proto::decode::<ProtoTraceRequest>(&body)
                         .unwrap_or_else(|_| ProtoTraceRequest { id: String::new() });
-                    let spans = state
+                    let spans = trace_store
                         .spans(&request.id)
                         .into_iter()
                         .map(|span| ProtoSpan {
@@ -158,11 +157,13 @@ pub fn register(server: &Server) {
         },
     )));
 
-    let _ = server.handle_stream(Arc::new(LogHandler));
+    let _ = server.handle_stream(Arc::new(LogHandler { store: debug_log }));
     let _ = server.handle_stream(Arc::new(MessageBusHandler));
 }
 
-struct LogHandler;
+struct LogHandler {
+    store: Arc<dyn crate::debug_log::DebugLogStore>,
+}
 
 #[async_trait]
 impl StreamHandler for LogHandler {
@@ -176,8 +177,8 @@ impl StreamHandler for LogHandler {
         let (since, count, live) = log_request(&request, proto);
 
         if live {
-            let mut receiver = crate::debug_log::subscribe();
-            for record in crate::debug_log::backlog() {
+            let mut receiver = self.store.subscribe();
+            for record in self.store.backlog() {
                 send_log_record(stream, proto, record).await?;
             }
             loop {
@@ -196,7 +197,7 @@ impl StreamHandler for LogHandler {
             return Ok(());
         }
 
-        for record in crate::debug_log::read(since, count) {
+        for record in self.store.read(since, count) {
             send_log_record(stream, proto, record).await?;
         }
         Ok(())
@@ -414,8 +415,10 @@ mod tests {
     use super::*;
     use crate::{
         codec,
+        debug_log::{DebugLogStore, Record, testing::MemoryDebugLogStore},
         registry::{Registry, memory::MemoryRegistry},
         server::{HandlerFunc, Options, Server},
+        trace::{TraceStore, testing::MemoryTraceStore},
         transport::{Message, Transport, memory::MemoryTransport},
     };
 
@@ -423,10 +426,14 @@ mod tests {
     async fn proto_stats_and_trace_match_go_shapes() {
         let registry = Arc::new(MemoryRegistry::new());
         let transport = Arc::new(MemoryTransport::new());
+        let trace_store = Arc::new(MemoryTraceStore::new());
+        let debug_log = Arc::new(MemoryDebugLogStore::new());
         let server = Arc::new(Server::new(Options {
             address: "127.0.0.1:0".to_owned(),
             transport: Arc::clone(&transport) as Arc<dyn Transport>,
             registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            trace: Arc::clone(&trace_store) as Arc<dyn TraceStore>,
+            debug_log: Arc::clone(&debug_log) as Arc<dyn DebugLogStore>,
             ..Options::new("debug")
         }));
         server
@@ -486,13 +493,18 @@ mod tests {
 
     #[tokio::test]
     async fn debug_log_returns_buffered_records() {
-        crate::debug_log::record_message("hello-log");
+        let log_store = Arc::new(MemoryDebugLogStore::new());
+        log_store.push(Record {
+            timestamp: 0,
+            message: "hello-log".to_owned(),
+        });
         let registry = Arc::new(MemoryRegistry::new());
         let transport = Arc::new(MemoryTransport::new());
         let server = Arc::new(Server::new(Options {
             address: "127.0.0.1:0".to_owned(),
             transport: Arc::clone(&transport) as Arc<dyn Transport>,
             registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            debug_log: Arc::clone(&log_store) as Arc<dyn DebugLogStore>,
             ..Options::new("debug-log")
         }));
         server.start().await.expect("start");

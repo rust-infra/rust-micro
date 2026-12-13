@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     fmt,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,11 +27,28 @@ const STREAM_CHANNEL: usize = 128;
 
 /// One buffered log record.
 #[derive(Clone, Debug)]
-pub(crate) struct Record {
+pub struct Record {
     /// Unix timestamp in seconds, as the protobuf field carries.
-    pub(crate) timestamp: i64,
+    pub timestamp: i64,
     /// Rendered message.
-    pub(crate) message: String,
+    pub message: String,
+}
+
+/// Stores recent log records behind `Debug.Log`.
+///
+/// The default implementation is process-wide to match Go's
+/// `debug/log.DefaultLog`. The `tracing` layer installed by
+/// [`crate::logger::init`] writes to the global store; inject another
+/// implementation to isolate the read side for tests or embedded services.
+pub trait DebugLogStore: Send + Sync {
+    /// Appends a record, dropping the oldest once the ring is full.
+    fn push(&self, record: Record);
+    /// Reads buffered records, mirroring Go's `Log.Read(since, count)`.
+    fn read(&self, since: i64, count: i64) -> Vec<Record>;
+    /// Last entries sent before live records, matching Go's `Stream()`.
+    fn backlog(&self) -> Vec<Record>;
+    /// Subscribes to records appended after this call.
+    fn subscribe(&self) -> broadcast::Receiver<Record>;
 }
 
 struct Store {
@@ -50,6 +67,33 @@ fn store() -> &'static Store {
     })
 }
 
+/// Returns the process-wide default store.
+#[must_use]
+pub fn global_store() -> Arc<dyn DebugLogStore> {
+    Arc::new(GlobalDebugLogStore)
+}
+
+#[derive(Debug, Default)]
+struct GlobalDebugLogStore;
+
+impl DebugLogStore for GlobalDebugLogStore {
+    fn push(&self, record: Record) {
+        push(record);
+    }
+
+    fn read(&self, since: i64, count: i64) -> Vec<Record> {
+        read(since, count)
+    }
+
+    fn backlog(&self) -> Vec<Record> {
+        backlog()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Record> {
+        subscribe()
+    }
+}
+
 fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -60,7 +104,10 @@ fn unix_seconds() -> i64 {
 
 /// Appends a record, dropping the oldest once the ring is full.
 pub(crate) fn push(record: Record) {
-    let store = store();
+    push_into(store(), record);
+}
+
+fn push_into(store: &Store, record: Record) {
     {
         let mut records = store.records.lock();
         push_record(&mut records, record.clone());
@@ -86,7 +133,11 @@ pub(crate) fn record_message(message: &str) {
 
 /// Reads buffered records, mirroring Go's `Log.Read(since, count)`.
 pub(crate) fn read(since: i64, count: i64) -> Vec<Record> {
-    let records = store().records.lock();
+    read_from(store(), since, count)
+}
+
+fn read_from(store: &Store, since: i64, count: i64) -> Vec<Record> {
+    let records = store.records.lock();
     let mut selected: Vec<Record> = records
         .iter()
         .filter(|record| since <= 0 || record.timestamp >= since)
@@ -106,7 +157,11 @@ pub(crate) fn read(since: i64, count: i64) -> Vec<Record> {
 
 /// Last entries sent before live records, matching Go's `Stream()`.
 pub(crate) fn backlog() -> Vec<Record> {
-    let records = store().records.lock();
+    backlog_from(store())
+}
+
+fn backlog_from(store: &Store) -> Vec<Record> {
+    let records = store.records.lock();
     let start = records.len().saturating_sub(STREAM_BACKLOG);
     records.iter().skip(start).cloned().collect()
 }
@@ -151,6 +206,48 @@ impl Visit for FieldVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
             self.message = Some(format!("{value:?}"));
+        }
+    }
+}
+
+/// In-memory store for tests that need an isolated buffer.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Isolated log ring.
+    pub(crate) struct MemoryDebugLogStore {
+        store: Store,
+    }
+
+    impl MemoryDebugLogStore {
+        /// Creates an empty store.
+        pub(crate) fn new() -> Self {
+            let (live, _) = broadcast::channel(STREAM_CHANNEL);
+            Self {
+                store: Store {
+                    records: Mutex::new(VecDeque::new()),
+                    live,
+                },
+            }
+        }
+    }
+
+    impl DebugLogStore for MemoryDebugLogStore {
+        fn push(&self, record: Record) {
+            push_into(&self.store, record);
+        }
+
+        fn read(&self, since: i64, count: i64) -> Vec<Record> {
+            read_from(&self.store, since, count)
+        }
+
+        fn backlog(&self) -> Vec<Record> {
+            backlog_from(&self.store)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Record> {
+            self.store.live.subscribe()
         }
     }
 }

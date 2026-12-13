@@ -18,6 +18,7 @@ use crate::{
     errors::{Error, Result},
     registry::Registry,
     selector::Selector,
+    trace::TraceStore,
     transport::{Message as Frame, Transport},
     util::go_backoff,
 };
@@ -114,11 +115,21 @@ pub type CallWrapper = Arc<dyn Fn(Arc<dyn CallHandler>) -> Arc<dyn CallHandler> 
 /// trace ring, mirroring Go's `wrapper.TraceCall`.
 #[must_use]
 pub fn trace_call() -> CallWrapper {
-    Arc::new(|inner| Arc::new(TracedCall { inner }))
+    trace_call_with(crate::trace::global_store())
+}
+
+fn trace_call_with(store: Arc<dyn TraceStore>) -> CallWrapper {
+    Arc::new(move |inner| {
+        Arc::new(TracedCall {
+            inner,
+            store: Arc::clone(&store),
+        })
+    })
 }
 
 struct TracedCall {
     inner: Arc<dyn CallHandler>,
+    store: Arc<dyn TraceStore>,
 }
 
 #[async_trait]
@@ -138,7 +149,7 @@ impl CallHandler for TracedCall {
             .inner
             .call(&context, service, endpoint, body, content_type)
             .await;
-        crate::trace::record(trace.finish(result.as_ref().err()));
+        self.store.record(trace.finish(result.as_ref().err()));
         result
     }
 }
@@ -198,6 +209,7 @@ pub struct Client {
     broker: Option<Arc<dyn crate::broker::Broker>>,
     next_address: Arc<AtomicUsize>,
     seq: Arc<AtomicU64>,
+    trace: Arc<dyn TraceStore>,
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
 }
@@ -458,9 +470,17 @@ impl Client {
             broker: None,
             next_address: Arc::new(AtomicUsize::new(0)),
             seq: Arc::new(AtomicU64::new(0)),
+            trace: crate::trace::global_store(),
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
         }
+    }
+
+    /// Uses `store` for spans recorded by [`Client::with_tracing`].
+    #[must_use]
+    pub fn with_trace_store(mut self, store: Arc<dyn TraceStore>) -> Self {
+        self.trace = store;
+        self
     }
 
     /// Overrides the options.
@@ -514,7 +534,8 @@ impl Client {
     /// tracing wrapper by default.
     #[must_use]
     pub fn with_tracing(mut self) -> Self {
-        self.call_wrappers.push(trace_call());
+        self.call_wrappers
+            .push(trace_call_with(Arc::clone(&self.trace)));
         self
     }
 
@@ -1642,10 +1663,12 @@ mod tests {
     async fn outbound_tracing_joins_the_server_span() {
         let registry = Arc::new(MemoryRegistry::new());
         let transport = Arc::new(MemoryTransport::new());
+        let trace_store = Arc::new(crate::trace::testing::MemoryTraceStore::new());
         let server = Arc::new(Server::new(ServerOptions {
             address: "127.0.0.1:0".to_owned(),
             transport: Arc::clone(&transport) as Arc<dyn Transport>,
             registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            trace: Arc::clone(&trace_store) as Arc<dyn TraceStore>,
             ..ServerOptions::new("outbound-trace")
         }));
         server
@@ -1667,6 +1690,7 @@ mod tests {
             Arc::new(RandomSelector),
             transport as Arc<dyn Transport>,
         )
+        .with_trace_store(Arc::clone(&trace_store) as Arc<dyn TraceStore>)
         .with_tracing();
         let mut context = Context::new("outbound-request");
         context.set_value("Micro-Trace-Id", "trace-out");
@@ -1683,7 +1707,7 @@ mod tests {
         assert_eq!(trace, "trace-out");
         assert!(!span.is_empty());
 
-        let spans = crate::trace::spans("trace-out");
+        let spans = trace_store.spans("trace-out");
         assert_eq!(spans.len(), 2);
         let outbound = spans
             .iter()
