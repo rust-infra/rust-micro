@@ -21,16 +21,6 @@ pub trait Selector: Send + Sync + 'static {
     fn string(&self) -> String;
 }
 
-fn pick(service: &Service) -> Result<&Node> {
-    if service.nodes.is_empty() {
-        return Err(Error::not_found(
-            "go.micro.selector",
-            format!("service {} has no nodes", service.name),
-        ));
-    }
-    Ok(&service.nodes[0])
-}
-
 /// Uniformly random selection.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RandomSelector;
@@ -73,13 +63,25 @@ pub struct RoundRobinSelector {
 #[async_trait]
 impl Selector for RoundRobinSelector {
     async fn select(&self, service: &Service) -> Result<Node> {
-        let node = pick(service)?.clone();
+        if service.nodes.is_empty() {
+            return Err(Error::not_found(
+                "go.micro.selector",
+                format!("service {} has no nodes", service.name),
+            ));
+        }
         let mut cursors = self.cursor.lock();
-        let cursor = cursors.entry(service.name.clone()).or_insert(0);
+        let cursor = cursors.entry(service.name.clone()).or_insert_with(|| {
+            use rand::Rng as _;
+            rand::rng().random_range(0..usize::MAX)
+        });
         let index = *cursor % service.nodes.len();
         let chosen = service.nodes[index].clone();
         *cursor = cursor.wrapping_add(1);
-        let _ = node;
+        tracing::debug!(
+            micro.service = %service.name,
+            micro.node = %chosen.address,
+            "node selected"
+        );
         Ok(chosen)
     }
 
@@ -123,11 +125,16 @@ mod tests {
 
     #[tokio::test]
     async fn empty_service_is_not_found() {
-        let selector = RandomSelector;
-        let err = selector
+        let err = RandomSelector
             .select(&Service::default())
             .await
             .expect_err("empty");
+        assert_eq!(err.code, 404);
+
+        let err = RoundRobinSelector::default()
+            .select(&Service::default())
+            .await
+            .expect_err("empty round robin");
         assert_eq!(err.code, 404);
     }
 }
