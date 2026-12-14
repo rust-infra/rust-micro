@@ -94,6 +94,15 @@ impl Client {
         self
     }
 
+    /// Closes idle pooled connections, matching Go's `Client.Close`.
+    ///
+    /// # Errors
+    /// Currently close failures are logged and this returns `Ok(())`.
+    pub async fn close(&self) -> Result<()> {
+        self.close_idle_connections().await;
+        Ok(())
+    }
+
     /// Overrides the options.
     #[must_use]
     pub fn with_options(mut self, options: Options) -> Self {
@@ -735,6 +744,9 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(echoed["name"], "rust");
+        assert_eq!(client.pool.lock().await.idle_len(), 1);
+        client.close().await.expect("close");
+        assert_eq!(client.pool.lock().await.idle_len(), 0);
 
         server.stop().await.expect("stop");
     }

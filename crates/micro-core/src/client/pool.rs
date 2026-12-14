@@ -27,9 +27,34 @@ impl ConnectionPool {
             idle: std::collections::HashMap::new(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn idle_len(&self) -> usize {
+        self.idle.values().map(Vec::len).sum()
+    }
+
+    fn take_idle(&mut self) -> Vec<Box<dyn crate::transport::Socket>> {
+        let mut sockets = Vec::new();
+        for (_, idle) in std::mem::take(&mut self.idle) {
+            for socket in idle {
+                sockets.push(socket.socket);
+            }
+        }
+        sockets
+    }
 }
 
 impl Client {
+    pub(super) async fn close_idle_connections(&self) {
+        let sockets = {
+            let mut pool = self.pool.lock().await;
+            pool.take_idle()
+        };
+        for socket in sockets {
+            self.close_socket(socket).await;
+        }
+    }
+
     /// Takes an idle connection or dials a new one.
     ///
     /// The creation timestamp travels with the socket, matching Go's pool TTL,

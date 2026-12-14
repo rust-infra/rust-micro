@@ -103,6 +103,8 @@ calls, caching until expiry, preserving an existing header, and filling
 `Micro-Namespace` from the provider when absent.
 `auth::optional_handler_wrapper` attaches an account when a token verifies and
 otherwise allows the request to continue anonymously.
+`Auth::token` exchanges a refresh token for a fresh access token and a refresh
+token expiring one hour later.
 
 ### 2.7 Events JSON
 

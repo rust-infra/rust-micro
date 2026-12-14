@@ -85,7 +85,7 @@ still rejects loopback; CI selects a real multicast interface.
 | `selector` | random, round-robin with a randomized initial offset per service |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, broadcast and queue-group service versions, subscription TTL renewal, headers/body, and bidirectional delivery |
 | `server` | routing table and optional `server::Router` for unary requests and subscriber messages, structured errors, Go-compatible context metadata (`Micro-*` plus `Local`/`Remote`), legacy `X-Micro-*` aliases, Go-shaped node metadata (`server`/`protocol` = `mucp`) and `<service>-<id>` node ids, endpoint request/response schemas, Go `Debug.Health`/`Stats`/`Trace`/`Log`/`MessageBus` endpoints with Go protobuf responses (installed by `Service` composition, not `Server::new`), a configurable `TraceStore` defaulting to a process-wide 256-entry span ring (`service.Endpoint` names) shared with opt-in client tracing, a configurable `DebugLogStore` defaulting to a 1024-entry buffer, `Connection: close` handling, registration retry, register check, and TTL renewal (60s TTL, 30s interval from `cmd::Config`; `ServerOptions` alone defaults to 90s), stream endpoints in the registry record, wildcard binds advertised as a local interface IP, graceful stop, and public bidirectional `server::Stream` |
-| `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints and `MICRO_PROXY`/`MICRO_NETWORK`/`MICRO_NETWORK_ADDRESS` rewrites, unary calls with the Go `Timeout`/`Accept` headers, per-client request-id sequence, and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout), per-call address/timeout/connection-timeout/dial-timeout/retry/`ConnClose` overrides resolved once (`CallOptions`), a shared unary/stream retry-on-408 backoff policy, broker-backed `publish` with Go event headers, optional outbound trace spans (`with_tracing`) backed by an injectable `TraceStore`, public bidirectional `Client::Stream`, call/stream wrappers |
+| `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints and `MICRO_PROXY`/`MICRO_NETWORK`/`MICRO_NETWORK_ADDRESS` rewrites, unary calls with the Go `Timeout`/`Accept` headers, per-client request-id sequence, and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout) with `Client::close` draining idle sockets, per-call address/timeout/connection-timeout/dial-timeout/retry/`ConnClose` overrides resolved once (`CallOptions`), a shared unary/stream retry-on-408 backoff policy, broker-backed `publish` with Go event headers, optional outbound trace spans (`with_tracing`) backed by an injectable `TraceStore`, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder with registration TTL/interval/check options, `MICRO_*`/flag wiring, config-driven server name/version/id, Go-order lifecycle (listen → broker connect → register check/register, reverse shutdown), idempotent start/stop with startup rollback, initial registration failures logged and retried by renewal, configurable `HandleSignal`/`run_until` context shutdown, SIGINT/SIGTERM/SIGQUIT shutdown, injectable trace/debug-log stores shared by the server and client, Debug endpoint installation, `subscribe` with subscriber endpoint advertising, `publish` with Go event headers, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
 | `cmd` | env+flag parsing with Go's `server_metadata` spelling, Go client request/pool duration, retry, and pool-size flags, server name/version/id, Go cmd's 60s/30s registration defaults, store database/table options, the Go default `http` broker, and registry/broker/transport/store/cache driver factories |
 | `debug` | `Debug.Health`, `Debug.Stats`, `Debug.Trace`, `Debug.Log`, `Debug.MessageBus` |
@@ -121,7 +121,8 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 * `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset, and
   `read_with` prefix/suffix reads that paginate before filtering like Go's
-  `Store.Read`. `FileStore` uses Go's record JSON names (`Key`, `Value`,
+  `Store.Read`; `Store::close` releases backend resources and the SQL driver
+  closes its pool. `FileStore` uses Go's record JSON names (`Key`, `Value`,
   `Metadata`, `ExpiresAt`) and still reads the legacy lowercase shape.
 * `cache`: `MemoryCache` and `FileCache`; file TTLs round up to the store's
   second granularity instead of turning a sub-second TTL into no expiry.
@@ -136,7 +137,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
   valid token is present; an `auth::call_wrapper` that injects a cached Bearer
   token unless
   `Authorization` is already present and fills `Micro-Namespace` from the
-  provider when absent; rule matching follows Go's public/account scopes,
+  provider when absent; `Auth::token` exchanges a refresh token for an access
+  token plus a refresh token with a one-hour-longer expiry; rule matching
+  follows Go's public/account scopes,
   case-insensitive resource and scope comparison, endpoint path wildcards, the
   `exp` boundary, and jwt-go's `iat`/`nbf` validation.
 * `events`: `MemoryEventStore` and append-only `FileEventStore` with per-topic

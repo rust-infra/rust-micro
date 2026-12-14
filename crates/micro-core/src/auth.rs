@@ -457,12 +457,8 @@ impl JwtAuth {
     pub fn issuer(&self) -> &str {
         &self.issuer
     }
-}
 
-#[cfg(feature = "jwt")]
-#[async_trait]
-impl Auth for JwtAuth {
-    async fn generate(&self, account: &Account) -> Result<Token> {
+    async fn generate_with_ttl(&self, account: &Account, ttl_seconds: i64) -> Result<Token> {
         let now = crate::util::unix_seconds();
         let issuer = if account.issuer.is_empty() {
             self.issuer.clone()
@@ -475,7 +471,7 @@ impl Auth for JwtAuth {
             metadata: account.metadata.clone(),
             sub: account.id.clone(),
             iss: issuer,
-            exp: now + self.ttl_seconds,
+            exp: now + ttl_seconds.max(1),
             iat: 0,
             nbf: 0,
         };
@@ -487,6 +483,27 @@ impl Auth for JwtAuth {
             access_token,
             expiry: claims.exp,
             ..Token::default()
+        })
+    }
+}
+
+#[cfg(feature = "jwt")]
+#[async_trait]
+impl Auth for JwtAuth {
+    async fn generate(&self, account: &Account) -> Result<Token> {
+        self.generate_with_ttl(account, self.ttl_seconds).await
+    }
+
+    async fn token(&self, refresh_token: &str) -> Result<Token> {
+        let account = self.verify(refresh_token).await?;
+        let access = self.generate_with_ttl(&account, self.ttl_seconds).await?;
+        let refresh = self
+            .generate_with_ttl(&account, self.ttl_seconds.saturating_add(3600))
+            .await?;
+        Ok(Token {
+            access_token: access.access_token,
+            refresh_token: refresh.access_token,
+            expiry: access.expiry,
         })
     }
 
@@ -723,6 +740,39 @@ mod tests {
         };
         let token = auth.generate(&account).await.expect("token");
         assert_eq!(payload(&token.access_token)["iss"], "custom.issuer");
+    }
+
+    #[tokio::test]
+    async fn exchanges_refresh_tokens_with_a_longer_refresh_expiry() {
+        let auth = jwt();
+        let account = Account {
+            id: "alice".to_owned(),
+            scopes: vec!["user".to_owned()],
+            ..Account::default()
+        };
+        let refresh_seed = auth
+            .generate_with_ttl(&account, 900)
+            .await
+            .expect("refresh seed");
+        let token = auth
+            .token(&refresh_seed.access_token)
+            .await
+            .expect("token exchange");
+        assert!(!token.refresh_token.is_empty());
+
+        let access = payload(&token.access_token);
+        let refresh = payload(&token.refresh_token);
+        assert_eq!(access["sub"], "alice");
+        assert_eq!(refresh["sub"], "alice");
+        let access_exp = access["exp"].as_i64().expect("access exp");
+        let refresh_exp = refresh["exp"].as_i64().expect("refresh exp");
+        assert!((3600..=3601).contains(&(refresh_exp - access_exp)));
+        auth.verify(&token.access_token)
+            .await
+            .expect("access verifies");
+        auth.verify(&token.refresh_token)
+            .await
+            .expect("refresh verifies");
     }
 
     #[tokio::test]
