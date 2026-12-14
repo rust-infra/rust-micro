@@ -257,7 +257,7 @@ impl Registry for ConsulRegistry {
     )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
         let node = service.nodes.first().ok_or_else(|| {
-            Error::bad_request("go.micro.registry.consul", "service has no nodes")
+            Error::bad_request("go.micro.registry.consul", "Require at least one node")
         })?;
         let service_name = service.name.clone();
         let node_id = node.id.clone();
@@ -348,7 +348,10 @@ impl Registry for ConsulRegistry {
     )]
     async fn deregister(&self, service: Service) -> Result<()> {
         let Some(node) = service.nodes.first() else {
-            return Ok(());
+            return Err(Error::bad_request(
+                "go.micro.registry.consul",
+                "Require at least one node",
+            ));
         };
         self.hashes.lock().await.remove(&service.name);
         let response = self
@@ -951,6 +954,22 @@ mod tests {
     use micro_core::registry::Value;
 
     use super::*;
+
+    #[tokio::test]
+    async fn empty_services_are_rejected_like_go() {
+        let registry = ConsulRegistry::new(&["http://127.0.0.1:1".to_owned()]);
+        let error = registry
+            .register(Service::default(), RegisterOptions::default())
+            .await
+            .expect_err("empty register");
+        assert_eq!(error.code, 400);
+        assert_eq!(error.detail, "Require at least one node");
+        let error = registry
+            .deregister(Service::default())
+            .await
+            .expect_err("empty deregister");
+        assert_eq!(error.code, 400);
+    }
 
     #[test]
     fn tag_encoding_roundtrips() {

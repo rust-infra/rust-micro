@@ -197,6 +197,12 @@ impl Registry for EtcdRegistry {
         err
     )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
+        if service.nodes.is_empty() {
+            return Err(Error::bad_request(
+                "go.micro.registry.etcd",
+                "Require at least one node",
+            ));
+        }
         let mut client = self.client().await?;
         for node in &service.nodes {
             let key = node_key(&service.name, &node.id);
@@ -270,6 +276,12 @@ impl Registry for EtcdRegistry {
         err
     )]
     async fn deregister(&self, service: Service) -> Result<()> {
+        if service.nodes.is_empty() {
+            return Err(Error::bad_request(
+                "go.micro.registry.etcd",
+                "Require at least one node",
+            ));
+        }
         let mut client = self.client().await?;
         for node in &service.nodes {
             let key = node_key(&service.name, &node.id);
@@ -512,6 +524,22 @@ pub fn register() {
 mod tests {
     use super::*;
     use micro_core::registry::Node;
+
+    #[tokio::test]
+    async fn empty_services_are_rejected_like_go() {
+        let registry = EtcdRegistry::new(&["127.0.0.1:1".to_owned()]);
+        let error = registry
+            .register(Service::default(), RegisterOptions::default())
+            .await
+            .expect_err("empty register");
+        assert_eq!(error.code, 400);
+        assert_eq!(error.detail, "Require at least one node");
+        let error = registry
+            .deregister(Service::default())
+            .await
+            .expect_err("empty deregister");
+        assert_eq!(error.code, 400);
+    }
 
     #[test]
     fn merging_repeated_records_deduplicates_nodes_and_keeps_all_nodes() {

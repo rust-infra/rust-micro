@@ -25,12 +25,7 @@ pub(crate) fn diff_services(
                 let removed: Vec<Node> = previous
                     .nodes
                     .iter()
-                    .filter(|old| {
-                        !service
-                            .nodes
-                            .iter()
-                            .any(|new| new.id == old.id && new.address == old.address)
-                    })
+                    .filter(|old| !service.nodes.iter().any(|new| new.id == old.id))
                     .cloned()
                     .collect();
                 if !removed.is_empty() {
@@ -92,14 +87,33 @@ mod tests {
     }
 
     #[test]
-    fn changed_version_emits_node_delete_then_update() {
+    fn changed_address_emits_update_only() {
         let last = BTreeMap::from([("v1".to_owned(), service("v1", "old"))]);
         let (events, _) = diff_services("watch", &last, vec![service("v1", "new")]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventType::Update);
+        assert_eq!(events[0].service.as_ref().unwrap().nodes[0].address, "new");
+    }
+
+    #[test]
+    fn removed_node_emits_delete_then_update() {
+        let mut previous = service("v1", "a");
+        previous.nodes.push(Node {
+            id: "v1-node-2".to_owned(),
+            address: "b".to_owned(),
+            ..Node::default()
+        });
+        let mut current = service("v1", "a");
+        current.nodes[0].address = "changed".to_owned();
+        let (events, _) = diff_services(
+            "watch",
+            &BTreeMap::from([("v1".to_owned(), previous)]),
+            vec![current],
+        );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, EventType::Delete);
-        assert_eq!(events[0].service.as_ref().unwrap().nodes[0].address, "old");
+        assert_eq!(events[0].service.as_ref().unwrap().nodes[0].id, "v1-node-2");
         assert_eq!(events[1].kind, EventType::Update);
-        assert_eq!(events[1].service.as_ref().unwrap().nodes[0].address, "new");
     }
 
     #[test]
