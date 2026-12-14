@@ -14,8 +14,9 @@ use axum::{
     Router,
     body::Body,
     extract::{Query, State as AxumState},
-    http::StatusCode,
-    routing::post,
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::any,
 };
 use base64::Engine as _;
 use parking_lot::{Mutex, RwLock};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::{Broker, Event, Handler, Message, Subscriber};
+use super::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber};
 use crate::{
     errors::{Error, Result},
     registry::{Node, RegisterOptions, Registry, Service},
@@ -56,6 +57,7 @@ struct WireMessage {
 struct Subscription {
     id: String,
     topic: String,
+    version: String,
     handler: Handler,
 }
 
@@ -119,7 +121,7 @@ impl HttpBroker {
     fn service_record(&self, subscription: &Subscription, address: &str) -> Service {
         Service {
             name: SERVICE_NAME.to_owned(),
-            version: BROADCAST_VERSION.to_owned(),
+            version: subscription.version.clone(),
             nodes: vec![Node {
                 id: subscription.id.clone(),
                 address: address.to_owned(),
@@ -185,7 +187,7 @@ impl Broker for HttpBroker {
         }
 
         let router = Router::new()
-            .route("/", post(handle_publish))
+            .route("/", any(handle_publish))
             .with_state(Arc::clone(&self.inner));
         let server_cancel = cancel.clone();
         tokio::spawn(tracing::Instrument::instrument(
@@ -266,26 +268,28 @@ impl Broker for HttpBroker {
         tokio::spawn(tracing::Instrument::instrument(
             async move {
                 for service in services {
-                    for node in service.nodes {
-                        if node.metadata.get("broker").map(String::as_str) != Some("http")
-                            || node.metadata.get("topic").map(String::as_str) != Some(&topic)
-                        {
-                            continue;
+                    let nodes: Vec<Node> = service
+                        .nodes
+                        .into_iter()
+                        .filter(|node| {
+                            node.metadata.get("broker").map(String::as_str) == Some("http")
+                                && node.metadata.get("topic").map(String::as_str) == Some(&topic)
+                        })
+                        .collect();
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    if service.version == BROADCAST_VERSION {
+                        for node in nodes {
+                            publish_node(&inner, &node, &topic, &body).await;
                         }
-                        let path = format!("/?id={}", node.id);
-                        tracing::debug!(
-                            micro.topic = %topic,
-                            micro.node = %node.id,
-                            address = %node.address,
-                            "HTTP broker publishing"
-                        );
-                        if let Err(err) = post_json(&inner.http, &node.address, &path, &body).await
-                        {
-                            tracing::warn!(
-                                address = %node.address,
-                                error = %err.detail,
-                                "HTTP broker delivery failed"
-                            );
+                    } else {
+                        let chosen = {
+                            use rand::seq::IndexedRandom;
+                            nodes.choose(&mut rand::rng()).cloned()
+                        };
+                        if let Some(node) = chosen {
+                            publish_node(&inner, &node, &topic, &body).await;
                         }
                     }
                 }
@@ -298,6 +302,35 @@ impl Broker for HttpBroker {
     }
 
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
+        self.subscribe_inner(topic, handler, BROADCAST_VERSION.to_owned())
+            .await
+    }
+
+    async fn subscribe_with(
+        &self,
+        topic: &str,
+        handler: Handler,
+        options: SubscribeOptions,
+    ) -> Result<Box<dyn Subscriber>> {
+        let version = options
+            .queue
+            .filter(|queue| !queue.is_empty())
+            .unwrap_or_else(|| BROADCAST_VERSION.to_owned());
+        self.subscribe_inner(topic, handler, version).await
+    }
+
+    fn string(&self) -> String {
+        "http".to_owned()
+    }
+}
+
+impl HttpBroker {
+    async fn subscribe_inner(
+        &self,
+        topic: &str,
+        handler: Handler,
+        version: String,
+    ) -> Result<Box<dyn Subscriber>> {
         if topic.is_empty() {
             return Err(Error::bad_request(
                 "go.micro.broker.http",
@@ -315,6 +348,7 @@ impl Broker for HttpBroker {
         let subscription = Subscription {
             id: id.clone(),
             topic: topic.to_owned(),
+            version,
             handler,
         };
         self.inner
@@ -343,9 +377,22 @@ impl Broker for HttpBroker {
             closed_rx: rx,
         }))
     }
+}
 
-    fn string(&self) -> String {
-        "http".to_owned()
+async fn publish_node(inner: &Inner, node: &Node, topic: &str, body: &[u8]) {
+    let path = format!("/?id={}", node.id);
+    tracing::debug!(
+        micro.topic = %topic,
+        micro.node = %node.id,
+        address = %node.address,
+        "HTTP broker publishing"
+    );
+    if let Err(err) = post_json(&inner.http, &node.address, &path, body).await {
+        tracing::warn!(
+            address = %node.address,
+            error = %err.detail,
+            "HTTP broker delivery failed"
+        );
     }
 }
 
@@ -364,7 +411,7 @@ async fn renew_subscriptions(inner: &Inner) {
     for subscription in subscriptions {
         let service = Service {
             name: SERVICE_NAME.to_owned(),
-            version: BROADCAST_VERSION.to_owned(),
+            version: subscription.version.clone(),
             nodes: vec![Node {
                 id: subscription.id,
                 address: address.clone(),
@@ -390,24 +437,37 @@ async fn renew_subscriptions(inner: &Inner) {
 }
 
 async fn handle_publish(
+    method: Method,
     AxumState(inner): AxumState<Arc<Inner>>,
     Query(params): Query<BTreeMap<String, String>>,
     body: Body,
-) -> StatusCode {
+) -> Response {
+    if method != Method::POST {
+        return broker_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            Error::bad_request("go.micro.broker", "Method not allowed"),
+        );
+    }
     let body = match tokio::time::timeout(READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await
     {
         Ok(Ok(body)) => body,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "HTTP broker body rejected");
-            return StatusCode::PAYLOAD_TOO_LARGE;
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
-        Err(_) => return StatusCode::REQUEST_TIMEOUT,
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let wire: WireMessage = match serde_json::from_slice(&body) {
         Ok(wire) => wire,
         Err(err) => {
             tracing::debug!(error = %err, "HTTP broker message rejected");
-            return StatusCode::BAD_REQUEST;
+            return broker_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Error::internal_server_error(
+                    "go.micro.broker",
+                    format!("Error parsing request body: {err}"),
+                ),
+            );
         }
     };
     let Some(topic) = wire
@@ -416,7 +476,10 @@ async fn handle_publish(
         .find(|(key, _)| key.eq_ignore_ascii_case("Micro-Topic"))
         .map(|(_, value)| value.clone())
     else {
-        return StatusCode::BAD_REQUEST;
+        return broker_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Error::internal_server_error("go.micro.broker", "Topic not found"),
+        );
     };
     let id = params.get("id").cloned();
     let handlers = inner
@@ -438,7 +501,13 @@ async fn handle_publish(
         },
         Err(err) => {
             tracing::debug!(error = %err, "HTTP broker body rejected");
-            return StatusCode::BAD_REQUEST;
+            return broker_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Error::internal_server_error(
+                    "go.micro.broker",
+                    format!("Error parsing request body: {err}"),
+                ),
+            );
         }
     };
     let event = Event {
@@ -450,7 +519,16 @@ async fn handle_publish(
     for handler in handlers {
         handler(event.clone()).await;
     }
-    StatusCode::OK
+    StatusCode::OK.into_response()
+}
+
+fn broker_error(status: StatusCode, error: Error) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        error.to_json(),
+    )
+        .into_response()
 }
 
 async fn post_json(client: &reqwest::Client, address: &str, path: &str, body: &[u8]) -> Result<()> {
@@ -519,7 +597,9 @@ impl Subscriber for HttpSubscriber {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::Request;
     use tokio::sync::mpsc;
+    use tower::ServiceExt as _;
 
     use super::*;
     use crate::registry::memory::MemoryRegistry;
@@ -541,6 +621,56 @@ mod tests {
             assert!(wire.header.is_empty());
             assert!(wire.body.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_messages_return_500_like_go() {
+        let broker = HttpBroker::new(Arc::new(MemoryRegistry::new()), "127.0.0.1:0");
+        let router = Router::new()
+            .route("/", any(handle_publish))
+            .with_state(Arc::clone(&broker.inner));
+        for body in [
+            "not-json",
+            r#"{"Header":{},"Body":""}"#,
+            r#"{"Header":{"Micro-Topic":"events"},"Body":"!!!"}"#,
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/")
+                        .body(Body::from(body))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let value: serde_json::Value = serde_json::from_slice(&bytes).expect("error envelope");
+            assert_eq!(value["id"], "go.micro.broker");
+            assert_eq!(value["code"], 500);
+        }
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("error envelope");
+        assert_eq!(value["id"], "go.micro.broker");
+        assert_eq!(value["code"], 400);
     }
 
     #[tokio::test]
@@ -569,6 +699,55 @@ mod tests {
             .expect("timeout")
             .expect("event");
         assert_eq!(body, bytes::Bytes::from_static(b"hello"));
+        broker.disconnect().await.expect("disconnect");
+    }
+
+    #[tokio::test]
+    async fn queue_group_delivers_to_one_subscriber() {
+        let registry: Arc<dyn Registry> = Arc::new(MemoryRegistry::new());
+        let broker = HttpBroker::new(Arc::clone(&registry), "127.0.0.1:0");
+        broker.connect().await.expect("connect");
+        let (first_tx, mut first_rx) = mpsc::unbounded_channel();
+        let (second_tx, mut second_rx) = mpsc::unbounded_channel();
+        let options = SubscribeOptions {
+            queue: Some("workers".to_owned()),
+            ..SubscribeOptions::default()
+        };
+        let _first = broker
+            .subscribe_with(
+                "events",
+                super::super::handler(move |event| {
+                    let first_tx = first_tx.clone();
+                    async move {
+                        let _ = first_tx.send(event.message.body);
+                    }
+                }),
+                options.clone(),
+            )
+            .await
+            .expect("first subscriber");
+        let _second = broker
+            .subscribe_with(
+                "events",
+                super::super::handler(move |event| {
+                    let second_tx = second_tx.clone();
+                    async move {
+                        let _ = second_tx.send(event.message.body);
+                    }
+                }),
+                options,
+            )
+            .await
+            .expect("second subscriber");
+
+        let mut message = Message::default();
+        message.body = bytes::Bytes::from_static(b"hello");
+        broker.publish("events", message).await.expect("publish");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let first = first_rx.try_recv().is_ok();
+        let second = second_rx.try_recv().is_ok();
+        assert!(first ^ second, "first={first} second={second}");
         broker.disconnect().await.expect("disconnect");
     }
 
