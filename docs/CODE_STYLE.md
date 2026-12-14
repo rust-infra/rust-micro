@@ -20,7 +20,7 @@
 | Constants, statics | `SCREAMING_SNAKE_CASE` | `DEFAULT_TIMEOUT`, `MUC_HEADER_ID` |
 | Type parameters | short `UpperCamelCase` | `T`, `Req`, `Rsp` |
 | Lifetimes | short lowercase | `'a`, `'ctx` |
-| Feature flags | `kebab-case` | `registry-etcd`, `broker-nats` |
+| Feature flags | `kebab-case` | `http-transport`, `otel` |
 
 Acronyms are cased as words, not shouted: `HttpTransport`, not `HTTPTransport`; `JsonCodec`,
 `Etcd`, `Nats`, `Mdns`. Exception: keep the wire-protocol casing when the name *is* the wire
@@ -88,9 +88,9 @@ The 19 modules are traits. Follow these rules so both static and dynamic dispatc
 - Async methods use Edition 2024 on stable Rust. Keep dynamic trait boundaries object safe.
   Where a trait must be `dyn`-safe, use `fn f(&self) -> impl Future` + `dynosaur`-style erasure, or
   an explicit `BoxFuture` alias — pick one and apply it consistently across all modules.
-- Every plugin exposes exactly two entry points: a concrete zero-arg (or `::new(opts)`) constructor
-  and a registration function for the `cmd` plugin factory, e.g.
-  `pub fn register(factory: &mut PluginFactory)`.
+- Every plugin exposes a concrete zero-arg (or `::new(opts)`) constructor and a `pub fn register()`
+  that installs its factory with `micro_core::cmd::register_registry`, `register_broker`,
+  `register_transport`, `register_store`, or `register_cache`.
 - Do not leak concrete driver types through the facade: `rust_micro::registry` re-exports trait +
   options only; concrete drivers live behind `registry::<driver>` paths gated by features.
 
@@ -182,7 +182,8 @@ print_stdout = "deny"
 print_stderr = "deny"
 ```
 
-CI gate: `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
+CI gate: `cargo clippy --workspace --all-targets -- -D warnings`, plus `--all-features` on the
+feature-gated crates.
 
 Rules of engagement for lint noise: fix the code; if a lint is genuinely wrong for a call site,
 use a **narrow** `#[allow(clippy::...)]` with a one-line reason, never a module-wide allow, and
@@ -210,18 +211,15 @@ never `#![allow(...)]` in a crate root without a comment explaining why.
 
 - `EnvFilter` built from `MICRO_LOG_LEVEL`, falling back to `RUST_LOG`, falling back to `info`.
 - Output format selected by `MICRO_LOG_FORMAT`:
-  - `pretty` (default in debug builds) — human readable,
-  - `compact` (default in release builds),
+  - `pretty` (default) — human readable,
+  - `compact` — single-line,
   - `json` (production; `tracing-subscriber`'s `json` feature, one object per line).
 - ANSI colouring is disabled automatically when stdout is not a TTY or `NO_COLOR` is set.
-- The installed registry exposes a `reload::Handle` so `micro` CLI / `Debug` endpoints can change
-  the filter at runtime.
-- Users can attach extra layers (`tracing-opentelemetry`, `console-subscriber`) through
-  `logger::with_layer(layer)`; the framework must never call `tracing_subscriber::fmt::init()`
-  itself or take over the global subscriber unconditionally.
-
-Initialization happens once, in `Service::run()` / cli bootstrap; libraries never install a
-subscriber.
+- The installed registry exposes a `reload::Handle`; `logger::reload` changes the filter at
+  runtime.
+- Applications call `logger::init` or `logger::init_from_env` once at startup, before building
+  the service. `Service::run()` and the `micro` CLI do not install a subscriber; libraries never
+  install one.
 
 ### 4.2 Structured events, static messages
 
@@ -330,7 +328,8 @@ tracing::info!(
 Before a PR is reviewable:
 
 - [ ] `cargo fmt --all -- --check` on stable Rust
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`, plus `--all-features` on the
+      feature-gated crates
 - [ ] `cargo test --workspace` (and `cargo test -p <crate> --features <plugin>` for touched plugins)
 - [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 - [ ] No `unwrap`/`expect`/`panic!`/`println!`/`log::` added to library code

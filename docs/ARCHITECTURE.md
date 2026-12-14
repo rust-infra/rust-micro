@@ -6,8 +6,8 @@
 
 - **D1 — Wire Compatibility**: Match Go's `mucp` headers, codecs, structured JSON errors, and registry fields for implemented paths. The interoperability docs state which peers and adapters each test uses.
 - **D2 — Alpha Module Set (No Agent)**: Deliver the currently implemented modules and label incomplete modules explicitly; full parity is not an alpha acceptance claim.
-- **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring for drivers, server identity, store database/table, and client request/pool durations, plus one `micro` binary (`services`, `describe`, `generate`, `call`, `stream`, `health`, `plugins`, `new`).
-- **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
+- **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring for drivers, server identity, store database/table, and client request/pool durations, plus one `micro` binary (`services`, `describe`, `generate`, `call`, `stream`, `health`, `plugins`, `new`, `skill install`, `help`).
+- **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[rust_micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
 - **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, NATS registry/broker/transport, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
 - **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` (library plus thin `micro` binary).
 - **D7 — Context, Routing & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro), optional `server::Router` for unary and subscriber dispatch, native 4 wrapper types, and a `tower::Layer` bridge.
@@ -33,7 +33,7 @@
 ### 2.2 Content-Type Codec Mapping
 - `application/protobuf` -> `proto`
 - `application/json` -> `json`
-- `application/octet-stream` / `application/raw` -> `bytes`
+- `application/octet-stream` -> `bytes`
 - `application/grpc`, `application/grpc+proto`, `application/grpc+json` -> gRPC transport
 - Go `net/rpc` `application/json-rpc` / `application/proto-rpc` codecs are intentionally out of
   scope.
@@ -97,10 +97,10 @@ opened after upgrade.
 Full specification: [`docs/CODE_STYLE.md`](./CODE_STYLE.md). Summary of the enforced rules:
 
 - **Formatting**: `cargo fmt --all -- --check` on stable Rust using [`rustfmt.toml`](../rustfmt.toml).
-- **Linting**: `cargo clippy --workspace --all-targets --all-features -- -D warnings` with `[workspace.lints]` (`unsafe_code = "forbid"`, `clippy::all` deny, `unwrap_used` / `expect_used` / `panic` / `todo` / `dbg_macro` / `print_stdout` deny).
+- **Linting**: `cargo clippy --workspace --all-targets -- -D warnings`, plus `--all-features` on the feature-gated crates, with `[workspace.lints]` (`unsafe_code = "forbid"`, `clippy::all` deny, `unwrap_used` / `expect_used` / `panic` / `todo` / `dbg_macro` / `print_stdout` deny).
 - **Idiomatic API**: no `get_` prefixes, `as_`/`to_`/`into_`/`try_` conversion semantics, typed builder instead of variadic options, borrowed parameters and `bytes::Bytes` on the hot path.
 - **Zero Panics in Libraries**: no `unwrap()`, `panic!()`, `dbg!()`, or `println!()` in library crates. Fallible public behavior uses the shared `errors::Error` model; v0.1 does not require a separate `thiserror` type for every module.
-- **Observability**: `tracing` is the library logging primitive. `micro_core::logger` installs `tracing-subscriber`; optional subscriber integrations can be attached by applications.
+- **Observability**: `tracing` is the library logging primitive. `micro_core::logger` installs `tracing-subscriber`; applications call `logger::init` or `logger::init_from_env` at startup, and libraries never install a subscriber.
 - **Span Rules**: Instrumented RPC boundaries carry service, endpoint, request ID, codec, and supplied `traceparent` fields. Spawned tasks inherit the current tracing span. With the `otel` feature the server joins an incoming W3C `traceparent` and the logger exports spans to OTLP; `Debug.Trace` reads a `TraceStore`, which defaults to a process-wide 256-entry ring and can be injected through `ServerOptions` or `Service::builder().trace_store(...)`. `Debug.Log` likewise reads an injectable `DebugLogStore`; the `tracing` layer writes to the global store installed by `logger::init`.
 - **Async Safety**: Never hold `std::sync::Mutex` across `.await`; use `tokio_util::sync::CancellationToken` for graceful shutdown and `spawn_blocking` for blocking work.
 
@@ -111,7 +111,7 @@ Full plan of record, with the same design decisions and the code-style standard:
 [`docs/IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md).
 
 1. **M1**: Workspace scaffold, `rustfmt.toml`, `[workspace.lints]`, core protocol & runtime (`metadata`, `errors`, `logger`, `codec`, `transport`, `registry`, `selector`, `broker`, `server`, `client`, `debug`, `cmd`, `service`) + Go `go-micro/v5` bidirectional interop tests.
-2. **M2**: `micro-macros` (`#[micro::handler]` / `#[micro::service]`), `micro-build` (prost + vendored protoc), and `tower::Layer` bridge.
+2. **M2**: `micro-macros` (`#[rust_micro::handler]` / `#[rust_micro::service]`), `micro-build` (prost + vendored protoc), and `tower::Layer` bridge.
 3. **M3**: State & governance suite (`config`, `store`, `cache`, `auth`, `events`).
 4. **M4**: `web` (Axum Router/WebSocket integration), `api` gateway, and `micro-cli`.
 5. **M5**: `micro-plugins` (`grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, `sqlx`) + `docker-compose.yml` integration suite.

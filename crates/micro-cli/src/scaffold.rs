@@ -93,6 +93,7 @@ impl Greeter {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rust_micro::logger::init_from_env()?;
     let service = Greeter::service_builder().build()?;
     service.run().await
 }

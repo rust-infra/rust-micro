@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-`micro new greeter` scaffolds this layout, an `AGENTS.md`, and this Agent Skill. `cargo run` registers the service over mDNS and serves HTTP on `:8080`.
+`micro new greeter` scaffolds this layout, an `AGENTS.md`, and this Agent Skill. `cargo run` registers the service over mDNS and serves HTTP on an ephemeral port.
 
 ## Generate a service from `.proto`
 
@@ -142,7 +142,7 @@ To regenerate without `build.rs`, run:
 micro generate proto/greeter.proto --out-dir src/generated --service-dir src/services --json
 ```
 
-`micro generate` writes bindings to `src/generated` plus editable service skeletons in `src/services`; existing service files are never overwritten. Wire the modules and call `register_<service>` as above. Generated client stubs are `GreeterClient::new(client, "greeter")`, and streaming signatures follow the proto. Do not edit generated `OUT_DIR` files, keep `package`/`go_package` stable, and rerun the proto interop gate for contract changes.
+`micro generate` writes bindings to `src/generated` plus editable service skeletons in `src/services`; existing service files are never overwritten. Wire the modules, then call the one-argument `services::register_<service>(server)` that the CLI scaffold re-exports. The `build.rs` layout above uses the generated two-argument `register_<service>(server, Arc::new(Service))`. Generated client stubs are `GreeterClient::new(client, "greeter")`, and streaming signatures follow the proto. Do not edit generated `OUT_DIR` files, keep `package`/`go_package` stable, and rerun the proto interop gate for contract changes.
 
 ## Golden rules
 
@@ -189,7 +189,7 @@ micro plugins
 
 - `micro skill install --dir ~` installs into `~/.claude/skills` so the skill applies to every project.
 - `micro describe --json` reports registered versions, endpoints, schemas, and nodes.
-- Global flags: `--registry`, `--transport`, `--server_address`, `--registry_address`. Every flag has a `MICRO_*` environment variable; flags win.
+- Global flags: `--registry`, `--registry_address`, `--transport`, `--broker`, `--broker_address`, `--server_address`. Every flag has a `MICRO_*` environment variable; flags win.
 
 ## Common mistakes
 

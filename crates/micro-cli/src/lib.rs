@@ -39,13 +39,16 @@ COMMANDS:
                              Generate Rust bindings and editable service scaffolds from .proto files
     new <name> [--dir <dir>] Scaffold a new service
     skill install [--dir <dir>] [--force]
-                             Install or refresh the rust-micro Agent Skill
+                             Install the rust-micro Agent Skill
     help                     Show this message
 
 OPTIONS (global, also via MICRO_* env vars):
-    --registry <name>        mdns | memory
-    --transport <name>       http | memory
+    --registry <name>        mdns | memory (plus compiled plugins: etcd, consul, nats)
     --registry_address <a,b> Registry addresses
+    --transport <name>       http | memory (plus compiled plugins: grpc, nats)
+    --broker <name>          http | memory (plus compiled plugins: nats, redis, rabbitmq, kafka)
+    --broker_address <a,b>   Broker addresses
+    --server_address <addr>  Server bind address
 ";
 
 /// Registers every enabled `micro-plugins` driver.

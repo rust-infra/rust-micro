@@ -22,7 +22,7 @@
 | **D1** | **跨语言协议定位** | 已实现路径遵守 `go-micro` v5 wire 格式；兼容性以每条互通测试和其文档边界为准 |
 | **D2** | **框架模块范围** | v0.1 Alpha 交付当前实现的核心模块；未实现项保留在 v0.2 Roadmap，不宣称全量 19 模块 |
 | **D3** | **CLI 与运行时装配** | 运行时 `cmd` 支持 `--registry` / `MICRO_*` 配置；交付一个 `micro` binary，按 Cargo feature 编译插件 |
-| **D4** | **RPC 服务定义方式** | **双模支持**：`micro-build`（`.proto` 编译生成强类型桩代码）+ `#[micro::handler]` 过程宏（纯 Rust `struct` + `serde` 零 proto 开发并自动导出 Endpoint Schema） |
+| **D4** | **RPC 服务定义方式** | **双模支持**：`micro-build`（`.proto` 编译生成强类型桩代码）+ `#[rust_micro::handler]` 过程宏（纯 Rust `struct` + `serde` 零 proto 开发并自动导出 Endpoint Schema） |
 | **D5** | **插件后端范围** | v0.1 包含当前实现的内置与 feature-gated 驱动；缺失驱动和可靠性增强见 §5 Roadmap |
 | **D6** | **Workspace 拓扑** | 分层多 Crate + 顶层门面：`rust-micro` + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` |
 | **D7** | **上下文、Router 与中间件** | 显式 `Context`（携带 `Metadata` / `Deadline` / `Account`，宏支持省略 `Context` 的简写）+ 可选 unary/pub-sub `server::Router` 扩展 + 原生四类 Wrapper + `tower::Layer` 双向桥接 |
@@ -83,18 +83,18 @@ rust-micro/
 │   │       ├── store/          # KV 状态存储 (Prefix/Suffix/Expiry) + memory / file 实现
 │   │       ├── transport/      # 双向字节流 Socket 抽象 + http / memory 内置实现
 │   │       └── web/            # Axum / Tower HTTP 服务容器与注册中心生命周期绑定
-│   ├── micro-macros/           # #[micro::handler] 属性宏与 Endpoint Schema 自动提取
+│   ├── micro-macros/           # #[rust_micro::handler] 属性宏与 Endpoint Schema 自动提取
 │   ├── micro-build/            # prost-build + vendored protoc 的 .proto 客户端/服务端生成
 │   ├── micro-plugins/          # 外部基础设施驱动 (按 feature 隔离编译)
 │   │   └── src/
 │   │       ├── grpc/           # gRPC Transport / Server / Client (基于 tonic/h2)
 │   │       ├── registry/       # etcd, consul, nats
-│   │       ├── broker/         # nats, redis, rabbitmq (lapin), kafka (rskafka)
+│   │       ├── broker/         # nats, redis, rabbitmq (lapin), kafka (krafka)
 │   │       ├── store/          # redis, postgres, mysql, sqlite (基于 sqlx)
 │   │       └── config/         # etcd, consul 动态配置源
 │   └── micro-cli/              # `micro` 可执行工具
 ├── tests/
-│   └── go-interop/             # Go 1.27 + go-micro/v5 跨语言自动化对拍程序与集成测试
+│   └── go-interop/             # Go 1.25 + go-micro/v5 跨语言自动化对拍程序与集成测试
 └── docker-compose.yml          # Etcd / Consul / NATS / Redis / RabbitMQ / Kafka / PG / MySQL
 ```
 
@@ -116,7 +116,7 @@ rust-micro/
 - **Content-Type 到 Codec 的精确映射**：
   - `application/protobuf` -> `proto`
   - `application/json` -> `json`
-  - `application/octet-stream` / `application/raw` -> `bytes`
+  - `application/octet-stream` -> `bytes`
   - `application/grpc` / `application/grpc+proto` / `application/grpc+json` -> gRPC transport
   - Go `net/rpc` 的 `application/json-rpc` / `application/proto-rpc` codec 明确不在适配范围内。
 
@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
 | :--- | :--- | :--- |
 | **生命周期** | `service`, `service::Group`, `cmd`, 单一 `micro` binary；feature-gated plugin factories | server connection draining、全面的任务取消与优雅排空 |
 | **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；HTTP/gRPC transport TLS（PEM 或自签证书、ALPN、mTLS 身份）；etcd/Consul/NATS/RabbitMQ 驱动 TLS；`HTTPS_PROXY`/`NO_PROXY` 与固定 URL 的 CONNECT 代理；tonic gRPC 与 NATS request/reply transports；客户端空闲连接池（100/地址、60s TTL） | - |
-| **编解码** | JSON、Protobuf、bytes、text 与 Rust length-delimited framing | 增补 codec 组合；Go `net/rpc` jsonrpc/protorpc 明确不适配 |
+| **编解码** | JSON、Protobuf、bytes 与 Rust length-delimited framing | 增补 codec 组合；Go `net/rpc` jsonrpc/protorpc 明确不适配 |
 | **发现与路由** | mDNS、memory、etcd、Consul、NATS；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul catalog 与 service-level blocking query、NATS broadcast query/watch；random、round-robin selector | 单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory/file | - |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
 全框架以 `tokio` 生态的 **`tracing`** 作为唯一日志与链路追踪原语（严禁混用 `log` crate 或 `println!`）：
 
 1. **与 `micro_core::logger` 的关系**：
-   - `micro_core::logger` 内部基于 `tracing-subscriber` 封装，自动响应 `MICRO_LOG_LEVEL` 与 `RUST_LOG`（`EnvFilter`），开箱支持人类可读（Pretty/Compact）与生产级 JSON 两种输出格式，同时允许用户注入自定义 `tracing_subscriber::Layer`（如 `tracing-opentelemetry` / `tokio-console`）。
+   - `micro_core::logger` 内部基于 `tracing-subscriber` 封装，自动响应 `MICRO_LOG_LEVEL` 与 `RUST_LOG`（`EnvFilter`），开箱支持人类可读（Pretty/Compact）与生产级 JSON 两种输出格式，并提供 `logger::init` / `init_from_env` 与运行时 `reload`；框架不提供额外 Layer 注入钩子。
 2. **结构化事件规范（Structured Logging）**：
    - 始终将动态上下文字段作为结构化属性记录，保持消息模板静态简洁：
      ```rust
@@ -306,7 +306,7 @@ async fn main() -> Result<()> {
    - 完成 `metadata`, `errors`, `logger` (`tracing` 封装), `codec`（JSON + Protobuf + RPC 帧封装）, `transport` (`memory` + `http`), `registry` (`memory` + `mdns` zlib/hex 兼容实现), `selector`, `broker` (`memory` + `http`), `server`, `client`, `debug`, `cmd`, `service` (含 `Group`)。
    - 建立 `tests/go-interop`：使用 Go `go-micro.dev/v5` 客户端/服务端验证文档列出的 JSON/Protobuf、Health、HTTP/1.1 unary、H2C stream/adapter 与 gRPC 路径。HTTP/1.1 streams 为 Rust-only（单请求/响应对上的 length-prefixed frames），不对官方 Go HTTP/1.1 stream 对拍。mDNS 对拍的 Go registry 和 H2C 一侧使用测试 adapter，边界见 `tests/go-interop/README.md`。
 2. **Milestone 2 — 双模代码生成与 Tower 中间件生态**
-   - 实现 `crates/micro-macros`：`#[micro::handler]` / `#[micro::service]` 过程宏，自动生成路由绑定与 `registry::Endpoint` 参数结构描述。
+   - 实现 `crates/micro-macros`：`#[rust_micro::handler]` / `#[rust_micro::service]` 过程宏，自动生成路由绑定与 `registry::Endpoint` 参数结构描述。
    - 实现 `crates/micro-build`：基于 `prost-build` + vendored `protoc` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
    - 完成四类原生 Wrapper 与 `tower::Layer` 双向桥接器。
 3. **Milestone 3 — 状态与治理套件 (`config` / `store` / `cache` / `auth` / `events`)**

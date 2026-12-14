@@ -43,9 +43,8 @@ async fn main() -> Result<()> {
 ## Quick start
 
 ```bash
-cargo run --example greeter                       # mDNS + HTTP on :8080
+cargo run --example greeter                       # mDNS + HTTP on an ephemeral port
 cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
-cargo run -p micro-cli -- stream greeter Greeter.Chat '{}'
 cargo run -p micro-cli -- services                 # registry listing
 cargo run -p micro-cli -- describe greeter --latest --json
 cargo run -p micro-cli -- describe greeter --version 1.0.0 --json
@@ -53,6 +52,10 @@ cargo run -p micro-cli -- generate proto/greeter.proto --out-dir generated --ser
 cargo run -p micro-cli -- plugins                  # driver availability
 cargo run -p micro-cli --features plugins -- plugins # compile external drivers into the CLI
 ```
+
+`micro stream` targets services that register a stream handler; the greeter
+example exposes unary endpoints only. See
+[`docs/recipes/stream.md`](docs/recipes/stream.md).
 
 Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
@@ -91,13 +94,16 @@ If you are using Codex, Claude Code, or another coding agent, start with the
 Agent Skill at [`skills/rust-micro/SKILL.md`](skills/rust-micro/SKILL.md) or the
 task recipes at [`docs/recipes/README.md`](docs/recipes/README.md). New
 projects scaffolded with `micro new` also include the skill at
-`.claude/skills/rust-micro/SKILL.md`. Install or refresh it in an existing
-project with:
+`.claude/skills/rust-micro/SKILL.md`. Install it in an existing project with:
 
 ```bash
 micro skill install            # current project
 micro skill install --dir ~    # all projects (~/.claude/skills)
+micro skill install --force    # replace an existing, modified copy
 ```
+
+Without `--force`, an existing skill with different contents is reported as a
+conflict and left untouched.
 
 The facade exposes feature flags for `jwt`, `otel`, `grpc`, `etcd`, `consul`,
 `nats`, `redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated
@@ -144,7 +150,7 @@ length-prefixed messages, empty bodies, structured stream errors, and EOS.
 
 ## Building offline
 
-`This checkout was built on a machine without network access, so it carries a
+This checkout was built on a machine without network access, so it carries a
 local, **git-ignored** `.cargo/config.toml` that replaces crates.io with `.vendor`
 and sets `offline = true`.
 
