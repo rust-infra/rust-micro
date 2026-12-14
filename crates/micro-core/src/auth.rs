@@ -4,7 +4,7 @@
 //! so tokens stay interchangeable. `noop` is the default; enable the `jwt`
 //! feature for HS256/RS256 issue/verify and Rule enforcement.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 
 use crate::{
+    client::{CallHandler, CallWrapper},
     errors::{Error, Result},
     server::{Handler, wrapper::HandlerWrapper},
 };
@@ -86,11 +87,26 @@ pub trait Auth: Send + Sync + 'static {
     async fn generate(&self, account: &Account) -> Result<Token>;
     /// Verifies and decodes a token.
     async fn verify(&self, token: &str) -> Result<Account>;
+    /// Exchanges a refresh token for a new access/refresh token pair.
+    ///
+    /// The default implementation returns a fresh access token without a
+    /// refresh token.
+    ///
+    /// # Errors
+    /// Propagates verification or generation failures.
+    async fn token(&self, refresh_token: &str) -> Result<Token> {
+        let account = self.verify(refresh_token).await?;
+        self.generate(&account).await
+    }
     /// Returns the rules applicable to an account.
     async fn rules(&self, account: &Account) -> Result<Vec<Rule>>;
     /// Verifies an account may use a resource at the requested access level.
     async fn verify_rule(&self, account: &Account, resource: &Resource, access: &str)
     -> Result<()>;
+    /// Namespace applied to outbound call metadata, when the provider has one.
+    fn namespace(&self) -> Option<&str> {
+        None
+    }
     /// Driver name.
     fn string(&self) -> String;
 }
@@ -158,6 +174,112 @@ pub fn handler_wrapper<A: Auth>(
             access: access.clone(),
         }) as std::sync::Arc<dyn Handler>
     })
+}
+
+/// Builds a call wrapper that injects an `Authorization: Bearer` token.
+///
+/// An existing `Authorization` metadata value is left untouched. Generated
+/// tokens are cached until their expiry; [`NoopAuth`] tokens without an expiry
+/// are reused for the process lifetime.
+#[must_use]
+pub fn call_wrapper<A: Auth>(auth: Arc<A>, account: Account) -> CallWrapper {
+    Arc::new(move |inner| {
+        Arc::new(AuthCall {
+            inner,
+            auth: Arc::clone(&auth),
+            account: account.clone(),
+            token: tokio::sync::Mutex::new(None),
+        })
+    })
+}
+
+/// Builds a handler wrapper that attaches an account when a valid token is
+/// present but allows the call to continue anonymously otherwise.
+#[must_use]
+pub fn optional_handler_wrapper<A: Auth>(auth: Arc<A>) -> HandlerWrapper {
+    Arc::new(move |inner| {
+        Arc::new(OptionalAuthHandler {
+            inner,
+            auth: Arc::clone(&auth),
+        })
+    })
+}
+
+struct OptionalAuthHandler<A> {
+    inner: Arc<dyn Handler>,
+    auth: Arc<A>,
+}
+
+#[async_trait]
+impl<A: Auth> Handler for OptionalAuthHandler<A> {
+    fn endpoint(&self) -> &str {
+        self.inner.endpoint()
+    }
+
+    async fn handle(&self, ctx: crate::Context, request: bytes::Bytes) -> Result<bytes::Bytes> {
+        let account = match ctx
+            .value("Authorization")
+            .or_else(|| ctx.value("Micro-Auth"))
+        {
+            Some(raw) => {
+                let token = raw.strip_prefix("Bearer ").unwrap_or(raw);
+                self.auth.verify(token).await.ok()
+            }
+            None => None,
+        };
+        let ctx = match account {
+            Some(account) => ctx.with_account(account),
+            None => ctx,
+        };
+        self.inner.handle(ctx, request).await
+    }
+}
+
+struct AuthCall<A> {
+    inner: Arc<dyn CallHandler>,
+    auth: Arc<A>,
+    account: Account,
+    token: tokio::sync::Mutex<Option<Token>>,
+}
+
+impl<A: Auth> AuthCall<A> {
+    async fn token(&self) -> Result<Token> {
+        let mut cached = self.token.lock().await;
+        if let Some(token) = cached.as_ref()
+            && (token.expiry == 0 || token.expiry > crate::util::unix_seconds())
+        {
+            return Ok(token.clone());
+        }
+        let generated = self.auth.generate(&self.account).await?;
+        *cached = Some(generated.clone());
+        Ok(generated)
+    }
+}
+
+#[async_trait]
+impl<A: Auth> CallHandler for AuthCall<A> {
+    async fn call(
+        &self,
+        ctx: &crate::Context,
+        service: &str,
+        endpoint: &str,
+        body: bytes::Bytes,
+        content_type: &str,
+    ) -> Result<bytes::Bytes> {
+        let mut context = ctx.clone();
+        if context.value("Micro-Namespace").is_none()
+            && let Some(namespace) = self.auth.namespace()
+        {
+            context.set_value("Micro-Namespace", namespace.to_owned());
+        }
+        if context.value("Authorization").is_none() {
+            let token = self.token().await?;
+            context.set_value("Authorization", format!("Bearer {}", token.access_token));
+        }
+        self.inner
+            .call(&context, service, endpoint, body, content_type)
+            .await
+    }
 }
 
 struct AuthHandler<A> {
@@ -406,6 +528,10 @@ impl Auth for JwtAuth {
 
     async fn rules(&self, _account: &Account) -> Result<Vec<Rule>> {
         Ok(self.rules.clone())
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        Some(&self.issuer)
     }
 
     async fn verify_rule(
@@ -823,6 +949,156 @@ mod wrapper_tests {
     use super::*;
     use crate::server::HandlerFunc;
 
+    struct EchoAuthorization;
+
+    #[async_trait::async_trait]
+    impl CallHandler for EchoAuthorization {
+        async fn call(
+            &self,
+            ctx: &crate::Context,
+            _service: &str,
+            _endpoint: &str,
+            _body: bytes::Bytes,
+            _content_type: &str,
+        ) -> Result<bytes::Bytes> {
+            Ok(bytes::Bytes::from(
+                ctx.value("Authorization").unwrap_or_default().to_owned(),
+            ))
+        }
+    }
+
+    struct NamespacedAuth;
+
+    #[async_trait::async_trait]
+    impl Auth for NamespacedAuth {
+        async fn generate(&self, account: &Account) -> Result<Token> {
+            Ok(Token {
+                access_token: account.id.clone(),
+                ..Token::default()
+            })
+        }
+
+        async fn verify(&self, token: &str) -> Result<Account> {
+            Ok(Account {
+                id: token.to_owned(),
+                ..Account::default()
+            })
+        }
+
+        async fn rules(&self, _account: &Account) -> Result<Vec<Rule>> {
+            Ok(Vec::new())
+        }
+
+        async fn verify_rule(
+            &self,
+            _account: &Account,
+            _resource: &Resource,
+            _access: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn namespace(&self) -> Option<&str> {
+            Some("acme")
+        }
+
+        fn string(&self) -> String {
+            "namespaced".to_owned()
+        }
+    }
+
+    struct EchoNamespace;
+
+    #[async_trait::async_trait]
+    impl CallHandler for EchoNamespace {
+        async fn call(
+            &self,
+            ctx: &crate::Context,
+            _service: &str,
+            _endpoint: &str,
+            _body: bytes::Bytes,
+            _content_type: &str,
+        ) -> Result<bytes::Bytes> {
+            Ok(bytes::Bytes::from(
+                ctx.value("Micro-Namespace").unwrap_or_default().to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn call_wrapper_injects_and_preserves_bearer_tokens() {
+        let wrapper = call_wrapper(
+            Arc::new(NoopAuth),
+            Account {
+                id: "alice".to_owned(),
+                ..Account::default()
+            },
+        );
+        let handler = wrapper(Arc::new(EchoAuthorization));
+        let body = handler
+            .call(
+                &crate::Context::new("1"),
+                "greeter",
+                "Greeter.Hello",
+                bytes::Bytes::new(),
+                "application/json",
+            )
+            .await
+            .expect("call");
+        assert_eq!(body.as_ref(), b"Bearer alice");
+
+        let mut context = crate::Context::new("2");
+        context.set_value("Authorization", "Bearer custom");
+        let body = handler
+            .call(
+                &context,
+                "greeter",
+                "Greeter.Hello",
+                bytes::Bytes::new(),
+                "application/json",
+            )
+            .await
+            .expect("call");
+        assert_eq!(body.as_ref(), b"Bearer custom");
+    }
+
+    #[tokio::test]
+    async fn call_wrapper_sets_micro_namespace_when_absent() {
+        let wrapper = call_wrapper(
+            Arc::new(NamespacedAuth),
+            Account {
+                id: "alice".to_owned(),
+                ..Account::default()
+            },
+        );
+        let handler = wrapper(Arc::new(EchoNamespace));
+        let body = handler
+            .call(
+                &crate::Context::new("1"),
+                "greeter",
+                "Greeter.Hello",
+                bytes::Bytes::new(),
+                "application/json",
+            )
+            .await
+            .expect("call");
+        assert_eq!(body.as_ref(), b"acme");
+
+        let mut context = crate::Context::new("2");
+        context.set_value("Micro-Namespace", "custom");
+        let body = handler
+            .call(
+                &context,
+                "greeter",
+                "Greeter.Hello",
+                bytes::Bytes::new(),
+                "application/json",
+            )
+            .await
+            .expect("call");
+        assert_eq!(body.as_ref(), b"custom");
+    }
+
     #[tokio::test]
     async fn auth_wrapper_requires_and_propagates_an_account() {
         let auth = std::sync::Arc::new(NoopAuth);
@@ -856,5 +1132,42 @@ mod wrapper_tests {
             .await
             .expect("authorized");
         assert_eq!(body, bytes::Bytes::from("alice"));
+    }
+
+    #[tokio::test]
+    async fn optional_wrapper_attaches_an_account_only_when_valid() {
+        let wrapper = optional_handler_wrapper(Arc::new(NoopAuth));
+        let base = Arc::new(HandlerFunc::new(
+            "Greeter.Hello",
+            |ctx: crate::Context, _body: bytes::Bytes| async move {
+                Ok(bytes::Bytes::from(ctx.account().map_or_else(
+                    || "anonymous".to_owned(),
+                    |account| account.id.clone(),
+                )))
+            },
+        )) as Arc<dyn Handler>;
+        let handler = wrapper(base);
+
+        let body = handler
+            .handle(crate::Context::new("1"), bytes::Bytes::new())
+            .await
+            .expect("anonymous");
+        assert_eq!(body.as_ref(), b"anonymous");
+
+        let mut context = crate::Context::new("2");
+        context.set_value("Authorization", "Bearer alice");
+        let body = handler
+            .handle(context, bytes::Bytes::new())
+            .await
+            .expect("authenticated");
+        assert_eq!(body.as_ref(), b"alice");
+
+        let mut context = crate::Context::new("3");
+        context.set_value("Authorization", "Bearer ");
+        let body = handler
+            .handle(context, bytes::Bytes::new())
+            .await
+            .expect("invalid token proceeds");
+        assert_eq!(body.as_ref(), b"anonymous");
     }
 }

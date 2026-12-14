@@ -98,6 +98,11 @@ Rule matching applies Go's public (`""`) and account (`*`) scopes,
 case-insensitive resource/scope comparison, and `/path/*` endpoint wildcards;
 the `exp` claim remains valid through its expiry second, and `iat`/`nbf` are
 validated when present, as in jwt-go.
+`auth::call_wrapper` attaches `Authorization: Bearer <token>` to outbound
+calls, caching until expiry, preserving an existing header, and filling
+`Micro-Namespace` from the provider when absent.
+`auth::optional_handler_wrapper` attaches an account when a token verifies and
+otherwise allows the request to continue anonymously.
 
 ### 2.7 Events JSON
 

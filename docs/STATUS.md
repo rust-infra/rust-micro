@@ -131,10 +131,14 @@ registry semantics, service groups, and the full Go/Rust matrix.
   `Config::from_sources`.
 * `auth`: `NoopAuth`, HS256 and Go-compatible RS256 `JwtAuth` (base64 PEM
   keys, `type`/`scopes`/`metadata`/`sub`/`iss`/`exp` claims, 15-minute default),
-  and an `auth::handler_wrapper` that enforces `Rule` and attaches the account;
-  rule matching follows Go's public/account scopes, case-insensitive resource
-  and scope comparison, endpoint path wildcards, the `exp` boundary, and
-  jwt-go's `iat`/`nbf` validation.
+  an `auth::handler_wrapper` that enforces `Rule` and attaches the account, and
+  an `auth::optional_handler_wrapper` that attaches an account only when a
+  valid token is present; an `auth::call_wrapper` that injects a cached Bearer
+  token unless
+  `Authorization` is already present and fills `Micro-Namespace` from the
+  provider when absent; rule matching follows Go's public/account scopes,
+  case-insensitive resource and scope comparison, endpoint path wildcards, the
+  `exp` boundary, and jwt-go's `iat`/`nbf` validation.
 * `events`: `MemoryEventStore` and append-only `FileEventStore` with per-topic
   replay and live streams; empty topics are rejected like Go's
   `ErrMissingTopic`; file events use Go-shaped JSON Lines, and event JSON uses
