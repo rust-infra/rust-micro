@@ -4,7 +4,10 @@
 //! Identifiers are restricted to ASCII letters, digits, and underscores so they
 //! can be quoted safely; values are stored as native binary columns.
 
-use std::sync::{Arc, Once};
+use std::sync::{
+    Arc, Once,
+    atomic::{AtomicBool, Ordering},
+};
 
 use async_trait::async_trait;
 use micro_core::{
@@ -32,6 +35,7 @@ pub struct SqlStore {
     database: String,
     table: String,
     pool: Mutex<Option<AnyPool>>,
+    initialized: AtomicBool,
 }
 
 impl std::fmt::Debug for SqlStore {
@@ -53,6 +57,7 @@ impl SqlStore {
             database: DEFAULT_DATABASE.to_owned(),
             table: DEFAULT_TABLE.to_owned(),
             pool: Mutex::new(None),
+            initialized: AtomicBool::new(false),
         }
     }
 
@@ -139,6 +144,9 @@ impl SqlStore {
             .connect(&self.url)
             .await
             .map_err(|err| Error::service_unavailable("go.micro.store.sql", err.to_string()))?;
+        if self.initialized.load(Ordering::Acquire) {
+            self.create_schema(&connected).await?;
+        }
         *pool = Some(connected.clone());
         Ok(connected)
     }
@@ -150,24 +158,16 @@ impl SqlStore {
             .map(|_| ())
             .map_err(|err| Error::internal_server_error("go.micro.store.sql", err.to_string()))
     }
-}
 
-#[async_trait]
-impl Store for SqlStore {
-    #[tracing::instrument(name = "store.init", skip(self), fields(micro.store = "sql"), err)]
-    async fn init(&self) -> Result<()> {
-        let pool = self.pool().await?;
+    async fn create_schema(&self, pool: &AnyPool) -> Result<()> {
         let database = self.identifier("store_database", &self.database)?;
         let table = self.identifier("store_table", &self.table)?;
         match self.backend() {
             Backend::Postgres => {
+                self.execute(pool, &format!("CREATE SCHEMA IF NOT EXISTS \"{database}\""))
+                    .await?;
                 self.execute(
-                    &pool,
-                    &format!("CREATE SCHEMA IF NOT EXISTS \"{database}\""),
-                )
-                .await?;
-                self.execute(
-                    &pool,
+                    pool,
                     &format!(
                         "CREATE TABLE IF NOT EXISTS \"{database}\".\"{table}\" (\
                          \"key\" TEXT PRIMARY KEY, \
@@ -178,13 +178,10 @@ impl Store for SqlStore {
                 .await?;
             }
             Backend::MySql => {
+                self.execute(pool, &format!("CREATE DATABASE IF NOT EXISTS `{database}`"))
+                    .await?;
                 self.execute(
-                    &pool,
-                    &format!("CREATE DATABASE IF NOT EXISTS `{database}`"),
-                )
-                .await?;
-                self.execute(
-                    &pool,
+                    pool,
                     &format!(
                         "CREATE TABLE IF NOT EXISTS `{database}`.`{table}` (\
                          `key` VARCHAR(255) PRIMARY KEY, \
@@ -196,7 +193,7 @@ impl Store for SqlStore {
             }
             Backend::Sqlite => {
                 self.execute(
-                    &pool,
+                    pool,
                     &format!(
                         "CREATE TABLE IF NOT EXISTS \"{table}\" (\
                          \"key\" VARCHAR(255) PRIMARY KEY, \
@@ -207,6 +204,17 @@ impl Store for SqlStore {
                 .await?;
             }
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Store for SqlStore {
+    #[tracing::instrument(name = "store.init", skip(self), fields(micro.store = "sql"), err)]
+    async fn init(&self) -> Result<()> {
+        let pool = self.pool().await?;
+        self.create_schema(&pool).await?;
+        self.initialized.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -488,6 +496,40 @@ mod tests {
             b"one"
         );
         let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn close_reopens_in_memory_store_with_schema() {
+        let store = SqlStore::new("sqlite::memory:");
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "a".to_owned(),
+                    value: b"one".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+        store.close().await.expect("close");
+        assert!(store.read("a").await.expect("read").is_none());
+        store
+            .write(
+                Record {
+                    key: "b".to_owned(),
+                    value: b"two".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write after reopen");
+        assert_eq!(
+            store.read("b").await.expect("read").expect("record").value,
+            b"two"
+        );
     }
 
     #[tokio::test]

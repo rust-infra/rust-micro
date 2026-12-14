@@ -484,13 +484,7 @@ impl Watcher for NatsWatcher {
             if !self.service.is_empty() && service.name != self.service {
                 continue;
             }
-            let kind = if result.action.eq_ignore_ascii_case("create") {
-                EventType::Create
-            } else if result.action.eq_ignore_ascii_case("update") {
-                EventType::Update
-            } else if result.action.eq_ignore_ascii_case("delete") {
-                EventType::Delete
-            } else {
+            let Some(kind) = watch_event_type(&result.action) else {
                 continue;
             };
             return Ok(Some(Event {
@@ -512,6 +506,21 @@ impl Watcher for NatsWatcher {
                 .map_err(|err| registry_error("unsubscribe watch", err))?;
         }
         Ok(())
+    }
+}
+
+/// Maps a go-micro NATS watch action to a registry event kind.
+///
+/// `put` is an upsert, so it is surfaced as an update rather than discarded.
+fn watch_event_type(action: &str) -> Option<EventType> {
+    if action.eq_ignore_ascii_case("create") {
+        Some(EventType::Create)
+    } else if action.eq_ignore_ascii_case("update") || action.eq_ignore_ascii_case("put") {
+        Some(EventType::Update)
+    } else if action.eq_ignore_ascii_case("delete") {
+        Some(EventType::Delete)
+    } else {
+        None
     }
 }
 
@@ -617,6 +626,16 @@ mod tests {
     fn register_action_is_configurable() {
         let registry = NatsRegistry::new(&[]).with_register_action("put");
         assert_eq!(registry.register_action, "put");
+    }
+
+    #[test]
+    fn put_action_maps_to_update() {
+        assert_eq!(watch_event_type("create"), Some(EventType::Create));
+        assert_eq!(watch_event_type("update"), Some(EventType::Update));
+        assert_eq!(watch_event_type("put"), Some(EventType::Update));
+        assert_eq!(watch_event_type("PUT"), Some(EventType::Update));
+        assert_eq!(watch_event_type("delete"), Some(EventType::Delete));
+        assert_eq!(watch_event_type("unknown"), None);
     }
 
     #[test]

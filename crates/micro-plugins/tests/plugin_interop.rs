@@ -348,6 +348,38 @@ async fn nats_registry_roundtrip_and_watch() {
     created_versions.sort();
     assert_eq!(created_versions, ["v1", "v2"]);
 
+    let put_registry = NatsRegistry::new(&[env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222")])
+        .with_timeout(Duration::from_secs(1))
+        .with_register_action("put");
+    let v3 = Service {
+        name: name.clone(),
+        version: "v3".to_owned(),
+        endpoints: vec![Endpoint {
+            name: format!("{name}.V3"),
+            ..Endpoint::default()
+        }],
+        nodes: vec![Node {
+            id: format!("{name}-v3"),
+            address: "127.0.0.1:19007".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    put_registry
+        .register(v3, RegisterOptions::default())
+        .await
+        .expect("register v3 with put action");
+    let put = tokio::time::timeout(Duration::from_secs(2), watcher.next())
+        .await
+        .expect("watch timeout")
+        .expect("watch event")
+        .expect("watch result");
+    assert_eq!(put.kind, EventType::Update);
+    assert_eq!(
+        put.service.as_ref().map(|service| service.version.as_str()),
+        Some("v3")
+    );
+
     registry.deregister(v1).await.expect("deregister v1");
     registry.deregister(v2).await.expect("deregister v2");
     let deleted = tokio::time::timeout(Duration::from_secs(2), watcher.next())
