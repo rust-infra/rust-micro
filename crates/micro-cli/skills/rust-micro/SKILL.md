@@ -61,6 +61,89 @@ async fn main() -> Result<()> {
 
 `micro new greeter` scaffolds this layout, an `AGENTS.md`, and this Agent Skill. `cargo run` registers the service over mDNS and serves HTTP on `:8080`.
 
+## Generate a service from `.proto`
+
+Use `micro-build` when the contract is protobuf-first or must match an existing Go `protoc-gen-micro` service. The generator emits prost message types, a server trait, typed client stubs, and an optional JSON descriptor that lists services, endpoints, types, and streaming flags.
+
+`proto/greeter.proto`:
+
+```proto
+syntax = "proto3";
+
+package greeter;
+
+option go_package = "example.com/greeter;greeter";
+
+message HelloRequest { string name = 1; }
+message HelloResponse { string greeting = 1; }
+
+service Greeter {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+}
+```
+
+Generate at build time with `build.rs`:
+
+```toml
+[dependencies]
+prost = "0.14"
+rust-micro = "0.1"
+tokio = { version = "1", features = ["full"] }
+
+[build-dependencies]
+micro-build = "0.1"
+```
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    micro_build::Builder::new()
+        .include("proto")
+        .compile_proto("proto/greeter.proto")
+        .emit_json(true)
+        .compile()?;
+    Ok(())
+}
+```
+
+Implement the generated trait and register it:
+
+```rust
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/rust_micro.rs"));
+}
+
+use std::sync::Arc;
+
+use generated::greeter::{HelloRequest, HelloResponse};
+use generated::services::{GreeterService, register_greeter};
+use rust_micro::prelude::*;
+
+#[derive(Default)]
+struct Greeter;
+
+#[rust_micro::async_trait]
+impl GreeterService for Greeter {
+    async fn hello(&self, _ctx: Context, request: HelloRequest) -> Result<HelloResponse> {
+        Ok(HelloResponse { greeting: format!("hello {}", request.name) })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let service = Service::builder().name("greeter").build()?;
+    register_greeter(service.server(), Arc::new(Greeter))?;
+    service.run().await
+}
+```
+
+To regenerate without `build.rs`, run:
+
+```bash
+micro generate proto/greeter.proto --out-dir src/generated --service-dir src/services --json
+```
+
+`micro generate` writes bindings to `src/generated` plus editable service skeletons in `src/services`; existing service files are never overwritten. Wire the modules and call `register_<service>` as above. Generated client stubs are `GreeterClient::new(client, "greeter")`, and streaming signatures follow the proto. Do not edit generated `OUT_DIR` files, keep `package`/`go_package` stable, and rerun the proto interop gate for contract changes.
+
 ## Golden rules
 
 - `#[rust_micro::service(name = "...")]` generates routing, JSON codecs, endpoint schemas, and `Type::service_builder()`. Every public `async fn` becomes `<Type>.<Method>`.
