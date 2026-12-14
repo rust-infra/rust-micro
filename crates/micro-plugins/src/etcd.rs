@@ -26,6 +26,7 @@ const PREFIX: &str = "/micro/registry/";
 pub struct EtcdRegistry {
     endpoints: Vec<String>,
     tls: Option<Arc<micro_core::transport::TlsOptions>>,
+    auth: Option<(String, String)>,
     client: Mutex<Option<Client>>,
     leases: Mutex<BTreeMap<String, i64>>,
     hashes: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -58,6 +59,7 @@ impl EtcdRegistry {
                     .collect()
             },
             tls: None,
+            auth: None,
             client: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
             hashes: Mutex::new(BTreeMap::new()),
@@ -74,12 +76,19 @@ impl EtcdRegistry {
         self
     }
 
+    /// Configures etcd username/password authentication.
+    #[must_use]
+    pub fn with_auth(mut self, username: impl Into<String>, secret: impl Into<String>) -> Self {
+        self.auth = Some((username.into(), secret.into()));
+        self
+    }
+
     async fn client(&self) -> Result<Client> {
         let mut client = self.client.lock().await;
         if let Some(client) = client.as_ref() {
             return Ok(client.clone());
         }
-        let options = match &self.tls {
+        let mut options = match &self.tls {
             Some(tls) => {
                 if tls.insecure_skip_verify {
                     return Err(Error::bad_request(
@@ -109,6 +118,13 @@ impl EtcdRegistry {
             }
             None => None,
         };
+        if let Some((username, secret)) = &self.auth {
+            options = Some(
+                options
+                    .unwrap_or_default()
+                    .with_user(username.clone(), secret.clone()),
+            );
+        }
         let connected = Client::connect(self.endpoints.clone(), options)
             .await
             .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
@@ -524,6 +540,12 @@ pub fn register() {
 mod tests {
     use super::*;
     use micro_core::registry::Node;
+
+    #[test]
+    fn stores_auth_credentials() {
+        let registry = EtcdRegistry::new(&[]).with_auth("user", "pass");
+        assert_eq!(registry.auth, Some(("user".to_owned(), "pass".to_owned())));
+    }
 
     #[tokio::test]
     async fn empty_services_are_rejected_like_go() {

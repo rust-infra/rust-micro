@@ -38,12 +38,16 @@ pub struct ConsulRegistry {
     base: String,
     client: reqwest::Client,
     hashes: Mutex<BTreeMap<String, (Vec<u8>, Instant)>>,
+    stale: bool,
+    datacenter: Option<String>,
 }
 
 impl std::fmt::Debug for ConsulRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsulRegistry")
             .field("base", &self.base)
+            .field("stale", &self.stale)
+            .field("datacenter", &self.datacenter)
             .finish()
     }
 }
@@ -66,7 +70,38 @@ impl ConsulRegistry {
             base: base.trim_end_matches('/').to_owned(),
             client: reqwest::Client::new(),
             hashes: Mutex::new(BTreeMap::new()),
+            stale: true,
+            datacenter: None,
         }
+    }
+
+    /// Enables or disables stale reads, matching Go's `consul_allow_stale`.
+    #[must_use]
+    pub fn with_stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        self
+    }
+
+    /// Sets the Consul datacenter query parameter.
+    #[must_use]
+    pub fn with_datacenter(mut self, datacenter: impl Into<String>) -> Self {
+        self.datacenter = Some(datacenter.into());
+        self
+    }
+
+    fn query_params(&self, index: Option<u64>) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        if self.stale {
+            params.push(("stale", String::new()));
+        }
+        if let Some(datacenter) = &self.datacenter {
+            params.push(("dc", datacenter.clone()));
+        }
+        if let Some(index) = index {
+            params.push(("index", index.to_string()));
+            params.push(("wait", "30s".to_owned()));
+        }
+        params
     }
 
     /// Base HTTP URL.
@@ -137,13 +172,14 @@ impl ConsulRegistry {
         name: &str,
         index: Option<u64>,
     ) -> Result<(Vec<HealthEntry>, u64)> {
-        let mut url = format!("{}/v1/health/service/{name}", self.base);
-        if let Some(index) = index {
-            url.push_str(&format!("?index={index}&wait=30s"));
-        }
-        let response = self
+        let mut request = self
             .client
-            .get(url)
+            .get(format!("{}/v1/health/service/{name}", self.base));
+        let params = self.query_params(index);
+        if !params.is_empty() {
+            request = request.query(&params);
+        }
+        let response = request
             .timeout(Duration::from_secs(35))
             .send()
             .await
@@ -432,6 +468,8 @@ impl Registry for ConsulRegistry {
             base: self.base.clone(),
             client: self.client.clone(),
             hashes: Mutex::new(BTreeMap::new()),
+            stale: self.stale,
+            datacenter: self.datacenter.clone(),
         });
         let all_updates = if opts.service.is_empty() {
             let (sender, receiver) = mpsc::unbounded_channel();
@@ -471,8 +509,9 @@ impl ConsulRegistry {
         let mut request = self
             .client
             .get(format!("{}/v1/catalog/services", self.base));
-        if let Some(index) = index {
-            request = request.query(&[("index", index.to_string()), ("wait", "30s".to_owned())]);
+        let params = self.query_params(index);
+        if !params.is_empty() {
+            request = request.query(&params);
         }
         let response = request
             .timeout(Duration::from_secs(35))
@@ -954,6 +993,26 @@ mod tests {
     use micro_core::registry::Value;
 
     use super::*;
+
+    #[test]
+    fn stale_reads_match_go_default() {
+        let registry = ConsulRegistry::new(&[]);
+        assert_eq!(registry.query_params(None), vec![("stale", String::new())]);
+        assert_eq!(
+            registry.query_params(Some(7)),
+            vec![
+                ("stale", String::new()),
+                ("index", "7".to_owned()),
+                ("wait", "30s".to_owned())
+            ]
+        );
+        let consistent = registry.with_stale(false);
+        assert!(consistent.query_params(None).is_empty());
+        assert_eq!(
+            consistent.query_params(Some(7)),
+            vec![("index", "7".to_owned()), ("wait", "30s".to_owned())]
+        );
+    }
 
     #[tokio::test]
     async fn empty_services_are_rejected_like_go() {

@@ -25,6 +25,7 @@ use tokio::{sync::Mutex, task::AbortHandle};
 const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 const DEFAULT_QUERY_TOPIC: &str = "micro.registry.nats.query";
 const DEFAULT_WATCH_TOPIC: &str = "micro.registry.nats.watch";
+const DEFAULT_REGISTER_ACTION: &str = "create";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -47,6 +48,7 @@ pub struct NatsRegistry {
     tls: Option<Arc<micro_core::transport::TlsOptions>>,
     query_topic: String,
     watch_topic: String,
+    register_action: String,
     timeout: Duration,
     client: Mutex<Option<Client>>,
     state: Arc<Mutex<RegistryState>>,
@@ -75,6 +77,7 @@ impl NatsRegistry {
             tls: None,
             query_topic: DEFAULT_QUERY_TOPIC.to_owned(),
             watch_topic: DEFAULT_WATCH_TOPIC.to_owned(),
+            register_action: DEFAULT_REGISTER_ACTION.to_owned(),
             timeout: DEFAULT_TIMEOUT,
             client: Mutex::new(None),
             state: Arc::new(Mutex::new(RegistryState::default())),
@@ -105,6 +108,13 @@ impl NatsRegistry {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets the action published on registration (`create`, `update`, or `put`).
+    #[must_use]
+    pub fn with_register_action(mut self, action: impl Into<String>) -> Self {
+        self.register_action = action.into();
         self
     }
 
@@ -330,7 +340,7 @@ impl Registry for NatsRegistry {
             }
         }
         self.ensure_responder(&service.name).await?;
-        self.publish_event("create", service).await
+        self.publish_event(&self.register_action, service).await
     }
 
     #[tracing::instrument(
@@ -602,6 +612,12 @@ fn merge_nodes(existing: &mut Vec<Node>, incoming: Vec<Node>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_action_is_configurable() {
+        let registry = NatsRegistry::new(&[]).with_register_action("put");
+        assert_eq!(registry.register_action, "put");
+    }
 
     #[test]
     fn query_envelope_uses_go_field_names() {
