@@ -4,13 +4,20 @@
 //! broker is fire-and-forget, the event store lets a consumer replay from an
 //! offset. `go-micro.dev/v5/events` has the same split.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex as AsyncMutex, broadcast},
+};
 
 use crate::errors::Result;
 
@@ -156,6 +163,153 @@ impl EventStore for MemoryEventStore {
     }
 }
 
+/// File-backed append-only event store.
+///
+/// Events are stored as one Go-shaped JSON object per line. Calls through a
+/// cloned store instance are serialized so reads never observe a partial
+/// append. Live subscribers receive events published through that instance.
+#[derive(Clone, Debug)]
+pub struct FileEventStore {
+    path: PathBuf,
+    write_lock: Arc<AsyncMutex<()>>,
+    links: Arc<Mutex<BTreeMap<String, broadcast::Sender<Event>>>>,
+}
+
+impl FileEventStore {
+    /// Opens a file-backed event log at `path`.
+    ///
+    /// The file and its parent directory are created lazily on the first
+    /// publish.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            write_lock: Arc::new(AsyncMutex::new(())),
+            links: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Backing JSON Lines file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn append(&self, event: &Event) -> Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| file_event_error("create directory", parent, err))?;
+        }
+
+        let mut encoded = serde_json::to_vec(event).map_err(|err| {
+            crate::errors::Error::internal_server_error(
+                "go.micro.events.file",
+                format!("encode {}: {err}", self.path.display()),
+            )
+        })?;
+        encoded.push(b'\n');
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .await
+            .map_err(|err| file_event_error("open", &self.path, err))?;
+        file.write_all(&encoded)
+            .await
+            .map_err(|err| file_event_error("append", &self.path, err))?;
+        file.flush()
+            .await
+            .map_err(|err| file_event_error("flush", &self.path, err))?;
+        file.sync_data()
+            .await
+            .map_err(|err| file_event_error("sync", &self.path, err))?;
+        Ok(())
+    }
+}
+
+fn file_event_error(action: &str, path: &Path, error: std::io::Error) -> crate::errors::Error {
+    crate::errors::Error::internal_server_error(
+        "go.micro.events.file",
+        format!("{action} {}: {error}", path.display()),
+    )
+}
+
+#[async_trait]
+impl EventStore for FileEventStore {
+    async fn publish(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Event> {
+        let _guard = self.write_lock.lock().await;
+        let event = Event {
+            id: crate::util::unique_id(""),
+            topic: topic.to_owned(),
+            timestamp: crate::util::unix_seconds(),
+            metadata,
+            payload: payload.to_vec(),
+        };
+        self.append(&event).await?;
+        if let Some(link) = self.links.lock().get(topic) {
+            let _ = link.send(event.clone());
+        }
+        Ok(event)
+    }
+
+    async fn read(&self, topic: &str, offset: usize, limit: usize) -> Result<Vec<Event>> {
+        let _guard = self.write_lock.lock().await;
+        let raw = match tokio::fs::read(&self.path).await {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(file_event_error("read", &self.path, err)),
+        };
+
+        let mut events = Vec::new();
+        let mut matching_offset = 0;
+        for line in raw
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let event: Event = serde_json::from_slice(line).map_err(|err| {
+                crate::errors::Error::bad_request(
+                    "go.micro.events.file",
+                    format!("decode {}: {err}", self.path.display()),
+                )
+            })?;
+            if event.topic != topic {
+                continue;
+            }
+            if matching_offset < offset {
+                matching_offset += 1;
+                continue;
+            }
+            if limit != 0 && events.len() >= limit {
+                break;
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    async fn subscribe(&self, topic: &str) -> Result<Stream> {
+        let mut links = self.links.lock();
+        let link = links
+            .entry(topic.to_owned())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe();
+        Ok(Stream { link })
+    }
+
+    fn string(&self) -> String {
+        "file".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +349,67 @@ mod tests {
             .expect("timeout")
             .expect("event");
         assert_eq!(event.payload, bytes::Bytes::from_static(b"live"));
+    }
+
+    #[tokio::test]
+    async fn file_event_store_persists_topic_offsets_across_instances() {
+        let path = std::env::temp_dir().join(format!(
+            "rust-micro-events-{}.jsonl",
+            crate::util::unique_id("file-store")
+        ));
+        let store = FileEventStore::new(&path);
+        store
+            .publish("orders", Bytes::from_static(b"one"), BTreeMap::new())
+            .await
+            .expect("publish first");
+        store
+            .publish("audit", Bytes::from_static(b"ignored"), BTreeMap::new())
+            .await
+            .expect("publish other topic");
+        store
+            .publish("orders", Bytes::from_static(b"two"), BTreeMap::new())
+            .await
+            .expect("publish second");
+
+        let reopened = FileEventStore::new(&path);
+        let events = reopened.read("orders", 1, 10).await.expect("read");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, b"two");
+        assert_eq!(reopened.string(), "file");
+
+        let raw = tokio::fs::read_to_string(&path).await.expect("read file");
+        let records = raw
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("decode line"))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["Topic"], "orders");
+        assert_eq!(records[0]["Payload"], "b25l");
+
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn file_event_store_sends_live_events_after_persisting() {
+        let path = std::env::temp_dir().join(format!(
+            "rust-micro-events-{}.jsonl",
+            crate::util::unique_id("file-live")
+        ));
+        let store = FileEventStore::new(&path);
+        let mut stream = store.subscribe("orders").await.expect("subscribe");
+        store
+            .publish("orders", Bytes::from_static(b"live"), BTreeMap::new())
+            .await
+            .expect("publish");
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("timeout")
+            .expect("event");
+        assert_eq!(event.payload, b"live");
+        assert_eq!(store.read("orders", 0, 1).await.expect("read").len(), 1);
+
+        let _ = tokio::fs::remove_file(path).await;
     }
 
     #[test]
