@@ -87,6 +87,8 @@ github.com/go-micro/plugins/v5/registry/consul v1.0.2 h1:nqOG1YTZwPmVnctUucbbjZA
 github.com/go-micro/plugins/v5/registry/consul v1.0.2/go.mod h1:j4/2mpBmIvMxBw34/RPDpgOYjtmw6iNluxUctN1JNVY=
 github.com/go-micro/plugins/v5/registry/etcd v1.0.2 h1:DUhTVEee7ywHr6Mtwoz64xzyqbTb7Qpme1qHQPwyXNs=
 github.com/go-micro/plugins/v5/registry/etcd v1.0.2/go.mod h1:AHYhLrhUbQtrFI/Iniul/wN0131QnaakOjoUuEZQuck=
+github.com/go-micro/plugins/v5/registry/nats v1.0.2 h1:1VmUiWvycMrY2n0QeXUTNKia9OTYxIDUQGH4Ly3e3j0=
+github.com/go-micro/plugins/v5/registry/nats v1.0.2/go.mod h1:BugSE4Rg1mIUSEQHlzPPN5Te77bX04wPOK+bU2R3dFI=
 github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
 github.com/godbus/dbus/v5 v5.0.4/go.mod h1:xhWf0FNVPg57R7Z0UbKHbJfkEywrmjJnf7w5xrFpKfA=
 github.com/gogo/protobuf v1.1.1/go.mod h1:r8qH/GZQm5c6nD/R0oafs1akxWv10x8SbQlK7atdtwQ=

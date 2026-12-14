@@ -18,6 +18,7 @@ import (
 	redisbroker "github.com/micro/plugins/v5/broker/redis"
 	consulregistry "github.com/micro/plugins/v5/registry/consul"
 	etcdregistry "github.com/micro/plugins/v5/registry/etcd"
+	natsregistry "github.com/micro/plugins/v5/registry/nats"
 	"go-micro.dev/v5/broker"
 	"go-micro.dev/v5/registry"
 )
@@ -468,6 +469,8 @@ func registryFor(t *testing.T, name, address string) registry.Registry {
 		instance = consulregistry.NewRegistry(registry.Addrs(hostPort))
 	case "etcd":
 		instance = etcdregistry.NewRegistry(registry.Addrs(hostPort))
+	case "nats":
+		instance = natsregistry.NewRegistry(registry.Addrs(address), registry.Timeout(time.Second))
 	default:
 		t.Fatalf("unknown registry %s", name)
 	}
@@ -518,7 +521,7 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 			Metadata: map[string]string{"region": "from-rust"},
 		}},
 	}
-	runHelper(t,
+	registerArgs := []string{
 		"registry-register",
 		"--registry", name,
 		"--address", address,
@@ -526,17 +529,24 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		"--node-id", rustService.Nodes[0].Id,
 		"--node-address", rustService.Nodes[0].Address,
 		"--metadata", "region=from-rust",
-	)
-	t.Cleanup(func() {
-		runHelper(t,
-			"registry-deregister",
-			"--registry", name,
-			"--address", address,
-			"--service", rustService.Name,
-			"--node-id", rustService.Nodes[0].Id,
-			"--node-address", rustService.Nodes[0].Address,
-		)
-	})
+	}
+	if name == "nats" {
+		process := startHelper(t, append(registerArgs, "--hold")...)
+		process.line(t, "OK")
+		process.line(t, "READY")
+	} else {
+		runHelper(t, registerArgs...)
+		t.Cleanup(func() {
+			runHelper(t,
+				"registry-deregister",
+				"--registry", name,
+				"--address", address,
+				"--service", rustService.Name,
+				"--node-id", rustService.Nodes[0].Id,
+				"--node-address", rustService.Nodes[0].Address,
+			)
+		})
+	}
 	services, err := instance.GetService(rustService.Name)
 	if err != nil {
 		t.Fatalf("go get Rust service: %v", err)
@@ -679,6 +689,16 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 			}
 			if len(rustEntry.Nodes) != 0 || len(rustEntry.Endpoints) != 0 || rustEntry.Version != "" {
 				t.Fatalf("Rust Consul ListServices returned full service: %#v", rustEntry)
+			}
+		} else if name == "nats" {
+			if len(goEntry.Nodes) != 0 || len(goEntry.Endpoints) != 0 {
+				t.Fatalf("Go NATS ListServices returned full service: %#v", goEntry)
+			}
+			if len(rustEntry.Nodes) != 0 || len(rustEntry.Endpoints) != 0 {
+				t.Fatalf("Rust NATS ListServices returned full service: %#v", rustEntry)
+			}
+			if goEntry.Version != rustEntry.Version {
+				t.Fatalf("NATS ListServices versions differ: go=%q rust=%q", goEntry.Version, rustEntry.Version)
 			}
 		} else if len(goEntry.Nodes) == 0 || len(rustEntry.Nodes) == 0 {
 			t.Fatalf("etcd ListServices lost nodes: go=%#v rust=%#v", goEntry, rustEntry)
@@ -834,6 +854,66 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 		}
 	})
 
+	if name == "nats" {
+		t.Run("GoWatchRustEvents", func(t *testing.T) {
+			serviceName := fmt.Sprintf("watch-rust-%s-%d", name, time.Now().UnixNano())
+			watcher, err := instance.Watch(registry.WatchService(serviceName))
+			if err != nil {
+				t.Fatalf("go watch: %v", err)
+			}
+			t.Cleanup(watcher.Stop)
+			events := make(chan *registry.Result, 4)
+			go func() {
+				for {
+					event, err := watcher.Next()
+					if err != nil {
+						return
+					}
+					events <- event
+				}
+			}()
+
+			nodeId := fmt.Sprintf("%s-node", serviceName)
+			process := startHelper(t,
+				"registry-register",
+				"--registry", name,
+				"--address", address,
+				"--service", serviceName,
+				"--node-id", nodeId,
+				"--node-address", "127.0.0.1:19351",
+				"--hold",
+			)
+			process.line(t, "OK")
+			process.line(t, "READY")
+
+			select {
+			case event := <-events:
+				if event.Action != "create" || event.Service == nil || event.Service.Name != serviceName {
+					t.Fatalf("go watcher create event: %#v", event)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Rust create event")
+			}
+
+			runHelper(t,
+				"registry-deregister",
+				"--registry", name,
+				"--address", address,
+				"--service", serviceName,
+				"--node-id", nodeId,
+				"--node-address", "127.0.0.1:19351",
+			)
+			select {
+			case event := <-events:
+				if event.Action != "delete" || event.Service == nil || event.Service.Name != serviceName {
+					t.Fatalf("go watcher delete event: %#v", event)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Rust delete event")
+			}
+		})
+	}
+
 	if name == "consul" {
 		t.Run("WatchAll", func(t *testing.T) {
 			serviceName := fmt.Sprintf("watch-all-%s-%d", name, time.Now().UnixNano())
@@ -915,4 +995,8 @@ func TestConsulRegistryCrossLanguage(t *testing.T) {
 
 func TestEtcdRegistryCrossLanguage(t *testing.T) {
 	testRegistryCrossLanguage(t, "etcd", env("MICRO_ETCD_URL", "http://127.0.0.1:2379"))
+}
+
+func TestNATSRegistryCrossLanguage(t *testing.T) {
+	testRegistryCrossLanguage(t, "nats", env("MICRO_NATS_URL", "nats://127.0.0.1:4222"))
 }

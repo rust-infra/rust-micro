@@ -225,10 +225,10 @@ async fn main() -> Result<()> {
 | 模块分类 | v0.1 Alpha 已实现 | v0.2 Roadmap：未实现驱动或增强 |
 | :--- | :--- | :--- |
 | **生命周期** | `service`, `service::Group`, `cmd`, 单一 `micro` binary；feature-gated plugin factories | server connection draining、全面的任务取消与优雅排空 |
-| **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；HTTP/gRPC transport TLS（PEM 或自签证书、ALPN、mTLS 身份）；etcd/Consul/NATS/RabbitMQ 驱动 TLS；`HTTPS_PROXY`/`NO_PROXY` 与固定 URL 的 CONNECT 代理；tonic gRPC transport；客户端空闲连接池（100/地址、60s TTL） | `transport(nats)` |
+| **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；HTTP/gRPC transport TLS（PEM 或自签证书、ALPN、mTLS 身份）；etcd/Consul/NATS/RabbitMQ 驱动 TLS；`HTTPS_PROXY`/`NO_PROXY` 与固定 URL 的 CONNECT 代理；tonic gRPC 与 NATS request/reply transports；客户端空闲连接池（100/地址、60s TTL） | - |
 | **编解码** | JSON、Protobuf、bytes、text 与 Rust length-delimited framing | 增补 codec 组合；Go `net/rpc` jsonrpc/protorpc 明确不适配 |
-| **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul catalog 与 service-level blocking query；random、round-robin selector | `registry(nats)`；单版本兼容 API 的多版本化 |
-| **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
+| **发现与路由** | mDNS、memory、etcd、Consul、NATS；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul catalog 与 service-level blocking query、NATS broadcast query/watch；random、round-robin selector | 单版本兼容 API 的多版本化 |
+| **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory/file | - |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
 | **安全与可观测** | `NoopAuth`、HS256/RS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring；`otel` feature 提供 W3C `traceparent` 传播与 OTLP/gRPC 导出 | - |
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |

@@ -8,7 +8,7 @@
 //! | `grpc` | tonic transport over the go-micro `Transport.Stream` protocol |
 //! | `etcd` | etcd registry with leases |
 //! | `consul` | Consul registry with Go-compatible tags |
-//! | `nats` | NATS broker |
+//! | `nats` | NATS registry, broker, and subject transport |
 //! | `redis` | Redis pub/sub broker |
 //! | `rabbitmq` | RabbitMQ topic exchange broker |
 //! | `kafka` | Kafka record broker |
@@ -39,6 +39,10 @@ pub mod grpc;
 pub mod kafka;
 #[cfg(feature = "nats")]
 pub mod nats;
+#[cfg(feature = "nats")]
+pub mod nats_registry;
+#[cfg(feature = "nats")]
+pub mod nats_transport;
 #[cfg(feature = "rabbitmq")]
 pub mod rabbitmq;
 #[cfg(feature = "redis")]
@@ -49,7 +53,7 @@ mod registry_watch;
 pub mod sql;
 #[cfg(feature = "nats")]
 mod tls;
-#[cfg(any(feature = "kafka", feature = "redis"))]
+#[cfg(any(feature = "kafka", feature = "nats", feature = "redis"))]
 mod wire;
 
 /// A driver and whether this build can use it.
@@ -67,8 +71,10 @@ pub struct DriverStatus {
 
 const PLANNED: &[(&str, &str, &str)] = &[
     ("grpc", "transport", "grpc"),
+    ("nats", "transport", "nats"),
     ("etcd", "registry", "etcd"),
     ("consul", "registry", "consul"),
+    ("nats", "registry", "nats"),
     ("nats", "broker", "nats"),
     ("redis", "broker", "redis"),
     ("rabbitmq", "broker", "rabbitmq"),
@@ -138,6 +144,11 @@ mod tests {
     fn reports_every_planned_driver() {
         let statuses = driver_status();
         assert!(statuses.iter().any(|status| status.name == "grpc"));
+        assert!(
+            statuses
+                .iter()
+                .any(|status| status.name == "nats" && status.component == "transport")
+        );
         assert!(statuses.iter().any(|status| status.component == "store"));
         assert!(
             statuses
@@ -151,5 +162,39 @@ mod tests {
     fn register_all_is_idempotent() {
         register_all();
         register_all();
+    }
+
+    #[cfg(feature = "nats")]
+    #[test]
+    fn registered_nats_transport_is_buildable() {
+        nats::register();
+        let config = cmd::Config {
+            transport: "nats".to_owned(),
+            ..cmd::Config::default()
+        };
+        assert_eq!(
+            config
+                .build_transport()
+                .expect("build NATS transport")
+                .string(),
+            "nats"
+        );
+    }
+
+    #[cfg(feature = "nats")]
+    #[test]
+    fn registered_nats_registry_is_buildable() {
+        nats::register();
+        let config = cmd::Config {
+            registry: "nats".to_owned(),
+            ..cmd::Config::default()
+        };
+        assert_eq!(
+            config
+                .build_registry()
+                .expect("build NATS registry")
+                .string(),
+            "nats"
+        );
     }
 }

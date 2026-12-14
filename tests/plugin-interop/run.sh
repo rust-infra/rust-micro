@@ -49,3 +49,8 @@ export RUST_PLUGIN_HELPER="$CARGO_TARGET_DIR/debug/plugin-interop"
   cd "$root/tests/plugin-interop/go"
   go test -v -count=1 ./...
 )
+
+(
+  cd "$root/tests/plugin-interop/nats-transport-go"
+  go test -v -count=1 ./...
+)

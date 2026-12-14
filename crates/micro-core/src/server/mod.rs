@@ -57,7 +57,7 @@ pub struct Server {
     stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     subscriber_endpoints: Arc<RwLock<BTreeMap<String, registry::Endpoint>>>,
     listener: Mutex<Option<Box<dyn Listener>>>,
-    bound: Arc<RwLock<Option<SocketAddr>>>,
+    bound: Arc<RwLock<Option<String>>>,
     running: AtomicBool,
     registered: Arc<AtomicBool>,
     cancel: Mutex<CancellationToken>,
@@ -161,11 +161,11 @@ impl Server {
 
     /// Address advertised to peers once started.
     ///
-    /// A wildcard bind is replaced with a local interface IP, matching Go's
-    /// `addr.Extract`.
+    /// A wildcard socket bind is replaced with a local interface IP, matching
+    /// Go's `addr.Extract`; opaque transports expose their own address.
     #[must_use]
     pub fn address(&self) -> Option<String> {
-        self.bound.read().as_ref().map(ToString::to_string)
+        self.bound.read().clone()
     }
 
     /// Whether the accept loop is running.
@@ -309,9 +309,12 @@ impl Server {
                 ));
             }
         };
-        let bound = listener.addr();
-        let addr = advertised_address(bound);
-        *self.bound.write() = Some(addr);
+        let bound = listener.address();
+        let addr = listener
+            .socket_addr()
+            .map(advertised_address)
+            .map_or_else(|| bound.clone(), |address| address.to_string());
+        *self.bound.write() = Some(addr.clone());
         *self.listener.lock() = Some(listener);
 
         tracing::info!(address = %addr, bound = %bound, "server listening");
@@ -430,8 +433,70 @@ mod tests {
     use crate::{
         codec,
         registry::{Registry, memory::MemoryRegistry},
-        transport::{Message as Frame, Transport, memory::MemoryTransport},
+        transport::{Listener, Message as Frame, Socket, Transport, memory::MemoryTransport},
     };
+
+    struct OpaqueTransport;
+
+    #[async_trait]
+    impl Transport for OpaqueTransport {
+        async fn init(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn dial(&self, _address: &str) -> Result<Box<dyn Socket>> {
+            Err(Error::not_found("test.transport", "no client socket"))
+        }
+
+        async fn listen(&self, _address: &str) -> Result<Box<dyn Listener>> {
+            Ok(Box::new(OpaqueListener))
+        }
+
+        fn string(&self) -> String {
+            "opaque".to_owned()
+        }
+    }
+
+    struct OpaqueListener;
+
+    #[async_trait]
+    impl Listener for OpaqueListener {
+        async fn accept(&mut self) -> Result<Box<dyn Socket>> {
+            Err(Error::service_unavailable(
+                "test.transport",
+                "test listener stopped",
+            ))
+        }
+
+        fn addr(&self) -> SocketAddr {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        }
+
+        fn address(&self) -> String {
+            "greeter.subject".to_owned()
+        }
+
+        fn socket_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_listener_addresses_are_advertised_without_socket_rewriting() {
+        let options = Options {
+            transport: Arc::new(OpaqueTransport),
+            ..Options::new("opaque")
+        };
+        let server = Server::new(options);
+        server.start().await.expect("start");
+        assert_eq!(server.address().as_deref(), Some("greeter.subject"));
+        assert_eq!(server.service_record().nodes[0].address, "greeter.subject");
+        server.stop().await.expect("stop");
+    }
 
     #[tokio::test]
     async fn wildcard_bind_advertises_a_dialable_address() {

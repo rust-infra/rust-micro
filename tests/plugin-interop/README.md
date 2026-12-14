@@ -8,7 +8,8 @@ Run the Docker-backed suite from the repository root:
 
 The runner starts `docker-compose.yml`, executes Rust integration tests against
 real services, builds the isolated helper in `helper/`, and runs the Go plugin
-suite. It is fail-closed when a required service or assertion is missing.
+suite plus a separate Go-core NATS transport interoperability module. It is
+fail-closed when a required service or assertion is missing.
 `MICRO_KEEP_PLUGIN_INFRA=1` keeps the containers after the run.
 
 ## Go ↔ Rust coverage
@@ -24,7 +25,9 @@ cross-language queue-group cases where Go and Rust subscribers share one queue
 and each published message must be delivered exactly once. A RabbitMQ durable
 queue must retain a message published while no Rust consumer is connected.
 Registry tests exercise both directions and assert node metadata and endpoint
-names. The Go suite does not cover SQL or gRPC; those drivers have Rust
+names. The NATS registry case keeps a live Rust responder because go-micro
+broadcasts queries and each registry instance answers only for its local
+services. The Go suite does not cover SQL or gRPC; those drivers have Rust
 integration tests in `micro-plugins`.
 
 The Go baseline here is `go-micro.dev/v5` v5.2.0 with the pinned plugin modules
@@ -34,9 +37,10 @@ version with its own nodes. The single-version compatibility `get_service`
 must select one version and must not mix nodes from another. Watcher cases
 verify Rust emits create events for both versions and a delete event when one
 version is removed; they exercise etcd's native watch and Consul's catalog plus
-per-service blocking queries. The Consul watch-all case also checks catalog
-additions and multi-version health updates without periodic full-catalog
-polling.
+per-service blocking queries, and NATS's query/watch subjects. The Consul
+watch-all case also checks catalog additions and multi-version health updates
+without periodic full-catalog polling. NATS watcher tests cover both Go
+observing Rust events and Rust observing Go events.
 
 The Rust Kafka integration test also creates a two-partition topic and verifies
 that a message produced to partition 1 is delivered by the multi-partition
@@ -48,11 +52,17 @@ without redelivering records already handled. A cross-language Kafka
 queue-group case shares one group between Go and Rust.
 
 Registry list coverage checks Go's driver-specific shape: Consul returns names
-only, while etcd returns full service records. Consul health coverage sets a
-registered TTL check to warning and then critical: warning nodes stay visible
-and critical nodes disappear, matching the Go plugin. Another case registers a
-service without an explicit address and checks discovery falls back to the
-Consul node address.
+only, NATS returns names and versions without nodes or endpoints, while etcd
+returns full service records. Consul health coverage sets a registered TTL
+check to warning and then critical: warning nodes stay visible and critical
+nodes disappear, matching the Go plugin. Another case registers a service
+without an explicit address and checks discovery falls back to the Consul node
+address.
+
+The NATS transport test uses go-micro's core NATS transport from v5.30.1 in a
+separate Go module, keeping the pinned v5.2.0 baseline for broker and registry
+plugins unchanged. It verifies request/reply framing in both directions, header
+and body encoding, and multiple requests over one client inbox.
 
 ## Service addresses and port overrides
 
@@ -62,7 +72,7 @@ The URL variables override addresses passed to the Rust and Go clients:
 | :--- | :--- | ---: |
 | `MICRO_CONSUL_URL` | Consul registry | 8500 |
 | `MICRO_ETCD_URL` | etcd registry | 2379 |
-| `MICRO_NATS_URL` | NATS broker | 4222 |
+| `MICRO_NATS_URL` | NATS registry, broker, and transport interoperability tests | 4222 |
 | `MICRO_REDIS_URL` | Redis broker | 6379 |
 | `MICRO_RABBIT_URL` | RabbitMQ broker | 5672 |
 | `MICRO_KAFKA_URL` | Kafka broker | 9092 |

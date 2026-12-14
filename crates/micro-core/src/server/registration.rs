@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     sync::{Arc, atomic::Ordering},
 };
 
@@ -18,7 +17,7 @@ impl Server {
     pub fn service_record(&self) -> registry::Service {
         build_service_record(
             &self.options,
-            *self.bound.read(),
+            self.bound.read().clone(),
             &self.handlers,
             &self.stream_handlers,
             &self.subscriber_endpoints,
@@ -133,7 +132,7 @@ impl Server {
                                 }
                                 let record = build_service_record(
                                     &options,
-                                    *bound.read(),
+                                    bound.read().clone(),
                                     &handlers,
                                     &stream_handlers,
                                     &subscribers,
@@ -147,7 +146,7 @@ impl Server {
                             }
                             let record = build_service_record(
                                 &options,
-                                *bound.read(),
+                                bound.read().clone(),
                                 &handlers,
                                 &stream_handlers,
                                 &subscribers,
@@ -171,13 +170,13 @@ impl Server {
 
 fn build_service_record(
     options: &Options,
-    bound: Option<SocketAddr>,
+    bound: Option<String>,
     handlers: &RwLock<BTreeMap<String, Arc<dyn Handler>>>,
     stream_handlers: &RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>,
     subscribers: &RwLock<BTreeMap<String, registry::Endpoint>>,
 ) -> registry::Service {
     let address = if options.advertise.is_empty() {
-        bound.map(|addr| addr.to_string()).unwrap_or_default()
+        bound.unwrap_or_default()
     } else {
         options.advertise.clone()
     };

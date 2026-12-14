@@ -9,6 +9,7 @@ require (
 	github.com/micro/plugins/v5/broker/redis v1.0.2
 	github.com/micro/plugins/v5/registry/consul v1.0.2
 	github.com/micro/plugins/v5/registry/etcd v1.0.2
+	github.com/micro/plugins/v5/registry/nats v1.0.2
 	go-micro.dev/v5 v5.2.0
 )
 
@@ -92,5 +93,7 @@ replace github.com/micro/plugins/v5/broker/redis => github.com/go-micro/plugins/
 replace github.com/micro/plugins/v5/registry/consul => github.com/go-micro/plugins/v5/registry/consul v1.0.2
 
 replace github.com/micro/plugins/v5/registry/etcd => github.com/go-micro/plugins/v5/registry/etcd v1.0.2
+
+replace github.com/micro/plugins/v5/registry/nats => github.com/go-micro/plugins/v5/registry/nats v1.0.2
 
 replace go-micro.dev/v5 => go-micro.dev/v5 v5.2.0

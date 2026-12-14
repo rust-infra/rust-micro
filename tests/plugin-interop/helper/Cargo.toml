@@ -16,3 +16,4 @@ micro-core = { path = "../../../crates/micro-core" }
 micro-plugins = { path = "../../../crates/micro-plugins", features = ["consul", "etcd", "kafka", "nats", "rabbitmq", "redis"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

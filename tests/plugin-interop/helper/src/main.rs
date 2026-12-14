@@ -7,10 +7,11 @@ use micro_core::{
     broker::{Broker, Message, SubscribeOptions, handler},
     errors::{Error, Result},
     registry::{Endpoint, Node, RegisterOptions, Registry, Service, WatchOptions},
+    transport::{Message as TransportMessage, Transport},
 };
 use micro_plugins::{
     consul::ConsulRegistry, etcd::EtcdRegistry, kafka::KafkaBroker, nats::NatsBroker,
-    rabbitmq::RabbitBroker, redis::RedisBroker,
+    nats::NatsRegistry, nats::NatsTransport, rabbitmq::RabbitBroker, redis::RedisBroker,
 };
 use tokio::sync::mpsc;
 
@@ -51,6 +52,9 @@ fn registry(args: &[String]) -> Result<Arc<dyn Registry>> {
     match kind.as_str() {
         "consul" => Ok(Arc::new(ConsulRegistry::new(&[address]))),
         "etcd" => Ok(Arc::new(EtcdRegistry::new(&[address]))),
+        "nats" => Ok(Arc::new(
+            NatsRegistry::new(&[address]).with_timeout(Duration::from_secs(1)),
+        )),
         other => Err(Error::bad_request(
             "plugin.interop",
             format!("unknown registry {other}"),
@@ -171,6 +175,72 @@ async fn broker_publish(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+async fn nats_transport_echo(args: &[String]) -> Result<()> {
+    let address = arg(args, "--address")?;
+    let subject = arg(args, "--subject")?;
+    let count = optional_arg(args, "--count", "1")
+        .parse::<usize>()
+        .map_err(|err| Error::bad_request("plugin.interop", err.to_string()))?;
+    let transport = NatsTransport::new(&address).with_timeout(Duration::from_secs(10));
+    let mut listener = transport.listen(&subject).await?;
+    println!("SUBJECT:{}", listener.address());
+    println!("READY");
+    let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
+    let accept_task = tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            loop {
+                let socket = match listener.accept().await {
+                    Ok(socket) => socket,
+                    Err(_) => break,
+                };
+                if accepted_tx.send(socket).await.is_err() {
+                    break;
+                }
+            }
+        },
+        tracing::Span::current(),
+    ));
+    let mut socket = accepted_rx
+        .recv()
+        .await
+        .ok_or_else(|| Error::service_unavailable("plugin.interop", "listener stopped"))?;
+    for _ in 0..count {
+        let request = socket.recv().await?;
+        let mut response = TransportMessage::default();
+        response.header_set(
+            "X-Interop-Reply",
+            request.header_get("X-Interop").unwrap_or(""),
+        );
+        response.body =
+            bytes::Bytes::from(format!("rust:{}", String::from_utf8_lossy(&request.body)));
+        socket.send(response).await?;
+    }
+    socket.close().await?;
+    accept_task.abort();
+    let _ = accept_task.await;
+    Ok(())
+}
+
+async fn nats_transport_client(args: &[String]) -> Result<()> {
+    let address = arg(args, "--address")?;
+    let subject = arg(args, "--subject")?;
+    let body = optional_arg(args, "--body", "rust-request");
+    let transport = NatsTransport::new(address).with_timeout(Duration::from_secs(10));
+    let mut socket = transport.dial(&subject).await?;
+    let mut request = TransportMessage::default();
+    request.header_set("X-Interop", "from-rust");
+    request.body = bytes::Bytes::from(body);
+    socket.send(request).await?;
+    let response = socket.recv().await?;
+    println!("BODY:{}", String::from_utf8_lossy(&response.body));
+    println!(
+        "HEADER:{}",
+        response.header_get("X-Interop-Reply").unwrap_or("")
+    );
+    socket.close().await?;
+    Ok(())
+}
+
 async fn registry_register(args: &[String]) -> Result<()> {
     let registry = registry(args)?;
     let ttl = optional_arg(args, "--ttl", "0")
@@ -186,6 +256,10 @@ async fn registry_register(args: &[String]) -> Result<()> {
         )
         .await?;
     println!("OK");
+    if args.iter().any(|value| value == "--hold") {
+        println!("READY");
+        std::future::pending::<()>().await;
+    }
     Ok(())
 }
 
@@ -264,12 +338,14 @@ async fn main() -> Result<()> {
     let command = args.first().cloned().ok_or_else(|| {
         Error::bad_request(
             "plugin.interop",
-            "usage: plugin-interop <broker-subscribe|broker-publish|registry-register|registry-get|registry-get-all|registry-list|registry-watch|registry-deregister> ...",
+            "usage: plugin-interop <broker-subscribe|broker-publish|nats-transport-echo|nats-transport-client|registry-register|registry-get|registry-get-all|registry-list|registry-watch|registry-deregister> ...",
         )
     })?;
     match command.as_str() {
         "broker-subscribe" => broker_subscribe(&args).await,
         "broker-publish" => broker_publish(&args).await,
+        "nats-transport-echo" => nats_transport_echo(&args).await,
+        "nats-transport-client" => nats_transport_client(&args).await,
         "registry-register" => registry_register(&args).await,
         "registry-get" => registry_get(&args).await,
         "registry-get-all" => registry_get_all(&args).await,

@@ -1,4 +1,4 @@
-//! NATS broker driver.
+//! NATS registry, broker, and transport drivers.
 //!
 //! Messages use go-micro's JSON codec shape (`header` plus base64 `body`), so a
 //! Go service using the NATS broker can exchange events with this driver.
@@ -12,6 +12,9 @@ use micro_core::{
     errors::{Error, Result},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
+
+pub use crate::nats_registry::NatsRegistry;
+pub use crate::nats_transport::NatsTransport;
 
 /// NATS broker.
 pub struct NatsBroker {
@@ -183,6 +186,13 @@ impl Broker for NatsBroker {
 
 /// Registers the NATS driver with `micro_core::cmd`.
 pub fn register() {
+    micro_core::cmd::register_registry(
+        "nats",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            Ok(Arc::new(NatsRegistry::new(&config.registry_address))
+                as Arc<dyn micro_core::registry::Registry>)
+        }),
+    );
     micro_core::cmd::register_broker(
         "nats",
         Arc::new(|config: &micro_core::cmd::Config| {
@@ -192,6 +202,21 @@ pub fn register() {
                 .cloned()
                 .unwrap_or_else(|| "nats://127.0.0.1:4222".to_owned());
             Ok(Arc::new(NatsBroker::new(address)) as Arc<dyn Broker>)
+        }),
+    );
+    micro_core::cmd::register_transport(
+        "nats",
+        Arc::new(|config: &micro_core::cmd::Config| {
+            let address = std::env::var("MICRO_TRANSPORT_ADDRESS")
+                .ok()
+                .filter(|address| !address.trim().is_empty())
+                .or_else(|| {
+                    (config.broker == "nats")
+                        .then(|| config.broker_address.first().cloned())
+                        .flatten()
+                })
+                .unwrap_or_default();
+            Ok(Arc::new(NatsTransport::new(address)) as Arc<dyn micro_core::transport::Transport>)
         }),
     );
 }

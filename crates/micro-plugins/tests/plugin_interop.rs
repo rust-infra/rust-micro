@@ -273,6 +273,94 @@ async fn redis_broker_roundtrip() {
 
 #[cfg(feature = "nats")]
 #[tokio::test]
+async fn nats_registry_roundtrip_and_watch() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::{
+        Endpoint, EventType, Node, RegisterOptions, Registry, Service, WatchOptions,
+    };
+    use micro_plugins::nats::NatsRegistry;
+
+    let registry = NatsRegistry::new(&[env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222")])
+        .with_timeout(Duration::from_secs(1));
+    let name = unique("nats-registry");
+    let mut watcher = registry
+        .watch(WatchOptions {
+            service: name.clone(),
+            ..WatchOptions::default()
+        })
+        .await
+        .expect("watch");
+    let v1 = Service {
+        name: name.clone(),
+        version: "v1".to_owned(),
+        endpoints: vec![Endpoint {
+            name: format!("{name}.V1"),
+            ..Endpoint::default()
+        }],
+        nodes: vec![Node {
+            id: format!("{name}-v1"),
+            address: "127.0.0.1:19005".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    let v2 = Service {
+        name: name.clone(),
+        version: "v2".to_owned(),
+        endpoints: vec![Endpoint {
+            name: format!("{name}.V2"),
+            ..Endpoint::default()
+        }],
+        nodes: vec![Node {
+            id: format!("{name}-v2"),
+            address: "127.0.0.1:19006".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    registry
+        .register(v1.clone(), RegisterOptions::default())
+        .await
+        .expect("register v1");
+    registry
+        .register(v2.clone(), RegisterOptions::default())
+        .await
+        .expect("register v2");
+
+    let versions = registry.get_services(&name).await.expect("get versions");
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].version, "v1");
+    assert_eq!(versions[1].version, "v2");
+    let mut created_versions = Vec::new();
+    for _ in 0..2 {
+        let created = tokio::time::timeout(Duration::from_secs(2), watcher.next())
+            .await
+            .expect("watch timeout")
+            .expect("watch event")
+            .expect("watch result");
+        assert_eq!(created.kind, EventType::Create);
+        let service = created.service.expect("service");
+        assert_eq!(service.name, name);
+        created_versions.push(service.version);
+    }
+    created_versions.sort();
+    assert_eq!(created_versions, ["v1", "v2"]);
+
+    registry.deregister(v1).await.expect("deregister v1");
+    registry.deregister(v2).await.expect("deregister v2");
+    let deleted = tokio::time::timeout(Duration::from_secs(2), watcher.next())
+        .await
+        .expect("watch timeout")
+        .expect("watch event")
+        .expect("watch result");
+    assert_eq!(deleted.kind, EventType::Delete);
+    watcher.stop().await.expect("stop watcher");
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
 async fn nats_broker_roundtrip() {
     if !enabled() {
         return;

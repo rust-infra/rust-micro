@@ -966,6 +966,14 @@ mod tests {
             self.inner.addr()
         }
 
+        fn address(&self) -> String {
+            self.inner.address()
+        }
+
+        fn socket_addr(&self) -> Option<std::net::SocketAddr> {
+            self.inner.socket_addr()
+        }
+
         async fn close(&mut self) -> Result<()> {
             self.events.push("close");
             self.inner.close().await

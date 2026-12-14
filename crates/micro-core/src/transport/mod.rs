@@ -91,8 +91,23 @@ pub trait Socket: Send + Sync {
 pub trait Listener: Send + Sync {
     /// Accepts the next peer.
     async fn accept(&mut self) -> Result<Box<dyn Socket>>;
-    /// Bound address.
+    /// Bound socket address for network transports.
+    ///
+    /// Non-network transports return an unspecified placeholder here; use
+    /// [`Listener::address`] for opaque subjects and [`Listener::socket_addr`]
+    /// to test whether a real socket address exists.
     fn addr(&self) -> SocketAddr;
+    /// Bound transport address, which may be an opaque subject.
+    fn address(&self) -> String {
+        self.addr().to_string()
+    }
+    /// Bound socket address when this transport uses an IP socket.
+    ///
+    /// Override this to return `None` for opaque transport addresses; the
+    /// server then advertises [`Listener::address`] without socket rewriting.
+    fn socket_addr(&self) -> Option<SocketAddr> {
+        Some(self.addr())
+    }
     /// Stops accepting and closes.
     async fn close(&mut self) -> Result<()>;
 }

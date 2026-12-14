@@ -74,7 +74,7 @@ still rejects loopback; CI selects a real multicast interface.
 | `context` | request id, metadata, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
-| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL |
+| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL, plus NATS request/reply transport using service subjects and per-client inboxes |
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, `mdnsTxt` -> zlib -> hex TXT chunks, and Go's fixed 120s DNS TTL |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
@@ -124,9 +124,10 @@ registry semantics, service groups, and the full Go/Rust matrix.
 * `auth`: `NoopAuth`, HS256 and Go-compatible RS256 `JwtAuth` (base64 PEM
   keys, `type`/`scopes`/`metadata`/`sub`/`iss`/`exp` claims, 15-minute default),
   and an `auth::handler_wrapper` that enforces `Rule` and attaches the account.
-* `events`: memory event store with replay and live streams; event JSON uses
-  Go's `ID`/`Topic`/`Timestamp`/`Metadata`/`Payload` names, base64 payloads,
-  and RFC3339 timestamps.
+* `events`: `MemoryEventStore` and append-only `FileEventStore` with per-topic
+  replay and live streams; file events use Go-shaped JSON Lines, and event JSON
+  uses Go's `ID`/`Topic`/`Timestamp`/`Metadata`/`Payload` names, base64
+  payloads, and RFC3339 timestamps.
 * `Debug.Trace` exposes the Go tracer's span ring buffer (inbound spans plus opt-in outbound client spans, `service.Endpoint` names, duration, error metadata).
 * The `otel` feature bridges W3C `traceparent` into/out of the Micro trace ids and exports spans to an OTLP/gRPC endpoint when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
@@ -164,7 +165,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate, mTLS identities; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
 | `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, catalog and per-service health blocking queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
-| `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups, TLS with CA/webpki roots or verification disabled |
+| `nats` | broadcast registry using `micro.registry.nats.query` and `micro.registry.nats.watch`, multi-version aggregation, and service/action watcher events; JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups; request/reply transport using service subjects and per-client inboxes; TLS with CA/webpki roots or verification disabled |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
 | `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe, `amqps` TLS with a trusted CA chain (lapin has no insecure-verification hook) |
 | `kafka` | krafka idempotent producer and consumer groups with committed offsets (Kafka 3.9+); `queue` selects the group; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |
@@ -183,9 +184,11 @@ instead of delivered raw. The HTTP broker likewise accepts a null `Header` or
 `Body` from a Go publisher with an empty body. The Go module passed both broker
 directions for NATS, Redis, RabbitMQ, and Kafka, asserting body and header
 propagation, plus cross-language queue groups for NATS, RabbitMQ, and Kafka, and
-both registry directions for Consul and etcd with metadata and endpoint
-assertions. SQL and gRPC are covered by the Rust plugin suite, not the Go
-plugin module.
+both registry directions for Consul, etcd, and NATS with metadata and endpoint
+assertions. The NATS registry keeps a live helper process for Rust
+registrations, matching go-micro's broadcast model where each registry instance
+answers queries for its own services. SQL and gRPC are covered by the Rust
+plugin suite, not the Go plugin module.
 
 ## Go interop
 

@@ -7,9 +7,9 @@ factories, then build `cmd::Config` from flags/environment.
 
 | Component | Drivers |
 | --- | --- |
-| Registry | `etcd`, `consul`, `mdns` |
+| Registry | `etcd`, `consul`, `nats`, `mdns` |
 | Broker | `nats`, `redis`, `rabbitmq`, `kafka` |
-| Transport | `grpc`, `http-transport` |
+| Transport | `grpc`, `nats`, `http-transport` |
 | Store | `sql` (Postgres, MySQL, SQLite) |
 
 The `plugins` feature enables every external driver at once.
@@ -35,8 +35,8 @@ async fn main() -> Result<()> {
 }
 ```
 
-`register_plugins()` must run before `Config::build_registry`,
-`build_broker`, or `build_store` resolves the driver name. It is idempotent.
+`register_plugins()` must run before `Config::build_registry`, `build_broker`,
+`build_transport`, or `build_store` resolves the driver name. It is idempotent.
 
 ## Configuration
 
@@ -47,6 +47,14 @@ MICRO_BROKER=nats \
 MICRO_BROKER_ADDRESS=127.0.0.1:4222 \
 cargo run
 ```
+
+Select NATS for RPC transport with `MICRO_TRANSPORT=nats`; the transport uses
+`MICRO_TRANSPORT_ADDRESS` for its NATS server URLs and defaults to
+`nats://127.0.0.1:4222`.
+
+Select `MICRO_REGISTRY=nats` for go-micro's broadcast registry. Live registry
+instances answer `micro.registry.nats.query` requests and publish registration
+changes on `micro.registry.nats.watch`; there is no central service catalog.
 
 The same values are accepted as flags:
 
