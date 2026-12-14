@@ -1016,6 +1016,8 @@ func (greeter *Greeter) StreamError(_ context.Context, stream server.Stream) err
 
 func TestM1Interop(t *testing.T) {
 	t.Run("Discovery", testDiscovery)
+	t.Run("MDNSDirectQueries", testMDNSDirectQueries)
+	t.Run("MDNSEnumeration", testMDNSEnumeration)
 	t.Run("DebugHealth", testDebugHealth)
 	t.Run("DebugStats", testDebugStats)
 	t.Run("DebugTrace", testDebugTrace)
@@ -1215,6 +1217,177 @@ func testDiscovery(t *testing.T) {
 	}
 	if len(addresses) != 2 {
 		t.Fatalf("want two distinct addresses, got %#v", addresses)
+	}
+}
+
+func queryMDNS(t *testing.T, name string, qtype uint16, done func(dns.RR) bool) []dns.RR {
+	t.Helper()
+	connection, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(mdnsIP)})
+	if err != nil {
+		t.Fatalf("bind mdns query socket: %v", err)
+	}
+	defer connection.Close()
+	packetConnection := ipv4.NewPacketConn(connection)
+	if err := packetConnection.SetMulticastInterface(mdnsIface); err != nil {
+		t.Fatalf("set mdns interface: %v", err)
+	}
+	if err := packetConnection.SetMulticastLoopback(true); err != nil {
+		t.Fatalf("set mdns loopback: %v", err)
+	}
+
+	query := new(dns.Msg)
+	query.SetQuestion(dns.Fqdn(name), qtype)
+	query.RecursionDesired = false
+	query.Question[0].Qclass |= 1 << 15
+	wire, err := query.Pack()
+	if err != nil {
+		t.Fatalf("pack mdns query: %v", err)
+	}
+	group := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	if _, err := connection.WriteToUDP(wire, group); err != nil {
+		t.Fatalf("send mdns query: %v", err)
+	}
+	_ = connection.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	var answers []dns.RR
+	for {
+		buffer := make([]byte, 65536)
+		read, _, err := connection.ReadFromUDP(buffer)
+		if err != nil {
+			return answers
+		}
+		message := new(dns.Msg)
+		if message.Unpack(buffer[:read]) != nil || !message.Response {
+			continue
+		}
+		matched := false
+		for _, question := range message.Question {
+			if strings.EqualFold(strings.TrimSuffix(question.Name, "."), strings.TrimSuffix(name, ".")) &&
+				(question.Qtype == qtype || qtype == dns.TypeANY) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		answers = append(answers, append(message.Answer, message.Extra...)...)
+		if done == nil {
+			return answers
+		}
+		for _, answer := range answers {
+			if done(answer) {
+				return answers
+			}
+		}
+	}
+}
+
+func testMDNSDirectQueries(t *testing.T) {
+	name := uniqueName("mdns-direct")
+	_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+
+	answers := queryMDNS(t, name+".micro.", dns.TypePTR, nil)
+	var instance string
+	var host string
+	for _, answer := range answers {
+		switch value := answer.(type) {
+		case *dns.PTR:
+			instance = value.Ptr
+		case *dns.SRV:
+			host = value.Target
+		}
+	}
+	if instance == "" || host == "" {
+		t.Fatalf("PTR response missing instance or host: %#v", answers)
+	}
+
+	srvAnswers := queryMDNS(t, instance, dns.TypeSRV, func(answer dns.RR) bool {
+		_, ok := answer.(*dns.SRV)
+		return ok
+	})
+	var srv *dns.SRV
+	for _, answer := range srvAnswers {
+		if value, ok := answer.(*dns.SRV); ok {
+			srv = value
+			break
+		}
+	}
+	if srv == nil || srv.Port == 0 {
+		t.Fatalf("SRV query for %s returned %#v", instance, srvAnswers)
+	}
+	if !strings.EqualFold(strings.TrimSuffix(srv.Target, "."), strings.TrimSuffix(host, ".")) {
+		t.Fatalf("SRV target %q does not match announced host %q", srv.Target, host)
+	}
+
+	txtAnswers := queryMDNS(t, instance, dns.TypeTXT, func(answer dns.RR) bool {
+		_, ok := answer.(*dns.TXT)
+		return ok
+	})
+	var txt *dns.TXT
+	for _, answer := range txtAnswers {
+		if value, ok := answer.(*dns.TXT); ok {
+			txt = value
+			break
+		}
+	}
+	if txt == nil {
+		t.Fatalf("TXT query for %s returned %#v", instance, txtAnswers)
+	}
+	decoded, err := decodeMDNSTXT(txt.Txt)
+	if err != nil || decoded.Service != name {
+		t.Fatalf("TXT query decoded %#v, err %v; want service %s", decoded, err, name)
+	}
+
+	addressAnswers := queryMDNS(t, host, dns.TypeA, func(answer dns.RR) bool {
+		_, ok := answer.(*dns.A)
+		return ok
+	})
+	var address net.IP
+	for _, answer := range addressAnswers {
+		if value, ok := answer.(*dns.A); ok {
+			address = value.A
+			break
+		}
+	}
+	if address == nil || !address.Equal(net.ParseIP(mdnsIP)) {
+		t.Fatalf("A query for %s returned %v, want %s", host, address, mdnsIP)
+	}
+}
+
+func testMDNSEnumeration(t *testing.T) {
+	name := uniqueName("mdns-enum")
+	_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+
+	enumeration := queryMDNS(t, "_services._dns-sd._udp.micro.", dns.TypePTR, func(answer dns.RR) bool {
+		_, ok := answer.(*dns.PTR)
+		return ok
+	})
+	var wildcard string
+	for _, answer := range enumeration {
+		if value, ok := answer.(*dns.PTR); ok {
+			wildcard = value.Ptr
+			break
+		}
+	}
+	if strings.TrimSuffix(wildcard, ".") != "_services.micro" {
+		t.Fatalf("DNS-SD enumeration returned %q, want _services.micro.", wildcard)
+	}
+
+	instances := queryMDNS(t, wildcard, dns.TypePTR, func(answer dns.RR) bool {
+		_, ok := answer.(*dns.PTR)
+		return ok
+	})
+	var instance string
+	for _, answer := range instances {
+		if value, ok := answer.(*dns.PTR); ok {
+			instance = value.Ptr
+			break
+		}
+	}
+	derived := strings.TrimSuffix(strings.TrimSuffix(instance, "."), "._services.micro")
+	if derived != name {
+		t.Fatalf("wildcard PTR %q does not enumerate service %s", instance, name)
 	}
 }
 

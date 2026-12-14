@@ -31,6 +31,10 @@ instantiate the official Go mDNS registry plugin. Go→Rust H2C uses a test-only
 Go `transport.Transport` adapter with `Micro-H2-Framing: length`; Rust→Go H2C
 uses go-micro's raw DATA-chunk convention. Those adapter cases prove the stated
 frame exchange, not every official transport implementation combination.
+The suite also queries a Rust mDNS instance directly for `SRV`, `TXT`, and host
+`A` records after PTR discovery, so the direct-query responder path is covered.
+It also walks the DNS-SD `_services` enumeration PTR chain to recover a Rust
+service name without prior discovery.
 
 The mDNS adapter uses go-micro's PTR naming shape, `<service>.<domain>`, rather
 than the DNS-SD `_service._tcp.<domain>` convention. The official Go mDNS

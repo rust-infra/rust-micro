@@ -31,6 +31,8 @@ pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
 /// `SRV` record.
 pub const TYPE_SRV: u16 = 33;
+/// Any record type.
+pub const TYPE_ANY: u16 = 255;
 /// `IN` class.
 pub const CLASS_IN: u16 = 1;
 
