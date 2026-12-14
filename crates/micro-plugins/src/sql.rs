@@ -210,6 +210,13 @@ impl Store for SqlStore {
         Ok(())
     }
 
+    async fn close(&self) -> Result<()> {
+        if let Some(pool) = self.pool.lock().await.take() {
+            pool.close().await;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(name = "store.read", skip(self, key), fields(micro.store = "sql"), err)]
     async fn read(&self, key: &str) -> Result<Option<Record>> {
         let pool = self.pool().await?;
@@ -448,6 +455,39 @@ mod tests {
                 .expect("list"),
             vec!["a/1".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn close_is_idempotent_and_reopens_lazily() {
+        let path = std::env::temp_dir().join(format!(
+            "{}.sqlite",
+            micro_core::util::unique_id("sql-store-close")
+        ));
+        let store = SqlStore::new(format!("sqlite://{}?mode=rwc", path.display()));
+        store.init().await.expect("init");
+        store
+            .write(
+                Record {
+                    key: "a/1".to_owned(),
+                    value: b"one".to_vec(),
+                    expiry: 0,
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("write");
+        store.close().await.expect("close");
+        store.close().await.expect("close again");
+        assert_eq!(
+            store
+                .read("a/1")
+                .await
+                .expect("read")
+                .expect("record")
+                .value,
+            b"one"
+        );
+        let _ = tokio::fs::remove_file(path).await;
     }
 
     #[tokio::test]

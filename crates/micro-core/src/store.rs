@@ -70,6 +70,16 @@ pub struct DeleteOptions;
 pub trait Store: Send + Sync + 'static {
     /// Prepares the backend.
     async fn init(&self) -> Result<()>;
+    /// Releases backend resources.
+    ///
+    /// The default is a no-op for in-process stores. Implementations that own
+    /// connection pools should close them here.
+    ///
+    /// # Errors
+    /// Propagates backend close failures.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
     /// Reads a key.
     async fn read(&self, key: &str) -> Result<Option<Record>>;
     /// Reads one record, or every matching record when `opts` selects a
