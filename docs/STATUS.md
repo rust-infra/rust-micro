@@ -41,6 +41,9 @@ not blanket go-micro parity:
   adapter; Rust→Go H2C uses the raw go-micro DATA-chunk convention.
 - SQL, the HTTP gateway, the CLI, and several Rust-native modules have Rust
   tests but no Go cross-language counterpart.
+- `cmd` defaults the store to `memory`. Go's `store.DefaultStore` is the bbolt
+  file store; Rust's `FileStore` uses a separate JSON on-disk format, so the
+  file drivers are API-compatible but not file-format-compatible.
 - `Debug.Stats` uses Go's protobuf shape. `memory`, `threads`, and `gc` are
   Go-runtime-specific metrics and are intentionally not adapted; `requests` and
   `errors` also stay 0 because Go only counts them through its internal
@@ -78,13 +81,13 @@ still rejects loopback; CI selects a real multicast interface.
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL, plus NATS request/reply transport using service subjects and per-client inboxes |
-| `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, `mdnsTxt` -> zlib -> hex TXT chunks, and Go's fixed 120s DNS TTL |
-| `selector` | random, round-robin |
-| `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
+| `registry` | Go JSON schema types, `memory` with Go TTL pruning, refresh-only existing nodes, id-based deregistration, and update/delete watcher events, and `mdns` with DNS query/response, a 100ms query window, direct instance `SRV`/`TXT`/`ANY` and host `A` answers, one PTR/SRV/TXT instance per registered node, per-node TXT metadata, node-level registration/deregistration, host A deduplication, SRV-target address resolution, remote-entry TTL pruning with network re-query, TTL-0 goodbye delete events, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices` with DNS-SD wildcard enumeration, watcher events, `mdnsTxt` -> zlib -> hex TXT chunks, and Go's fixed 120s DNS TTL |
+| `selector` | random, round-robin with a randomized initial offset per service |
+| `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, broadcast and queue-group service versions, subscription TTL renewal, headers/body, and bidirectional delivery |
 | `server` | routing table and optional `server::Router` for unary requests and subscriber messages, structured errors, Go-compatible context metadata (`Micro-*` plus `Local`/`Remote`), legacy `X-Micro-*` aliases, Go-shaped node metadata (`server`/`protocol` = `mucp`) and `<service>-<id>` node ids, endpoint request/response schemas, Go `Debug.Health`/`Stats`/`Trace`/`Log`/`MessageBus` endpoints with Go protobuf responses (installed by `Service` composition, not `Server::new`), a configurable `TraceStore` defaulting to a process-wide 256-entry span ring (`service.Endpoint` names) shared with opt-in client tracing, a configurable `DebugLogStore` defaulting to a 1024-entry buffer, `Connection: close` handling, registration retry, register check, and TTL renewal (60s TTL, 30s interval from `cmd::Config`; `ServerOptions` alone defaults to 90s), stream endpoints in the registry record, wildcard binds advertised as a local interface IP, graceful stop, and public bidirectional `server::Stream` |
 | `client` | discovery -> select -> dial across all service versions, Go `WithAddress` fixed endpoints and `MICRO_PROXY`/`MICRO_NETWORK`/`MICRO_NETWORK_ADDRESS` rewrites, unary calls with the Go `Timeout`/`Accept` headers, per-client request-id sequence, and `ConnClose`, stream `Timeout` headers, separate `DialTimeout`, an idle connection pool (100 per address, 60s TTL, 1s close timeout), per-call address/timeout/connection-timeout/dial-timeout/retry/`ConnClose` overrides resolved once (`CallOptions`), a shared unary/stream retry-on-408 backoff policy, broker-backed `publish` with Go event headers, optional outbound trace spans (`with_tracing`) backed by an injectable `TraceStore`, public bidirectional `Client::Stream`, call/stream wrappers |
 | `service` | builder with registration TTL/interval/check options, `MICRO_*`/flag wiring, config-driven server name/version/id, Go-order lifecycle (listen → broker connect → register check/register, reverse shutdown), idempotent start/stop with startup rollback, initial registration failures logged and retried by renewal, configurable `HandleSignal`/`run_until` context shutdown, SIGINT/SIGTERM/SIGQUIT shutdown, injectable trace/debug-log stores shared by the server and client, Debug endpoint installation, `subscribe` with subscriber endpoint advertising, `publish` with Go event headers, and `service::Group` with shared dependencies, rollback, and reverse shutdown |
-| `cmd` | env+flag parsing with Go's `server_metadata` spelling, Go client request/pool duration, retry, and pool-size flags, server name/version/id, store database/table options, the Go default `http` broker, and registry/broker/transport/store/cache driver factories |
+| `cmd` | env+flag parsing with Go's `server_metadata` spelling, Go client request/pool duration, retry, and pool-size flags, server name/version/id, Go cmd's 60s/30s registration defaults, store database/table options, the Go default `http` broker, and registry/broker/transport/store/cache driver factories |
 | `debug` | `Debug.Health`, `Debug.Stats`, `Debug.Trace`, `Debug.Log`, `Debug.MessageBus` |
 
 Tests cover the kernel and both HTTP versions, streams, broker delivery, common
@@ -116,21 +119,27 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 **Done.**
 
-* `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset.
-  `FileStore` uses Go's record JSON names (`Key`, `Value`, `Metadata`,
-  `ExpiresAt`) and still reads the legacy lowercase shape.
-* `cache`: `MemoryCache` and `FileCache`.
+* `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset, and
+  `read_with` prefix/suffix reads that paginate before filtering like Go's
+  `Store.Read`. `FileStore` uses Go's record JSON names (`Key`, `Value`,
+  `Metadata`, `ExpiresAt`) and still reads the legacy lowercase shape.
+* `cache`: `MemoryCache` and `FileCache`; file TTLs round up to the store's
+  second granularity instead of turning a sub-second TTL into no expiry.
 * `config`: dotted-path merge, JSON file loading, `FileWatcher` hot reload via
   `notify`, Go-style `-`/`_` flag paths, and a unified
   `Source::{File, Env, Args, Memory}` interface merged in declaration order by
   `Config::from_sources`.
 * `auth`: `NoopAuth`, HS256 and Go-compatible RS256 `JwtAuth` (base64 PEM
   keys, `type`/`scopes`/`metadata`/`sub`/`iss`/`exp` claims, 15-minute default),
-  and an `auth::handler_wrapper` that enforces `Rule` and attaches the account.
+  and an `auth::handler_wrapper` that enforces `Rule` and attaches the account;
+  rule matching follows Go's public/account scopes, case-insensitive resource
+  and scope comparison, endpoint path wildcards, the `exp` boundary, and
+  jwt-go's `iat`/`nbf` validation.
 * `events`: `MemoryEventStore` and append-only `FileEventStore` with per-topic
-  replay and live streams; file events use Go-shaped JSON Lines, and event JSON
-  uses Go's `ID`/`Topic`/`Timestamp`/`Metadata`/`Payload` names, base64
-  payloads, and RFC3339 timestamps.
+  replay and live streams; empty topics are rejected like Go's
+  `ErrMissingTopic`; file events use Go-shaped JSON Lines, and event JSON uses
+  Go's `ID`/`Topic`/`Timestamp`/`Metadata`/`Payload` names, base64 payloads, and
+  RFC3339 timestamps.
 * `Debug.Trace` exposes the Go tracer's span ring buffer (inbound spans plus opt-in outbound client spans, `service.Endpoint` names, duration, error metadata).
 * The `otel` feature bridges W3C `traceparent` into/out of the Micro trace ids and exports spans to an OTLP/gRPC endpoint when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
@@ -167,8 +176,8 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | :--- | :--- |
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate, mTLS identities; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
-| `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, catalog and per-service health blocking queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
-| `nats` | broadcast registry using `micro.registry.nats.query` and `micro.registry.nats.watch`, multi-version aggregation, and service/action watcher events; JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups; request/reply transport using service subjects and per-client inboxes; TLS with CA/webpki roots or verification disabled |
+| `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, catalog and per-service health blocking queries that keep warning nodes and drop critical ones, id-based node watch diffs so address changes emit update without a delete, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
+| `nats` | broadcast registry using `micro.registry.nats.query` and `micro.registry.nats.watch`, multi-version aggregation, and service/action watcher events; JSON broker envelope publish/subscribe with published-subject event topics, shared queue groups, and a server-roundtrip subscription handshake; request/reply transport using service subjects and per-client inboxes; TLS with CA/webpki roots or verification disabled |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
 | `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe, `amqps` TLS with a trusted CA chain (lapin has no insecure-verification hook) |
 | `kafka` | krafka idempotent producer and consumer groups with committed offsets (Kafka 3.9+); `queue` selects the group; consumed record headers merge into message headers with `Micro-Topic` / `Content-Type` defaults |

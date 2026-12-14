@@ -234,7 +234,7 @@ async fn main() -> Result<()> {
 | **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
 | **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
 
-`Debug.Trace` 按 Go 默认 tracer 的语义维护进程级 256 条 span；client 的 `with_tracing()` 记录 outbound span。`Debug.Stats` 的 memory/threads/gc 与请求/错误计数均按 Go 默认服务的行为固定为 0。
+`Debug.Trace` 按 Go 默认 tracer 的语义维护进程级 256 条 span；client 的 `with_tracing()` 记录 outbound span。`Debug.Stats` 保留 Go `StatsResponse` 的字段形状；memory/threads/gc 是 Go runtime 专有指标，Rust 返回 0；requests/errors 也为 0，因为默认服务不安装 Go 的 `HandlerStats` wrapper。
 
 ---
 

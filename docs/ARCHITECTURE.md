@@ -69,14 +69,35 @@ replace the message. Bidirectional streams keep their separate
 PTR names use go-micro's `<service>.<domain>` shape, not the DNS-SD
 `_<service>._tcp.<domain>` convention.
 `ListServices` returns unique service names, matching go-micro's mDNS registry.
+The responder returns the full record set for PTR queries and also answers
+direct instance `SRV`/`TXT`/`ANY` and host `A` queries, matching go-micro's
+mDNS zone.
+It answers DNS-SD enumeration (`_services._dns-sd._udp.<domain>`) with the
+`_services.<domain>` wildcard and enumerates each service as
+`<service>._services.<domain>`, matching go-micro's wildcard registry entry.
+Multi-node services publish one PTR/SRV/TXT instance per node and one host `A`
+record, matching go-micro's per-node mDNS servers. Re-registration adds only
+unseen node ids, deregistration removes only the passed nodes, and each TXT
+uses that node's metadata.
+Remote entries keep the announced TTL and are pruned after expiry; local
+entries do not expire. `get_services` re-queries the network instead of serving
+an unbounded stale cache.
+Queries use go-micro's 100ms mDNS registry window.
+Remote re-announcements update cached node addresses/metadata and emit
+`update` events; TTL-0 goodbyes remove the node and emit `delete`.
 
 ### 2.6 JWT Auth
 
 `JwtAuth::rs256` matches Go Micro's JWT plugin: RS256 signatures over
 base64-encoded PEM keys, with claims `type`, `scopes`, `metadata`, `sub`, `iss`,
-and `exp`. Issuer values are returned to the caller but not enforced during
+and `exp`. Signing uses the account issuer when set and otherwise the configured
+issuer; issuer values are returned to the caller but not enforced during
 verification, matching `jwt.Library`'s default validation. HS256 remains
 available through `JwtAuth::new` for Rust-only deployments.
+Rule matching applies Go's public (`""`) and account (`*`) scopes,
+case-insensitive resource/scope comparison, and `/path/*` endpoint wildcards;
+the `exp` claim remains valid through its expiry second, and `iat`/`nbf` are
+validated when present, as in jwt-go.
 
 ### 2.7 Events JSON
 
