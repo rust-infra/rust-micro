@@ -271,6 +271,10 @@ struct Claims {
     iss: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     exp: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    iat: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    nbf: i64,
 }
 
 #[cfg(feature = "jwt")]
@@ -338,13 +342,20 @@ impl JwtAuth {
 impl Auth for JwtAuth {
     async fn generate(&self, account: &Account) -> Result<Token> {
         let now = crate::util::unix_seconds();
+        let issuer = if account.issuer.is_empty() {
+            self.issuer.clone()
+        } else {
+            account.issuer.clone()
+        };
         let claims = Claims {
             kind: account.kind.clone(),
             scopes: account.scopes.clone(),
             metadata: account.metadata.clone(),
             sub: account.id.clone(),
-            iss: self.issuer.clone(),
+            iss: issuer,
             exp: now + self.ttl_seconds,
+            iat: 0,
+            nbf: 0,
         };
         let header = Header::new(self.mode.algorithm());
         let key = self.mode.encoding_key()?;
@@ -367,8 +378,21 @@ impl Auth for JwtAuth {
         let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .map_err(|err| verify_error(&err))?
             .claims;
-        if claims.exp != 0 && claims.exp <= crate::util::unix_seconds() {
+        let now = crate::util::unix_seconds();
+        if expired(claims.exp, now) {
             return Err(Error::unauthorized("go.micro.auth.jwt", "token expired"));
+        }
+        if claims.iat != 0 && now < claims.iat {
+            return Err(Error::unauthorized(
+                "go.micro.auth.jwt",
+                "token issued in the future",
+            ));
+        }
+        if claims.nbf != 0 && now < claims.nbf {
+            return Err(Error::unauthorized(
+                "go.micro.auth.jwt",
+                "token not yet valid",
+            ));
         }
         Ok(Account {
             id: claims.sub,
@@ -391,14 +415,17 @@ impl Auth for JwtAuth {
         access: &str,
     ) -> Result<()> {
         let allowed = self.rules.iter().any(|rule| {
-            (rule.scope == "*"
-                || rule.scope == account.id
-                || account.scopes.iter().any(|scope| scope == &rule.scope))
-                && (rule.resource.name == "*" || rule.resource.name == resource.name)
-                && (rule.resource.kind.is_empty() || rule.resource.kind == resource.kind)
-                && (rule.resource.endpoint.is_empty()
-                    || rule.resource.endpoint == resource.endpoint)
-                && (rule.access == "*" || rule.access == access)
+            (rule.scope.is_empty()
+                || rule.scope == "*"
+                || rule.scope.eq_ignore_ascii_case(&account.id)
+                || account
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.eq_ignore_ascii_case(&rule.scope)))
+                && matches_resource(&resource.name, &rule.resource.name)
+                && matches_resource(&resource.kind, &rule.resource.kind)
+                && endpoint_matches(&rule.resource.endpoint, &resource.endpoint)
+                && (rule.access == "*" || rule.access.eq_ignore_ascii_case(access))
         });
         if allowed {
             Ok(())
@@ -416,6 +443,32 @@ impl Auth for JwtAuth {
     fn string(&self) -> String {
         "jwt".to_owned()
     }
+}
+
+#[cfg(feature = "jwt")]
+fn matches_resource(value: &str, rule: &str) -> bool {
+    rule == "*" || value.eq_ignore_ascii_case(rule)
+}
+
+#[cfg(feature = "jwt")]
+fn expired(expiry: i64, now: i64) -> bool {
+    expiry != 0 && expiry < now
+}
+
+#[cfg(feature = "jwt")]
+fn endpoint_matches(pattern: &str, endpoint: &str) -> bool {
+    if pattern == "*" || pattern.eq_ignore_ascii_case(endpoint) {
+        return true;
+    }
+    let Some(prefix) = pattern.strip_suffix('*') else {
+        return false;
+    };
+    if !prefix.ends_with('/') {
+        return false;
+    }
+    endpoint
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 #[cfg(feature = "jwt")]
@@ -535,6 +588,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generated_tokens_use_the_account_issuer_when_set() {
+        let auth = jwt();
+        let account = Account {
+            id: "alice".to_owned(),
+            issuer: "custom.issuer".to_owned(),
+            ..Account::default()
+        };
+        let token = auth.generate(&account).await.expect("token");
+        assert_eq!(payload(&token.access_token)["iss"], "custom.issuer");
+    }
+
+    #[tokio::test]
     async fn rs256_tokens_use_go_claims_and_keys() {
         let auth = rsa_jwt("go.micro.auth");
         let account = Account {
@@ -620,6 +685,129 @@ mod tests {
             .await
             .expect("allowed");
         assert!(auth.verify_rule(&account, &allowed, "write").await.is_err());
+    }
+
+    #[test]
+    fn expiry_boundary_matches_go() {
+        assert!(!expired(100, 100));
+        assert!(expired(99, 100));
+        assert!(!expired(0, 100));
+    }
+
+    #[tokio::test]
+    async fn validates_iat_and_nbf_like_jwt_go() {
+        let auth = JwtAuth::new(b"test-secret".to_vec(), "issuer");
+        let now = crate::util::unix_seconds();
+        let key = jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("encoding key");
+        let encode = |iat: i64, nbf: i64| {
+            let claims = Claims {
+                kind: String::new(),
+                scopes: Vec::new(),
+                metadata: BTreeMap::new(),
+                sub: "alice".to_owned(),
+                iss: "issuer".to_owned(),
+                exp: now + 60,
+                iat,
+                nbf,
+            };
+            jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                &claims,
+                &key,
+            )
+            .expect("encode")
+        };
+
+        auth.verify(&encode(now, now))
+            .await
+            .expect("boundary valid");
+        auth.verify(&encode(now - 1, now - 1))
+            .await
+            .expect("past timestamps valid");
+        assert!(auth.verify(&encode(now + 60, 0)).await.is_err());
+        assert!(auth.verify(&encode(0, now + 60)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rules_match_go_scopes_endpoints_and_case() {
+        let auth = JwtAuth::new(b"test-secret".to_vec(), "rust-micro-test").with_rules(vec![
+            Rule {
+                id: "public-api".to_owned(),
+                scope: String::new(),
+                resource: Resource {
+                    name: "*".to_owned(),
+                    kind: "*".to_owned(),
+                    endpoint: "/api/*".to_owned(),
+                },
+                access: "*".to_owned(),
+                priority: 0,
+            },
+            Rule {
+                id: "case-insensitive".to_owned(),
+                scope: "USER".to_owned(),
+                resource: Resource {
+                    name: "GREETER".to_owned(),
+                    kind: "Service".to_owned(),
+                    endpoint: "GREETER.HELLO".to_owned(),
+                },
+                access: "READ".to_owned(),
+                priority: 0,
+            },
+        ]);
+        let account = Account {
+            id: "alice".to_owned(),
+            scopes: vec!["user".to_owned()],
+            ..Account::default()
+        };
+        auth.verify_rule(
+            &account,
+            &Resource {
+                name: "greeter".to_owned(),
+                kind: "service".to_owned(),
+                endpoint: "/api/users/1".to_owned(),
+            },
+            "anything",
+        )
+        .await
+        .expect("public wildcard");
+        auth.verify_rule(
+            &account,
+            &Resource {
+                name: "greeter".to_owned(),
+                kind: "service".to_owned(),
+                endpoint: "Greeter.Hello".to_owned(),
+            },
+            "read",
+        )
+        .await
+        .expect("case-insensitive rule");
+
+        let strict =
+            JwtAuth::new(b"test-secret".to_vec(), "rust-micro-test").with_rules(vec![Rule {
+                id: "blank-kind".to_owned(),
+                scope: "*".to_owned(),
+                resource: Resource {
+                    name: "*".to_owned(),
+                    kind: String::new(),
+                    endpoint: "*".to_owned(),
+                },
+                access: "*".to_owned(),
+                priority: 0,
+            }]);
+        assert!(
+            strict
+                .verify_rule(
+                    &account,
+                    &Resource {
+                        name: "greeter".to_owned(),
+                        kind: "service".to_owned(),
+                        endpoint: "Greeter.Hello".to_owned(),
+                    },
+                    "read",
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
