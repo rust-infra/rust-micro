@@ -10,13 +10,17 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::{
+    Router,
+    body::Body,
+    extract::{Query, State as AxumState},
+    http::StatusCode,
+    routing::post,
+};
+use base64::Engine as _;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    time::MissedTickBehavior,
-};
+use tokio::{net::TcpListener, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::{Broker, Event, Handler, Message, Subscriber};
@@ -29,7 +33,6 @@ const SERVICE_NAME: &str = "micro.http.broker";
 const BROADCAST_VERSION: &str = "ff.http.broadcast";
 const REGISTER_TTL: u64 = 60;
 const HEARTBEAT: Duration = Duration::from_secs(30);
-const MAX_HEADER_LINE: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -69,6 +72,7 @@ struct Inner {
     cancel: Mutex<CancellationToken>,
     inflight: AtomicUsize,
     idle: tokio::sync::Notify,
+    http: reqwest::Client,
 }
 
 /// HTTP point-to-point broker using registry discovery.
@@ -101,6 +105,7 @@ impl HttpBroker {
                 cancel: Mutex::new(CancellationToken::new()),
                 inflight: AtomicUsize::new(0),
                 idle: tokio::sync::Notify::new(),
+                http: reqwest::Client::new(),
             }),
         }
     }
@@ -179,10 +184,34 @@ impl Broker for HttpBroker {
             state.running = true;
         }
 
-        let inner = Arc::clone(&self.inner);
+        let router = Router::new()
+            .route("/", post(handle_publish))
+            .with_state(Arc::clone(&self.inner));
+        let server_cancel = cancel.clone();
         tokio::spawn(tracing::Instrument::instrument(
             async move {
-                accept_loop(listener, inner, cancel).await;
+                let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                    server_cancel.cancelled().await;
+                });
+                if let Err(err) = server.await {
+                    tracing::warn!(error = %err, "HTTP broker server stopped");
+                }
+            },
+            tracing::Span::current(),
+        ));
+
+        let heartbeat_inner = Arc::clone(&self.inner);
+        let heartbeat_cancel = cancel.clone();
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut heartbeat = tokio::time::interval(HEARTBEAT);
+                heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = heartbeat_cancel.cancelled() => break,
+                        _ = heartbeat.tick() => renew_subscriptions(&heartbeat_inner).await,
+                    }
+                }
             },
             tracing::Span::current(),
         ));
@@ -250,7 +279,8 @@ impl Broker for HttpBroker {
                             address = %node.address,
                             "HTTP broker publishing"
                         );
-                        if let Err(err) = post_json(&node.address, &path, &body).await {
+                        if let Err(err) = post_json(&inner.http, &node.address, &path, &body).await
+                        {
                             tracing::warn!(
                                 address = %node.address,
                                 error = %err.detail,
@@ -319,34 +349,6 @@ impl Broker for HttpBroker {
     }
 }
 
-async fn accept_loop(listener: TcpListener, inner: Arc<Inner>, cancel: CancellationToken) {
-    let mut heartbeat = tokio::time::interval(HEARTBEAT);
-    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "HTTP broker accept failed");
-                        continue;
-                    }
-                };
-                let inner = Arc::clone(&inner);
-                tokio::spawn(tracing::Instrument::instrument(async move {
-                    if let Err(err) = serve_connection(stream, inner).await {
-                        tracing::debug!(error = %err, "HTTP broker request failed");
-                    }
-                }, tracing::Span::current()));
-            }
-            _ = heartbeat.tick() => {
-                renew_subscriptions(&inner).await;
-            }
-        }
-    }
-}
-
 async fn renew_subscriptions(inner: &Inner) {
     let address = inner.state.lock().address.clone();
     if address.is_empty() {
@@ -387,52 +389,36 @@ async fn renew_subscriptions(inner: &Inner) {
     }
 }
 
-async fn serve_connection(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
-    let result = tokio::time::timeout(READ_TIMEOUT, serve_request(stream, inner)).await;
-    match result {
-        Ok(result) => result,
-        Err(_) => Err(Error::timeout(
-            "go.micro.broker.http",
-            "timed out reading broker request",
-        )),
-    }
-}
-
-async fn serve_request(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
-    let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read);
-    let request_line = read_line(&mut reader).await?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or("/");
-    if method != "POST" {
-        write_status(&mut write, "405 Method Not Allowed").await?;
-        return Ok(());
-    }
-    let headers = read_headers(&mut reader).await?;
-    let length = headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-        .ok_or_else(|| Error::bad_request("go.micro.broker.http", "missing Content-Length"))?;
-    if length > MAX_BODY {
-        return Err(Error::bad_request(
-            "go.micro.broker.http",
-            format!("broker body exceeds {MAX_BODY} bytes"),
-        ));
-    }
-    let mut body = vec![0_u8; length];
-    reader.read_exact(&mut body).await?;
-    let wire: WireMessage = serde_json::from_slice(&body).map_err(|err| {
-        Error::bad_request("go.micro.broker.http", format!("decode message: {err}"))
-    })?;
-    let topic = wire
+async fn handle_publish(
+    AxumState(inner): AxumState<Arc<Inner>>,
+    Query(params): Query<BTreeMap<String, String>>,
+    body: Body,
+) -> StatusCode {
+    let body = match tokio::time::timeout(READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "HTTP broker body rejected");
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        Err(_) => return StatusCode::REQUEST_TIMEOUT,
+    };
+    let wire: WireMessage = match serde_json::from_slice(&body) {
+        Ok(wire) => wire,
+        Err(err) => {
+            tracing::debug!(error = %err, "HTTP broker message rejected");
+            return StatusCode::BAD_REQUEST;
+        }
+    };
+    let Some(topic) = wire
         .header
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("Micro-Topic"))
         .map(|(_, value)| value.clone())
-        .ok_or_else(|| Error::bad_request("go.micro.broker.http", "topic is missing"))?;
-    let id = query_parameter(path, "id");
+    else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let id = params.get("id").cloned();
     let handlers = inner
         .subscriptions
         .read()
@@ -445,9 +431,15 @@ async fn serve_request(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let message = Message {
-        header: wire.header,
-        body: decode_base64(&wire.body)?,
+    let message = match decode_base64(&wire.body) {
+        Ok(body) => Message {
+            header: wire.header,
+            body,
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "HTTP broker body rejected");
+            return StatusCode::BAD_REQUEST;
+        }
     };
     let event = Event {
         id: id.unwrap_or_else(|| crate::util::unique_id("")),
@@ -458,58 +450,10 @@ async fn serve_request(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     for handler in handlers {
         handler(event.clone()).await;
     }
-    write_status(&mut write, "200 OK").await
+    StatusCode::OK
 }
 
-async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
-    let mut line = Vec::new();
-    let read = reader.read_until(b'\n', &mut line).await?;
-    if read == 0 {
-        return Err(Error::service_unavailable(
-            "go.micro.broker.http",
-            "connection closed",
-        ));
-    }
-    if line.len() > MAX_HEADER_LINE {
-        return Err(Error::bad_request(
-            "go.micro.broker.http",
-            "HTTP line too long",
-        ));
-    }
-    while matches!(line.last(), Some(b'\r' | b'\n')) {
-        line.pop();
-    }
-    String::from_utf8(line)
-        .map_err(|err| Error::bad_request("go.micro.broker.http", format!("invalid UTF-8: {err}")))
-}
-
-async fn read_headers<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> Result<BTreeMap<String, String>> {
-    let mut headers = BTreeMap::new();
-    loop {
-        let line = read_line(reader).await?;
-        if line.is_empty() {
-            return Ok(headers);
-        }
-        let (key, value) = line.split_once(':').ok_or_else(|| {
-            Error::bad_request("go.micro.broker.http", format!("malformed header {line}"))
-        })?;
-        headers.insert(key.trim().to_owned(), value.trim().to_owned());
-    }
-}
-
-async fn write_status<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    status: &str,
-) -> Result<()> {
-    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-    writer.write_all(response.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn post_json(address: &str, path: &str, body: &[u8]) -> Result<()> {
+async fn post_json(client: &reqwest::Client, address: &str, path: &str, body: &[u8]) -> Result<()> {
     let address = crate::transport::normalize_address(
         address
             .strip_prefix("http://")
@@ -517,87 +461,36 @@ async fn post_json(address: &str, path: &str, body: &[u8]) -> Result<()> {
             .unwrap_or(address),
         8080,
     );
-    let stream = TcpStream::connect(&address).await?;
-    let (read, mut write) = stream.into_split();
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    write.write_all(request.as_bytes()).await?;
-    write.write_all(body).await?;
-    write.flush().await?;
-    let mut reader = BufReader::new(read);
-    crate::transport::http::read_http1_response(&mut reader).await?;
+    let url = format!("http://{address}{path}");
+    let response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|err| {
+            Error::service_unavailable("go.micro.broker.http", format!("publish {address}: {err}"))
+        })?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let detail = response.text().await.unwrap_or_default();
+        return Err(Error::service_unavailable(
+            "go.micro.broker.http",
+            format!("HTTP response status {status}: {detail}"),
+        ));
+    }
     Ok(())
 }
 
-fn query_parameter(path: &str, name: &str) -> Option<String> {
-    let query = path.split_once('?')?.1;
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == name).then(|| value.to_owned())
-    })
-}
-
 fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        output.push(TABLE[(first >> 2) as usize] as char);
-        output.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            TABLE[(third & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn decode_base64(value: &str) -> Result<bytes::Bytes> {
-    let mut output = Vec::with_capacity(value.len().saturating_mul(3) / 4);
-    for chunk in value.as_bytes().chunks(4) {
-        if chunk.len() != 4 {
-            return Err(Error::bad_request(
-                "go.micro.broker.http",
-                "invalid base64 length",
-            ));
-        }
-        let mut values = [0_u8; 4];
-        for (index, byte) in chunk.iter().copied().enumerate() {
-            values[index] = match byte {
-                b'A'..=b'Z' => byte - b'A',
-                b'a'..=b'z' => byte - b'a' + 26,
-                b'0'..=b'9' => byte - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' => 0,
-                _ => {
-                    return Err(Error::bad_request(
-                        "go.micro.broker.http",
-                        "invalid base64 character",
-                    ));
-                }
-            };
-        }
-        output.push((values[0] << 2) | (values[1] >> 4));
-        if chunk[2] != b'=' {
-            output.push((values[1] << 4) | (values[2] >> 2));
-        }
-        if chunk[3] != b'=' {
-            output.push((values[2] << 6) | values[3]);
-        }
-    }
-    Ok(bytes::Bytes::from(output))
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map(bytes::Bytes::from)
+        .map_err(|err| Error::bad_request("go.micro.broker.http", format!("invalid base64: {err}")))
 }
 
 struct HttpSubscriber {

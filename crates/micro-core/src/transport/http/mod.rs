@@ -33,7 +33,6 @@ mod version;
 
 pub use super::TlsOptions;
 
-pub(crate) use http1::read_http1_response;
 pub use version::HttpVersion;
 
 use h2::{Http2ClientSocket, accept_h2c, detect_protocol};
