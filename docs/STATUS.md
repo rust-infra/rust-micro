@@ -13,7 +13,7 @@ cargo clippy -p rust-micro --all-features --all-targets -- -D warnings
 cargo clippy -p micro-cli --all-features --all-targets -- -D warnings
 cargo test --workspace                             pass (1 multicast test ignored)
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-./tests/go-interop/run.sh                          pass, 26 leaf cases, 0 skipped
+./tests/go-interop/run.sh                          pass, 24 leaf cases, 0 skipped
 ```
 
 The `cargo test -p micro-plugins --all-features`, `tests/proto-interop`, and
@@ -73,7 +73,7 @@ still rejects loopback; CI selects a real multicast interface.
 | `context` | request id, metadata, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
-| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), persistent streaming frames, TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL |
+| `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), and HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL |
 | `registry` | Go JSON schema types, `memory`, and `mdns` with DNS query/response, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices`, watcher events, `mdnsTxt` -> zlib -> hex TXT chunks, and Go's fixed 120s DNS TTL |
 | `selector` | random, round-robin |
 | `broker` | `Broker`/`Subscriber`, `memory`, and HTTP with multi-version registry discovery, subscription TTL renewal, headers/body, and bidirectional delivery |
@@ -186,16 +186,16 @@ plugin module.
 
 ## Go interop
 
-Run `./tests/go-interop/run.sh`. The report contains 26 leaf cases:
+Run `./tests/go-interop/run.sh`. The report contains 24 leaf cases:
 
 * RS256 JWT issuance and verification in both directions with the Go JWT plugin;
 * two-node mDNS discovery on the configured multicast interface;
-* `Debug.Health` in both directions and Go→Rust `Debug.Stats`/`Debug.Trace`/`Debug.Log`/`Debug.MessageBus` over the Go protobuf wire;
+* `Debug.Health` in both directions and Go→Rust `Debug.Stats`/`Debug.Trace` over HTTP/1.1 plus Go→Rust `Debug.Log`/`Debug.MessageBus` stream endpoints over H2C framed;
 * JSON and protobuf calls in both directions;
 * request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`);
-* bidirectional streaming over HTTP/1.1 and H2C in both directions;
+* bidirectional streaming over H2C in both directions (HTTP/1.1 streams are Rust-only and outside this Go matrix);
 * the `go-micro.dev/v5` gRPC transport in both directions;
-* structured 403/404 errors and stream errors;
+* structured 403/404 unary errors;
 * HTTP broker events in both directions.
 
 The Go test is the orchestrator. It starts and tears down isolated Rust peers,

@@ -17,11 +17,13 @@ harness auto-selects an interface; set `INTEROP_MDNS_INTERFACE` to pin one.
 The suite covers both call directions for JSON and protobuf over HTTP/1.1,
 request-header metadata in both directions (`Timeout`, `Accept`, `Micro-Auth`),
 RS256 JWT issuance/verification in both directions with Go's JWT plugin,
-bidirectional streaming over HTTP/1.1 and H2C, structured errors, HTTP broker
-events, `Debug.Health`, Go→Rust `Debug.Stats`/`Debug.Trace`/`Debug.Log`/
-`Debug.MessageBus` over the Go protobuf wire, and the `go-micro.dev/v5` gRPC
-transport. The test binary uses the Go transport package from
-`go-micro.dev/v5` v5.30.1 for gRPC.
+bidirectional streaming over H2C, structured unary errors, HTTP broker events,
+`Debug.Health`, Go→Rust `Debug.Stats`/`Debug.Trace` over HTTP/1.1, Go→Rust
+`Debug.Log`/`Debug.MessageBus` over the H2C framed adapter, and the
+`go-micro.dev/v5` gRPC transport. Go HTTP/1.1 interop covers unary calls only;
+HTTP/1.1 streams are Rust-to-Rust (one request/response with length-prefixed
+frames) and are not exercised against official Go. The test binary uses the Go
+transport package from `go-micro.dev/v5` v5.30.1 for gRPC.
 
 The suite also checks mDNS records and Go/Rust discovery using a test-local Go
 `interfaceRegistry` that emits and parses the Go TXT encoding. It does not

@@ -1024,7 +1024,6 @@ func TestM1Interop(t *testing.T) {
 	t.Run("JSON_HTTP1", testJSONHTTP1)
 	t.Run("Headers", testHeaderParity)
 	t.Run("Protobuf_HTTP1", testProtobufHTTP1)
-	t.Run("Streaming_HTTP1", testStreamingHTTP1)
 	t.Run("H2C", testH2C)
 	t.Run("GRPC", testGrpcTransport)
 	t.Run("Errors", testErrors)
@@ -1151,15 +1150,17 @@ func testDebugTrace(t *testing.T) {
 }
 
 func testDebugLog(t *testing.T) {
+	// HTTP/1.1 streams are Rust-only after the hyper redesign; exercise Debug.Log
+	// against the H2C framed adapter instead of official Go HTTP/1.1 streams.
 	t.Run("GoToRust", func(t *testing.T) {
 		reg := newRegistry()
 		name := uniqueName("log-rust")
-		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", map[string]string{
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "h2c", map[string]string{
 			"MICRO_LOG_LEVEL": "debug",
 		}), true)
 		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 		defer cancel()
-		wire := goClient(reg, false)
+		wire := goClient(reg, true)
 		stream, err := debugproto.NewDebugService(name, wire).Log(ctx, &debugproto.LogRequest{Count: 5})
 		if err != nil {
 			t.Fatalf("Debug.Log open failed: %v", err)
@@ -1176,13 +1177,14 @@ func testDebugLog(t *testing.T) {
 }
 
 func testDebugMessageBus(t *testing.T) {
+	// Same as Debug.Log: keep Go→Rust coverage on H2C framed, not HTTP/1.1.
 	t.Run("GoToRust", func(t *testing.T) {
 		reg := newRegistry()
 		name := uniqueName("bus-rust")
-		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
+		_ = startRust(t, []string{"server"}, rustEnvironment(name, "h2c", nil), true)
 		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 		defer cancel()
-		wire := goClient(reg, false)
+		wire := goClient(reg, true)
 		stream, err := debugproto.NewDebugService(name, wire).MessageBus(ctx)
 		if err != nil {
 			t.Fatalf("Debug.MessageBus open failed: %v", err)
@@ -1311,56 +1313,6 @@ func testProtobufHTTP1(t *testing.T) {
 	})
 }
 
-func testStreamingHTTP1(t *testing.T) {
-	t.Run("GoToRust", func(t *testing.T) {
-		reg := newRegistry()
-		name := uniqueName("stream-rust")
-		_ = startRust(t, []string{"server"}, rustEnvironment(name, "http1", nil), true)
-		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
-		defer cancel()
-		wire := goClient(reg, false)
-		request := wire.NewRequest(name, "Greeter.Stream", &StreamMessage{Sequence: 1, Source: "go"}, client.WithContentType(jsonContentType))
-		stream, err := wire.Stream(ctx, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stream.Close()
-		if err := stream.Send(&StreamMessage{Sequence: 1, Source: "go"}); err != nil {
-			t.Fatal(err)
-		}
-		var first StreamMessage
-		if err := stream.Recv(&first); err != nil {
-			t.Fatal(err)
-		}
-		secondRequest := &StreamMessage{Sequence: 2, Source: "go"}
-		if err := stream.Send(secondRequest); err != nil {
-			t.Fatal(err)
-		}
-		var second StreamMessage
-		if err := stream.Recv(&second); err != nil {
-			t.Fatal(err)
-		}
-		if first != (StreamMessage{Sequence: 1, Source: "rust:go"}) ||
-			second != (StreamMessage{Sequence: 2, Source: "rust:go"}) {
-			t.Fatalf("unexpected stream messages: %#v %#v", first, second)
-		}
-	})
-
-	t.Run("RustToGo", func(t *testing.T) {
-		reg := newRegistry()
-		name := uniqueName("stream-go")
-		_ = startGoServer(t, reg, name, &Greeter{})
-		output := runRust(t, []string{"stream"}, rustEnvironment(name, "http1", nil))
-		var messages []StreamMessage
-		decodeRustJSON(t, output, &messages)
-		if len(messages) != 2 ||
-			messages[0] != (StreamMessage{Sequence: 1, Source: "go:rust"}) ||
-			messages[1] != (StreamMessage{Sequence: 2, Source: "go:rust"}) {
-			t.Fatalf("unexpected stream messages: %#v", messages)
-		}
-	})
-}
-
 func testH2C(t *testing.T) {
 	t.Run("GoToRustProbe", func(t *testing.T) {
 		reg := newRegistry()
@@ -1442,28 +1394,6 @@ func testErrors(t *testing.T) {
 			t.Fatalf("unexpected missing error: %#v", parsed)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
-		defer cancel()
-		wire := goClient(reg, false)
-		request := wire.NewRequest(name, "Greeter.StreamError", &StreamMessage{Sequence: 1, Source: "go"}, client.WithContentType(jsonContentType))
-		stream, err := wire.Stream(ctx, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stream.Close()
-		if err := stream.Send(&StreamMessage{Sequence: 1, Source: "go"}); err != nil {
-			t.Fatal(err)
-		}
-		var first StreamMessage
-		if err := stream.Recv(&first); err != nil {
-			t.Fatal(err)
-		}
-		var ignored StreamMessage
-		err = stream.Recv(&ignored)
-		parsed = merrors.Parse(err.Error())
-		if parsed.Code != 409 || parsed.Detail != "rust stream conflict" {
-			t.Fatalf("unexpected stream error: %#v", parsed)
-		}
 	})
 
 	t.Run("RustToGo", func(t *testing.T) {
@@ -1479,14 +1409,6 @@ func testErrors(t *testing.T) {
 		if result.Forbidden.Code != 403 || result.Forbidden.Detail != "go forbidden" ||
 			result.Missing.Code != 404 {
 			t.Fatalf("unexpected Rust error report: %#v", result)
-		}
-		output = runRust(t, []string{"stream-error"}, rustEnvironment(name, "http1", nil))
-		var streamResult struct {
-			Error errorEnvelope `json:"error"`
-		}
-		decodeRustJSON(t, output, &streamResult)
-		if streamResult.Error.Code != 409 || streamResult.Error.Detail != "go stream conflict" {
-			t.Fatalf("unexpected Rust stream error: %#v", streamResult)
 		}
 	})
 }

@@ -653,6 +653,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -1091,6 +1092,9 @@ dependencies = [
  "hex",
  "hickory-proto",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "notify",
  "parking_lot",
  "prost",

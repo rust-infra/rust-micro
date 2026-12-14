@@ -17,6 +17,7 @@ use crate::{
     transport::{Message, Socket},
 };
 
+use super::frame::{encode_frame, eos_message, try_decode_frame};
 use super::stream::Stream;
 use super::version::HttpVersion;
 use super::{H2_PREFACE, MAX_BODY};
@@ -238,7 +239,7 @@ impl Socket for Http2ClientSocket {
             })?
             .send_data(
                 if self.framed {
-                    encode_h2_frame(&message)?
+                    encode_frame(&message)?
                 } else {
                     message.body.clone()
                 },
@@ -286,7 +287,7 @@ impl Socket for Http2ClientSocket {
             Error::internal_server_error("go.micro.transport.http", "h2 recv stream missing")
         })?;
         if self.framed {
-            decode_h2_frame(stream, &mut self.recv_buffer, self.response_headers.clone()).await
+            decode_framed_h2(stream, &mut self.recv_buffer, self.response_headers.clone()).await
         } else {
             recv_raw_h2_frame(stream, self.response_headers.clone()).await
         }
@@ -377,7 +378,7 @@ impl Socket for Http2ServerSocket {
             })?
             .send_data(
                 if self.framed {
-                    encode_h2_frame(&message)?
+                    encode_frame(&message)?
                 } else {
                     message.body.clone()
                 },
@@ -399,7 +400,7 @@ impl Socket for Http2ServerSocket {
             ));
         }
         let message = if self.framed {
-            decode_h2_frame(
+            decode_framed_h2(
                 &mut self.recv_stream,
                 &mut self.recv_buffer,
                 self.request_headers.clone(),
@@ -433,33 +434,6 @@ impl Socket for Http2ServerSocket {
         Some(self.remote.clone())
     }
 }
-const H2_FRAME_KIND_DATA: u8 = 0;
-const H2_FRAME_KIND_ERROR: u8 = 1;
-const H2_FRAME_KIND_EOS: u8 = 2;
-
-fn encode_h2_frame(message: &Message) -> Result<Bytes> {
-    let (kind, payload) = if let Some(raw) = message.header_get("Micro-Error") {
-        if raw == crate::server::EOS {
-            (H2_FRAME_KIND_EOS, Bytes::new())
-        } else {
-            (H2_FRAME_KIND_ERROR, Bytes::copy_from_slice(raw.as_bytes()))
-        }
-    } else {
-        (H2_FRAME_KIND_DATA, message.body.clone())
-    };
-    let length = u32::try_from(payload.len()).map_err(|_| {
-        Error::bad_request(
-            "go.micro.transport.http",
-            format!("h2 frame exceeds {} bytes", u32::MAX),
-        )
-    })?;
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.push(kind);
-    frame.extend_from_slice(&payload);
-    Ok(Bytes::from(frame))
-}
-
 async fn read_h2_chunk(stream: &mut RecvStream) -> Result<Option<Bytes>> {
     let Some(chunk) = stream.data().await else {
         return Ok(None);
@@ -511,69 +485,35 @@ async fn recv_raw_h2_frame(
     }
 }
 
-async fn decode_h2_frame(
+async fn decode_framed_h2(
     stream: &mut RecvStream,
     buffer: &mut Vec<u8>,
     headers: BTreeMap<String, String>,
 ) -> Result<Message> {
-    if !read_h2_until(stream, buffer, 5).await? {
-        if buffer.is_empty() {
-            return Ok(eos_message(headers));
+    loop {
+        if let Some(message) = try_decode_frame(buffer, headers.clone())? {
+            return Ok(message);
         }
-        return Err(Error::service_unavailable(
-            "go.micro.transport.http",
-            "h2 stream ended before frame header completed",
-        ));
-    }
-    let length = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
-    let kind = buffer[4];
-    if length > MAX_BODY {
-        return Err(Error::bad_request(
-            "go.micro.transport.http",
-            format!("h2 frame exceeds {MAX_BODY} bytes"),
-        ));
-    }
-    if !read_h2_until(stream, buffer, 5 + length).await? {
-        return Err(Error::service_unavailable(
-            "go.micro.transport.http",
-            "h2 stream ended before frame payload completed",
-        ));
-    }
-    let payload = Bytes::copy_from_slice(&buffer[5..5 + length]);
-    buffer.drain(..5 + length);
-    let mut message = Message {
-        header: headers,
-        ..Message::default()
-    };
-    match kind {
-        H2_FRAME_KIND_DATA => message.body = payload,
-        H2_FRAME_KIND_ERROR => {
-            let raw = String::from_utf8(payload.to_vec()).map_err(|err| {
-                Error::bad_request(
+        let need = if buffer.len() < 5 {
+            5
+        } else {
+            let length = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+            if length > MAX_BODY {
+                return Err(Error::bad_request(
                     "go.micro.transport.http",
-                    format!("invalid h2 error frame: {err}"),
-                )
-            })?;
-            message.header_set("Micro-Error", &raw);
-        }
-        H2_FRAME_KIND_EOS => {
-            message.header_set("Micro-Error", crate::server::EOS);
-        }
-        _ => {
-            return Err(Error::bad_request(
+                    format!("h2 frame exceeds {MAX_BODY} bytes"),
+                ));
+            }
+            5 + length
+        };
+        if !read_h2_until(stream, buffer, need).await? {
+            if buffer.is_empty() {
+                return Ok(eos_message(headers));
+            }
+            return Err(Error::service_unavailable(
                 "go.micro.transport.http",
-                format!("unknown h2 frame kind {kind}"),
+                "h2 stream ended before frame completed",
             ));
         }
     }
-    Ok(message)
-}
-
-fn eos_message(headers: BTreeMap<String, String>) -> Message {
-    let mut message = Message {
-        header: headers,
-        ..Message::default()
-    };
-    message.header_set("Micro-Error", crate::server::EOS);
-    message
 }

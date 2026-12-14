@@ -25,6 +25,10 @@
 - `Micro-Error`: Server-side error string (JSON-encoded `errors::Error`)
 - `Micro-Stream` / `Micro-Topic`: Stream / event metadata
 - All user `Context` `Metadata` entries propagate transparently as transport headers.
+- HTTP/1.1 unary calls are standard `POST /` exchanges with `Content-Length` bodies.
+  HTTP/1.1 streams are Rust-to-Rust only: one request/response whose bodies carry
+  length-prefixed frames (`u32` length + kind + payload; DATA/ERROR/EOS), shared
+  with `h2c-framed`. Official Go HTTP/1.1 stream interop is out of scope.
 
 ### 2.2 Content-Type Codec Mapping
 - `application/protobuf` -> `proto`
