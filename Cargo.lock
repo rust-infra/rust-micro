@@ -2287,6 +2287,7 @@ dependencies = [
  "futures-util",
  "h2",
  "hex",
+ "hickory-proto",
  "http",
  "jsonwebtoken",
  "notify",

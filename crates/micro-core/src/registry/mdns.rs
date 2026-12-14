@@ -330,9 +330,8 @@ impl MdnsRegistry {
             answers: records_for(service, &self.domain, &self.host, self.interface, ttl)?,
             ..dns::Message::default()
         };
-        socket
-            .send_to(&packet.encode(), (MDNS_GROUP, MDNS_PORT))
-            .await?;
+        let bytes = packet.encode()?;
+        socket.send_to(&bytes, (MDNS_GROUP, MDNS_PORT)).await?;
         Ok(())
     }
 
@@ -365,9 +364,8 @@ impl MdnsRegistry {
             }],
             ..dns::Message::default()
         };
-        socket
-            .send_to(&packet.encode(), (MDNS_GROUP, MDNS_PORT))
-            .await?;
+        let bytes = packet.encode()?;
+        socket.send_to(&bytes, (MDNS_GROUP, MDNS_PORT)).await?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
         let mut buffer = vec![0_u8; 9000];
@@ -492,10 +490,9 @@ async fn answer_queries(query: QueryResponse<'_>) -> Result<()> {
         answers,
         ..dns::Message::default()
     };
-    socket.send_to(&response.encode(), requester).await?;
-    socket
-        .send_to(&response.encode(), (MDNS_GROUP, MDNS_PORT))
-        .await?;
+    let bytes = response.encode()?;
+    socket.send_to(&bytes, requester).await?;
+    socket.send_to(&bytes, (MDNS_GROUP, MDNS_PORT)).await?;
     Ok(())
 }
 

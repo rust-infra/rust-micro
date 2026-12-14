@@ -20,6 +20,7 @@ flate2 = { workspace = true, optional = true }
 futures-util.workspace = true
 h2.workspace = true
 hex = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
 http.workspace = true
 jsonwebtoken = { workspace = true, optional = true }
 notify = "7"
@@ -66,7 +67,7 @@ http-transport = [
     "dep:url",
     "dep:webpki-roots",
 ]
-mdns = ["dep:flate2", "dep:hex"]
+mdns = ["dep:flate2", "dep:hex", "dep:hickory-proto", "hickory-proto/mdns"]
 jwt = ["dep:jsonwebtoken"]
 otel = [
     "dep:opentelemetry",
