@@ -19,7 +19,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, broadcast},
 };
 
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 
 /// A stored event.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +87,13 @@ pub trait EventStore: Send + Sync + 'static {
     fn string(&self) -> String;
 }
 
+fn validate_topic(topic: &str) -> Result<()> {
+    if topic.is_empty() {
+        return Err(Error::bad_request("go.micro.events", "missing topic"));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Inner {
     topics: BTreeMap<String, Vec<Event>>,
@@ -121,6 +128,7 @@ impl EventStore for MemoryEventStore {
         payload: Bytes,
         metadata: BTreeMap<String, String>,
     ) -> Result<Event> {
+        validate_topic(topic)?;
         let event = Event {
             id: crate::util::unique_id(""),
             topic: topic.to_owned(),
@@ -142,6 +150,7 @@ impl EventStore for MemoryEventStore {
     }
 
     async fn read(&self, topic: &str, offset: usize, limit: usize) -> Result<Vec<Event>> {
+        validate_topic(topic)?;
         let inner = self.inner.lock();
         let events = inner.topics.get(topic).cloned().unwrap_or_default();
         let take = if limit == 0 { usize::MAX } else { limit };
@@ -149,6 +158,7 @@ impl EventStore for MemoryEventStore {
     }
 
     async fn subscribe(&self, topic: &str) -> Result<Stream> {
+        validate_topic(topic)?;
         let mut inner = self.inner.lock();
         let link = inner
             .links
@@ -246,6 +256,7 @@ impl EventStore for FileEventStore {
         payload: Bytes,
         metadata: BTreeMap<String, String>,
     ) -> Result<Event> {
+        validate_topic(topic)?;
         let _guard = self.write_lock.lock().await;
         let event = Event {
             id: crate::util::unique_id(""),
@@ -262,6 +273,7 @@ impl EventStore for FileEventStore {
     }
 
     async fn read(&self, topic: &str, offset: usize, limit: usize) -> Result<Vec<Event>> {
+        validate_topic(topic)?;
         let _guard = self.write_lock.lock().await;
         let raw = match tokio::fs::read(&self.path).await {
             Ok(raw) => raw,
@@ -297,6 +309,7 @@ impl EventStore for FileEventStore {
     }
 
     async fn subscribe(&self, topic: &str) -> Result<Stream> {
+        validate_topic(topic)?;
         let mut links = self.links.lock();
         let link = links
             .entry(topic.to_owned())
@@ -446,5 +459,32 @@ mod tests {
         .expect("decode legacy");
         assert_eq!(decoded.timestamp, 1_700_000_000);
         assert_eq!(decoded.payload, b"hi");
+    }
+
+    #[tokio::test]
+    async fn empty_topics_are_rejected_like_go() {
+        let memory = MemoryEventStore::new();
+        assert!(
+            memory
+                .publish("", Bytes::new(), BTreeMap::new())
+                .await
+                .is_err()
+        );
+        assert!(memory.read("", 0, 0).await.is_err());
+        assert!(memory.subscribe("").await.is_err());
+
+        let path = std::env::temp_dir().join(format!(
+            "{}.jsonl",
+            crate::util::unique_id("rust-micro-events-empty")
+        ));
+        let file = FileEventStore::new(&path);
+        assert!(
+            file.publish("", Bytes::new(), BTreeMap::new())
+                .await
+                .is_err()
+        );
+        assert!(file.read("", 0, 0).await.is_err());
+        assert!(file.subscribe("").await.is_err());
+        assert!(!path.exists());
     }
 }

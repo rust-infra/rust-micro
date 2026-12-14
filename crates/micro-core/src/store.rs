@@ -28,12 +28,12 @@ pub struct Record {
     pub expiry: i64,
 }
 
-/// Read options.
+/// Options for [`Store::read_with`].
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
-    /// Restrict to keys with this prefix.
+    /// Treat the key as a prefix and return every record below it.
     pub prefix: bool,
-    /// Restrict to keys with this suffix.
+    /// Treat the key as a suffix and return every record ending with it.
     pub suffix: bool,
     /// Maximum records.
     pub limit: usize,
@@ -72,6 +72,36 @@ pub trait Store: Send + Sync + 'static {
     async fn init(&self) -> Result<()>;
     /// Reads a key.
     async fn read(&self, key: &str) -> Result<Option<Record>>;
+    /// Reads one record, or every matching record when `opts` selects a
+    /// prefix or suffix.
+    ///
+    /// This mirrors Go's `Store.Read`: pagination (`limit`/`offset`) is applied
+    /// to the full key list before prefix/suffix filtering. A `limit` of zero
+    /// means no limit, and a missing exact key yields an empty vector.
+    ///
+    /// # Errors
+    /// Propagates backend read and list failures.
+    async fn read_with(&self, key: &str, opts: ReadOptions) -> Result<Vec<Record>> {
+        if !opts.prefix && !opts.suffix {
+            return Ok(self.read(key).await?.into_iter().collect());
+        }
+        let keys = self.list(ListOptions::default()).await?;
+        let take = if opts.limit == 0 {
+            usize::MAX
+        } else {
+            opts.limit
+        };
+        let matching: Vec<String> = keys
+            .into_iter()
+            .skip(opts.offset)
+            .take(take)
+            .filter(|candidate| {
+                (!opts.prefix || candidate.starts_with(key))
+                    && (!opts.suffix || candidate.ends_with(key))
+            })
+            .collect();
+        self.read_many(&matching).await
+    }
     /// Reads several keys.
     async fn read_many(&self, keys: &[String]) -> Result<Vec<Record>>;
     /// Writes a record.
@@ -472,6 +502,124 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(keys, vec!["a/1".to_owned(), "a/2".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn read_with_matches_go_prefix_and_suffix_reads() {
+        let store = MemoryStore::new();
+        for key in ["user/1", "user/2", "admin/1"] {
+            store
+                .write(
+                    Record {
+                        key: key.to_owned(),
+                        value: b"v".to_vec(),
+                        expiry: 0,
+                    },
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("write");
+        }
+
+        let users = store
+            .read_with(
+                "user/",
+                ReadOptions {
+                    prefix: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .expect("prefix read");
+        assert_eq!(
+            users
+                .iter()
+                .map(|record| record.key.as_str())
+                .collect::<Vec<_>>(),
+            ["user/1", "user/2"]
+        );
+
+        let ones = store
+            .read_with(
+                "/1",
+                ReadOptions {
+                    suffix: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .expect("suffix read");
+        assert_eq!(
+            ones.iter()
+                .map(|record| record.key.as_str())
+                .collect::<Vec<_>>(),
+            ["admin/1", "user/1"]
+        );
+
+        let exact = store
+            .read_with("user/1", ReadOptions::default())
+            .await
+            .expect("exact read");
+        assert_eq!(exact.len(), 1);
+        assert!(
+            store
+                .read_with("missing", ReadOptions::default())
+                .await
+                .expect("missing read")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_with_paginates_before_filtering_like_go() {
+        let store = MemoryStore::new();
+        for key in ["a", "b", "user/1"] {
+            store
+                .write(
+                    Record {
+                        key: key.to_owned(),
+                        value: b"v".to_vec(),
+                        expiry: 0,
+                    },
+                    WriteOptions::default(),
+                )
+                .await
+                .expect("write");
+        }
+
+        let records = store
+            .read_with(
+                "user/",
+                ReadOptions {
+                    prefix: true,
+                    limit: 1,
+                    offset: 2,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .expect("paginated prefix read");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.key.as_str())
+                .collect::<Vec<_>>(),
+            ["user/1"]
+        );
+
+        let skipped = store
+            .read_with(
+                "user/",
+                ReadOptions {
+                    prefix: true,
+                    limit: 1,
+                    offset: 1,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .expect("filtered pagination");
+        assert!(skipped.is_empty());
     }
 
     #[tokio::test]

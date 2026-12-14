@@ -127,7 +127,7 @@ impl Cache for FileCache {
     }
 
     async fn set(&self, key: &str, value: Bytes, ttl: Duration) -> Result<()> {
-        let ttl = ttl.as_secs();
+        let ttl = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
         self.store
             .write(
                 Record {
@@ -187,6 +187,24 @@ mod tests {
             reopened.get("k").await.expect("get"),
             Some(Bytes::from_static(b"v"))
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn file_cache_rounds_subsecond_ttls_up_instead_of_expiring_never() {
+        let path = std::env::temp_dir().join(format!(
+            "{}.json",
+            crate::util::unique_id("rust-micro-cache-subsecond")
+        ));
+        let cache = FileCache::new(&path);
+        cache.init().await.expect("init");
+        cache
+            .set("k", Bytes::from_static(b"v"), Duration::from_millis(500))
+            .await
+            .expect("set");
+
+        let record = cache.store.read("k").await.expect("read").expect("record");
+        assert!(record.expiry > crate::util::unix_seconds());
         let _ = std::fs::remove_file(&path);
     }
 }
