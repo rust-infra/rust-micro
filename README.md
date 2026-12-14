@@ -167,6 +167,8 @@ and sets `offline = true`.
   record: design decisions, wire protocol contract, code style, and milestones.
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — condensed architecture,
   protocol contract, and style rules.
+* [`docs/ARCHITECTURE.html`](docs/ARCHITECTURE.html) — the architecture diagram
+  as a standalone HTML page.
 * [`docs/CODE_STYLE.md`](docs/CODE_STYLE.md) — Rust style, lints, and the
   `tracing` observability standard.
 * [`docs/STATUS.md`](docs/STATUS.md) — what is implemented, what is blocked, and

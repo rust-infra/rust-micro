@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rust-micro architecture</title>
+<style>
+  .arch {
+    max-width: 100%;
+    color: var(--foreground, #18181b);
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  }
+
+  .arch-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+
+  .arch-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+
+  .arch-sub {
+    margin: 5px 0 0;
+    max-width: 620px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--muted-foreground, #52525b);
+  }
+
+  .legend {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 2px;
+    font-size: 10.5px;
+    color: var(--muted-foreground, #52525b);
+  }
+
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  .legend i { width: 18px; height: 0; border-top: 1px solid var(--border, #d4d4d8); }
+  .legend i.dashed { border-top-style: dashed; }
+
+  .layer { --accent: var(--chart-1, #3b82f6); }
+
+  .layer-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 8px;
+    font-size: 10.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted-foreground, #52525b);
+  }
+
+  .layer-head::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+    flex: none;
+  }
+
+  .layer-head b {
+    color: var(--foreground, #18181b);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .grid { display: grid; gap: 8px; }
+  .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+  @media (max-width: 640px) {
+    .grid-3, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  .card {
+    min-width: 0;
+    padding: 11px 12px;
+    border: 1px solid var(--border, #d4d4d8);
+    border-radius: 10px;
+    background: var(--card, #ffffff);
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border, #d4d4d8));
+    background: color-mix(in srgb, var(--accent) 7%, var(--card, #ffffff));
+  }
+
+  .card h3 {
+    margin: 0 0 4px;
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+
+  .card p {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--muted-foreground, #52525b);
+  }
+
+  .card p + p { margin-top: 3px; }
+
+  code, .mono {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 0.92em;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+  }
+
+  .chips span {
+    padding: 2px 5px;
+    border: 1px solid var(--border, #d4d4d8);
+    border-radius: 4px;
+    background: var(--secondary, #f4f4f5);
+    color: var(--foreground, #18181b);
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    line-height: 1.2;
+    border-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  .facade {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    border: 1px solid var(--border, #d4d4d8);
+    border-radius: 12px;
+    background: var(--card, #ffffff);
+    border-color: color-mix(in srgb, var(--accent) 34%, var(--border, #d4d4d8));
+    background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 11%, var(--card, #ffffff)), var(--card, #ffffff));
+  }
+
+  .facade h3 { margin: 0; font-size: 15px; font-weight: 650; }
+  .facade p { margin: 2px 0 0; font-size: 11.5px; color: var(--muted-foreground, #52525b); }
+
+  .tag {
+    padding: 3px 8px;
+    border: 1px solid var(--border, #d4d4d8);
+    border-radius: 999px;
+    color: var(--muted-foreground, #52525b);
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+
+  .connector {
+    position: relative;
+    height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .connector::before {
+    content: "";
+    width: 2px;
+    height: 100%;
+    background: var(--border, #d4d4d8);
+  }
+
+  .connector::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 6px solid var(--border, #d4d4d8);
+  }
+
+  .connector span {
+    position: absolute;
+    left: calc(50% + 10px);
+    padding: 1px 4px;
+    color: var(--muted-foreground, #52525b);
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .wire {
+    display: flex;
+    align-items: baseline;
+    gap: 8px 16px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+    padding: 10px 12px;
+    border: 1px dashed var(--border, #d4d4d8);
+    border-radius: 10px;
+    border-color: color-mix(in srgb, var(--chart-5, #9333ea) 38%, var(--border, #d4d4d8));
+  }
+
+  .wire strong {
+    color: var(--muted-foreground, #52525b);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+  }
+
+  .wire span { color: var(--muted-foreground, #52525b); font-size: 11px; }
+  .wire code { color: var(--foreground, #18181b); }
+
+  .note {
+    margin: 10px 0 0;
+    color: var(--muted-foreground, #52525b);
+    font-size: 10.5px;
+    line-height: 1.5;
+  }
+
+  .accent-1 { --accent: var(--chart-1, #3b82f6); }
+  .accent-2 { --accent: var(--chart-2, #0d9488); }
+  .accent-3 { --accent: var(--chart-3, #16a34a); }
+  .accent-4 { --accent: var(--chart-4, #d97706); }
+  .accent-5 { --accent: var(--chart-5, #9333ea); }
+</style>
+</head>
+<body>
+<div class="arch">
+  <header class="arch-header">
+    <div>
+      <h1 class="arch-title">rust-micro architecture</h1>
+      <p class="arch-sub">Idiomatic Rust port of go-micro v5 · v0.1 Alpha · one facade, a trait-based kernel, and feature-gated drivers.</p>
+    </div>
+    <div class="legend" aria-label="Legend">
+      <span><i></i> in-process</span>
+      <span><i class="dashed"></i> wire / network</span>
+    </div>
+  </header>
+
+  <section class="layer accent-1">
+    <div class="layer-head"><b>Applications &amp; tooling</b> · what you write</div>
+    <div class="grid grid-3">
+      <div class="card">
+        <h3>Your services</h3>
+        <p><code>#[rust_micro::service]</code> unary handlers · <code>handle_stream</code> · <code>service::Group</code></p>
+      </div>
+      <div class="card">
+        <h3>Web &amp; API</h3>
+        <p><code>web::Service</code> on axum/WebSocket · <code>api::Gateway</code> with rpc, api, event, proxy</p>
+      </div>
+      <div class="card">
+        <h3>Tooling</h3>
+        <p><code>micro</code> CLI · <code>micro-build</code> · <code>micro-macros</code> · <code>micro new</code> · <code>skill install</code></p>
+        <p>gates: go-interop · proto-interop · plugin-interop</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="connector"><span>build · run · generate</span></div>
+
+  <section class="layer accent-2">
+    <div class="layer-head"><b>Facade</b> · rust-micro crate</div>
+    <div class="facade">
+      <div>
+        <h3>rust-micro</h3>
+        <p>prelude · module re-exports · feature flags · <code>register_plugins()</code></p>
+      </div>
+      <div class="tag">stable public surface</div>
+    </div>
+  </section>
+
+  <div class="connector"><span>in-process calls</span></div>
+
+  <section class="layer accent-3">
+    <div class="layer-head"><b>Kernel</b> · micro-core</div>
+    <div class="grid grid-4">
+      <div class="card">
+        <h3>Runtime</h3>
+        <div class="chips"><span>service</span><span>server</span><span>router</span><span>client</span><span>web</span><span>api</span></div>
+      </div>
+      <div class="card">
+        <h3>Discovery &amp; comms</h3>
+        <div class="chips"><span>registry</span><span>selector</span><span>transport</span><span>broker</span><span>codec</span><span>metadata</span><span>errors</span></div>
+      </div>
+      <div class="card">
+        <h3>State &amp; governance</h3>
+        <div class="chips"><span>config</span><span>store</span><span>cache</span><span>events</span><span>auth</span></div>
+      </div>
+      <div class="card">
+        <h3>Observability</h3>
+        <div class="chips"><span>logger</span><span>debug</span><span>trace</span><span>cmd</span></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="connector"><span>trait implementations · feature-gated</span></div>
+
+  <section class="layer accent-4">
+    <div class="layer-head"><b>Drivers</b> · micro-plugins</div>
+    <div class="grid grid-4">
+      <div class="card"><h3>gRPC</h3><p>transport · tonic</p></div>
+      <div class="card"><h3>etcd</h3><p>registry · config source</p></div>
+      <div class="card"><h3>Consul</h3><p>registry · config source</p></div>
+      <div class="card"><h3>NATS</h3><p>registry · broker · transport</p></div>
+      <div class="card"><h3>Redis</h3><p>broker</p></div>
+      <div class="card"><h3>Rabbit MQ</h3><p>broker · durable queues</p></div>
+      <div class="card"><h3>Kafka</h3><p>broker · consumer groups</p></div>
+      <div class="card"><h3>SQL</h3><p>store · PostgreSQL / MySQL / SQLite</p></div>
+    </div>
+  </section>
+
+  <div class="connector"><span>wire protocols · external services</span></div>
+
+  <section class="layer accent-5">
+    <div class="layer-head"><b>Wire &amp; infrastructure</b> · peers and backends</div>
+    <div class="grid grid-3">
+      <div class="card"><h3>Go go-micro v5</h3><p>cross-language peer for the core and plugin interop matrices</p></div>
+      <div class="card"><h3>HTTP / H2C / gRPC</h3><p>HTTP/1.1 unary · raw H2C · <code>h2c-framed</code> · tonic gRPC</p></div>
+      <div class="card"><h3>Discovery backends</h3><p>mDNS · etcd · Consul · NATS broadcast registry</p></div>
+      <div class="card"><h3>Messaging backends</h3><p>HTTP · NATS · Redis · Rabbit MQ · Kafka</p></div>
+      <div class="card"><h3>State backends</h3><p>memory · file · SQL (PostgreSQL / MySQL / SQLite)</p></div>
+      <div class="card"><h3>Auth &amp; telemetry</h3><p>noop · HS256 / RS256 JWT · tracing · OTLP/gRPC</p></div>
+    </div>
+  </section>
+
+  <div class="wire">
+    <strong>Wire contract</strong>
+    <span><code>Micro-*</code> headers</span>
+    <span>JSON error envelope <code>{id, code, detail, status}</code></span>
+    <span>registry JSON records</span>
+    <span>mDNS TXT <code>JSON → zlib → hex</code></span>
+    <span>TLS · ALPN · mTLS</span>
+  </div>
+
+  <p class="note">Built-ins need no external process: mdns / memory registry, http / memory transport and broker, memory / file store and cache. External drivers are selected by Cargo feature and installed through <code>cmd</code> factories after <code>register_plugins()</code>.</p>
+</div>
+</body>
+</html>
