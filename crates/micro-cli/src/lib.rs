@@ -2,9 +2,9 @@
 //!
 //! The `micro` binary is a thin wrapper around this library. Applications can
 //! call [`generate`] to produce bindings and service scaffolds, [`scaffold`] to
-//! apply the default or a custom project template, [`describe`] to inspect
-//! registry records, and [`runtime`] to call services through the normal
-//! rust-micro client.
+//! apply the default or a custom project template, [`skill`] to install the
+//! Agent Skill, [`describe`] to inspect registry records, and [`runtime`] to
+//! call services through the normal rust-micro client.
 
 pub use micro_build;
 pub use micro_core;
@@ -16,6 +16,7 @@ pub mod describe;
 pub mod generate;
 pub mod runtime;
 pub mod scaffold;
+pub mod skill;
 
 /// Default command-line usage text.
 pub const USAGE: &str = "\
@@ -37,6 +38,8 @@ COMMANDS:
     generate <proto>... [--include <dir>]... [--out-dir <dir>] [--service-dir <dir>] [--json]
                              Generate Rust bindings and editable service scaffolds from .proto files
     new <name> [--dir <dir>] Scaffold a new service
+    skill install [--dir <dir>] [--force]
+                             Install or refresh the rust-micro Agent Skill
     help                     Show this message
 
 OPTIONS (global, also via MICRO_* env vars):

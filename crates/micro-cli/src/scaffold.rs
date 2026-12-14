@@ -112,6 +112,10 @@ async fn main() -> Result<()> {
                 path: PathBuf::from("AGENTS.md"),
                 contents: agents,
             },
+            File {
+                path: PathBuf::from(crate::skill::PATH),
+                contents: crate::skill::CONTENTS.to_owned(),
+            },
         ])
     }
 }
@@ -303,6 +307,20 @@ mod tests {
         assert!(agents.contains("`greeter`"));
         assert!(agents.contains("#[rust_micro::service(name = \"greeter\")]"));
         assert!(agents.contains("cargo test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn default_template_writes_agent_skill() -> Result<()> {
+        let dir = std::env::temp_dir().join(micro_core::util::unique_id("rust-micro-skill-new"));
+        let options = Options::new("greeter").with_dir(&dir);
+        let written = run_default(&options)?;
+        let path = dir.join(crate::skill::PATH);
+        assert!(written.iter().any(|item| item == &path));
+        let contents =
+            std::fs::read_to_string(&path).map_err(|err| io_error("read", &path, err))?;
+        assert_eq!(contents, crate::skill::CONTENTS);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

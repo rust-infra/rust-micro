@@ -316,7 +316,7 @@ async fn main() -> Result<()> {
 4. **Milestone 4 — `web`、`api` 网关与 `micro-cli` 工具**
    - `web::Service` 托管 `axum::Router` / WebSocket 并注册服务；TTL 续约循环的可靠性增强列入 v0.2。
    - 完成 `api` 网关核心（路径到服务名的动态解析 + `rpc` / `proxy` / `event` / `api` 四种转发模式）。
-   - 完成 `crates/micro-cli`（`micro services`、`micro describe`、`micro generate`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架），并暴露可复用 library API 供业务自定义 CLI/脚手架使用。
+   - 完成 `crates/micro-cli`（`micro services`、`micro describe`、`micro generate`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架、`micro skill install`），并暴露可复用 library API 供业务自定义 CLI/脚手架使用。
 5. **Milestone 5 — 外部基础设施插件全家桶与 Docker 联调套件**
    - 在 `crates/micro-plugins` 中实现 `grpc`、`etcd`、`consul`、`nats`、`redis`、`rabbitmq`、`kafka`、`sqlx` (Postgres/MySQL/SQLite) 驱动并接入 `cmd` 插件工厂。
    - 编写 `docker-compose.yml` 与跨中间件 Go <-> Rust 联调集成测试，输出完整的架构说明文档 `docs/ARCHITECTURE.md` 与示例工程 `examples/`。

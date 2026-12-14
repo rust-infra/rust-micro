@@ -4,6 +4,10 @@ Short, copy-paste-oriented guides for users and coding agents. Each recipe
 states when to use it, the smallest working code, the command to verify it, and
 the mistakes agents make most often.
 
+The same guidance ships as an Agent Skill: `micro new` writes it into new
+projects, and `micro skill install` adds it to existing ones. The canonical
+copy lives at [`skills/rust-micro/SKILL.md`](../../skills/rust-micro/SKILL.md).
+
 | Task | Recipe |
 | --- | --- |
 | Add a unary endpoint | [unary.md](unary.md) |

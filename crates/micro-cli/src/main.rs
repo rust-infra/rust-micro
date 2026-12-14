@@ -4,7 +4,7 @@
 
 use std::process::ExitCode;
 
-use micro_cli::{Error, Result, USAGE, describe, generate, runtime, scaffold};
+use micro_cli::{Error, Result, USAGE, describe, generate, runtime, scaffold, skill};
 use tokio::io::AsyncBufReadExt as _;
 
 fn main() -> ExitCode {
@@ -61,6 +61,7 @@ async fn run(arguments: &[String]) -> Result<()> {
         "health" => health_command(arguments).await,
         "generate" => generate_command(arguments),
         "new" => new_command(arguments),
+        "skill" => skill_command(arguments),
         other => Err(Error::bad_request(
             "go.micro.cli",
             format!("unknown command {other}; run `micro help`"),
@@ -207,6 +208,34 @@ fn new_command(arguments: &[String]) -> Result<()> {
     let options = scaffold::options_from_args(arguments)?;
     scaffold::run_default(&options)?;
     println!("created {}", options.dir.display());
+    Ok(())
+}
+
+fn skill_command(arguments: &[String]) -> Result<()> {
+    if arguments.len() == 1 || wants_help(arguments) {
+        println!("{}", skill::USAGE);
+        return Ok(());
+    }
+    if arguments
+        .get(1)
+        .is_none_or(|argument| argument.as_str() != "install")
+    {
+        return Err(Error::bad_request(
+            "go.micro.cli",
+            "unknown skill subcommand; run `micro skill --help`",
+        ));
+    }
+    let options = skill::options_from_args(&arguments[1..])?;
+    let installed = skill::install(&options)?;
+    println!(
+        "{} {}",
+        if installed.written {
+            "installed"
+        } else {
+            "up to date"
+        },
+        installed.path.display()
+    );
     Ok(())
 }
 

@@ -88,7 +88,15 @@ fn main() -> micro_cli::Result<()> {
 ```
 
 If you are using Codex, Claude Code, or another coding agent, start with the
-task recipes: [`docs/recipes/README.md`](docs/recipes/README.md).
+task recipes: [`docs/recipes/README.md`](docs/recipes/README.md). New projects
+scaffolded with `micro new` also include an Agent Skill at
+`.claude/skills/rust-micro/SKILL.md`. Install or refresh it in an existing
+project with:
+
+```bash
+micro skill install            # current project
+micro skill install --dir ~    # all projects (~/.claude/skills)
+```
 
 The facade exposes feature flags for `jwt`, `otel`, `grpc`, `etcd`, `consul`,
 `nats`, `redis`, `rabbitmq`, `kafka`, and `sql`. Applications using a feature-gated

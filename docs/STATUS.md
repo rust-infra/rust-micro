@@ -141,15 +141,17 @@ registry semantics, service groups, and the full Go/Rust matrix.
   envelope (`service`, `endpoint`, `body`/`error`) with JSON input validation,
   not a renamed `/rpc` call.
 * `micro` CLI: `services`, `describe`, `generate`, `call`, `stream`, `health`,
-  `plugins`, `new`, `help`.
-  `micro-cli` is both a library and a binary; `generate`, `scaffold`,
+  `plugins`, `new`, `skill install`, `help`.
+  `micro-cli` is both a library and a binary; `generate`, `scaffold`, `skill`,
   `describe`, and `runtime` are reusable by custom business tooling.
   `micro generate` wraps `micro-build` for `.proto` files, defaults to
   `src/generated` plus `src/services` implementation scaffolds, and emits
   relative includes plus an optional JSON descriptor. Existing service files
   are never overwritten.
   `micro new` scaffolds a `#[service]` project using `service_builder()` and
-  writes an `AGENTS.md` guide for coding agents.
+  writes `.claude/skills/rust-micro/SKILL.md` and an `AGENTS.md` guide for
+  coding agents. `micro skill install [--dir <dir>] [--force]` adds the same
+  skill to existing projects; `--dir ~` installs it for all projects.
   Global flags accept both `--flag=value` and `--flag value`.
 
 ## M5 — external drivers
