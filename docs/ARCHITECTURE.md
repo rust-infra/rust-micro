@@ -10,7 +10,7 @@
 - **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
 - **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
 - **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` (library plus thin `micro` binary).
-- **D7 — Context & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro) + native 4 wrapper types + `tower::Layer` bridge.
+- **D7 — Context, Routing & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro), optional `server::Router` for unary and subscriber dispatch, native 4 wrapper types, and a `tower::Layer` bridge.
 - **D8 — Web & API Gateway**: `web::Service` mounts `axum::Router` / `tower` HTTP services; `api` implements `rpc`, `proxy`, `event`, and `api` gateway handlers.
 - **D9 — Verification Harness**: `tests/go-interop` covers its documented Go/Rust paths; `docker-compose.yml` runs the external plugin matrix. Harness adapters and boundaries are documented.
 - **D10 — Toolchain & Dependencies**: Stable Rust, Edition 2024, and pure-Rust async libraries where practical.
@@ -48,7 +48,18 @@
 }
 ```
 
-### 2.4 mDNS Registry Wire Encoding
+### 2.4 Server Router Extension
+
+`server::Server::with_router` and `Service::builder().router(...)` can replace
+the default unary handler lookup and subscriber callback dispatch. Unary routes
+receive a `RouterRequest` containing the request `Context`, endpoint, and raw
+body, and return raw response bytes or a structured error. Subscriber routes
+receive a `RouterMessage`; calling `dispatch()` invokes the handler registered
+through `Service::subscribe`, while omitting it lets a custom router consume or
+replace the message. Bidirectional streams keep their separate
+`StreamHandler` dispatch path.
+
+### 2.5 mDNS Registry Wire Encoding
 `go-micro` encodes `mdnsTxt { service, version, endpoints, metadata }` as:
 1. JSON serialization
 2. `zlib` compression
@@ -59,7 +70,7 @@ PTR names use go-micro's `<service>.<domain>` shape, not the DNS-SD
 `_<service>._tcp.<domain>` convention.
 `ListServices` returns unique service names, matching go-micro's mDNS registry.
 
-### 2.5 JWT Auth
+### 2.6 JWT Auth
 
 `JwtAuth::rs256` matches Go Micro's JWT plugin: RS256 signatures over
 base64-encoded PEM keys, with claims `type`, `scopes`, `metadata`, `sub`, `iss`,
@@ -67,14 +78,14 @@ and `exp`. Issuer values are returned to the caller but not enforced during
 verification, matching `jwt.Library`'s default validation. HS256 remains
 available through `JwtAuth::new` for Rust-only deployments.
 
-### 2.6 Events JSON
+### 2.7 Events JSON
 
 An events `Event` serializes with Go's field names:
 `ID`, `Topic`, `Timestamp`, `Metadata`, and `Payload`. `Payload` is base64 in
 JSON, and `Timestamp` is RFC3339. Deserialization also accepts the previous
 lowercase Rust field names and integer timestamps.
 
-### 2.7 File Store JSON
+### 2.8 File Store JSON
 
 Each file-store record uses Go's record shape: `Key`, `Value` (base64),
 `Metadata`, and `ExpiresAt` (RFC3339; Go's zero time means no expiry). The

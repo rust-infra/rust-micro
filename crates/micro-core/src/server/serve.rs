@@ -13,17 +13,23 @@ use crate::{
     transport::{Message as Frame, Socket},
 };
 
-use super::{Handler, Options, Stream, StreamHandler};
+use super::{Handler, HandlerFunc, Options, Router, RouterRequest, Stream, StreamHandler, wrapper};
+
+#[derive(Clone)]
+pub(super) struct Routes {
+    pub(super) handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
+    pub(super) stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
+    pub(super) router: Option<Arc<dyn Router>>,
+}
 
 #[tracing::instrument(
     name = "rpc.server.socket",
-    skip(socket, handlers, stream_handlers, options, trace),
+    skip(socket, routes, options, trace),
     fields(micro.service = %options.name, micro.node = %options.id)
 )]
 pub(super) async fn serve_socket(
     mut socket: Box<dyn Socket>,
-    handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
-    stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
+    routes: Routes,
     service: String,
     options: Arc<Options>,
     cancel: CancellationToken,
@@ -50,14 +56,22 @@ pub(super) async fn serve_socket(
         };
 
         if request_header(&frame, "Micro-Stream").is_some() {
-            serve_stream(socket, stream_handlers, service, frame, local, remote).await;
+            serve_stream(
+                socket,
+                Arc::clone(&routes.stream_handlers),
+                service,
+                frame,
+                local,
+                remote,
+            )
+            .await;
             return;
         }
 
         let close_after = request_header(&frame, "Connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
         let mut response = dispatch(
-            &handlers,
+            &routes,
             &service,
             &options,
             frame,
@@ -193,7 +207,7 @@ fn context_from_frame(
 
 #[tracing::instrument(
     name = "rpc.server.dispatch",
-    skip(handlers, options, frame, local, remote, trace_store),
+    skip(routes, options, frame, local, remote, trace_store),
     fields(
         micro.service = %service,
         micro.endpoint = %request_header(&frame, "Micro-Endpoint")
@@ -204,7 +218,7 @@ fn context_from_frame(
     )
 )]
 async fn dispatch(
-    handlers: &RwLock<BTreeMap<String, Arc<dyn Handler>>>,
+    routes: &Routes,
     service: &str,
     options: &Options,
     frame: Frame,
@@ -220,11 +234,11 @@ async fn dispatch(
         .unwrap_or_default()
         .to_owned();
 
-    let handler = handlers.read().get(&endpoint).cloned();
-    let Some(handler) = handler else {
+    let handler = routes.handlers.read().get(&endpoint).cloned();
+    if routes.router.is_none() && handler.is_none() {
         let err = Error::not_found("go.micro.server", format!("endpoint {endpoint} not found"));
         return error_frame(&request_id, &endpoint, err);
-    };
+    }
 
     let mut ctx = context_from_frame(&frame, &request_id, local, remote);
     let trace = crate::trace::TraceStart::inbound(
@@ -251,6 +265,33 @@ async fn dispatch(
         let _ = span.set_parent(parent);
     }
 
+    let handler = if let Some(router) = &routes.router {
+        let endpoint_for_router = endpoint.clone();
+        let router = Arc::clone(router);
+        let handler: Arc<dyn Handler> =
+            Arc::new(HandlerFunc::new(endpoint.clone(), move |context, body| {
+                let router = Arc::clone(&router);
+                let endpoint = endpoint_for_router.clone();
+                async move {
+                    router
+                        .serve_request(RouterRequest {
+                            context,
+                            endpoint,
+                            body,
+                        })
+                        .await
+                }
+            }));
+        wrapper::apply(handler, &options.wrappers)
+    } else if let Some(handler) = handler {
+        handler
+    } else {
+        return error_frame(
+            &request_id,
+            &endpoint,
+            Error::not_found("go.micro.server", format!("endpoint {endpoint} not found")),
+        );
+    };
     let result = {
         use tracing::Instrument as _;
         handler
@@ -292,7 +333,6 @@ async fn dispatch(
         }
     }
 
-    let _ = options;
     response
 }
 

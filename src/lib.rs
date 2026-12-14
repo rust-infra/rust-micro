@@ -102,7 +102,10 @@ pub mod prelude {
         broker::{Broker, Message as BrokerMessage},
         client::Client,
         registry::{Registry, Service as ServiceRecord},
-        server::{Handler, HandlerFunc, Server, Stream as ServerStream, StreamHandler},
+        server::{
+            Handler, HandlerFunc, Router, RouterMessage, RouterRequest, Server,
+            Stream as ServerStream, StreamHandler,
+        },
         service::Service,
         transport::Transport,
     };

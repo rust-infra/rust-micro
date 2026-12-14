@@ -37,19 +37,22 @@ pub use wrapper::{HandlerWrapper, WrappedHandler};
 mod handler;
 mod options;
 mod registration;
+mod router;
 mod serve;
 mod stream;
 
 pub use handler::{EOS, Handler, HandlerFunc, HandlerFuture};
 pub use options::{Options, RegisterCheck};
+pub use router::{Router, RouterMessage, RouterRequest};
 pub use serve::{frame_for, json_response};
 
-use serve::serve_socket;
+use serve::{Routes, serve_socket};
 pub use stream::{Stream, StreamHandler};
 
 /// RPC server.
 pub struct Server {
     options: Arc<Options>,
+    router: Option<Arc<dyn Router>>,
     handlers: Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
     stream_handlers: Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
     subscriber_endpoints: Arc<RwLock<BTreeMap<String, registry::Endpoint>>>,
@@ -89,6 +92,7 @@ impl Server {
         let debug_log = Arc::clone(&options.debug_log);
         Self {
             options: Arc::new(options),
+            router: None,
             handlers: Arc::new(RwLock::new(BTreeMap::new())),
             stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
             subscriber_endpoints: Arc::new(RwLock::new(BTreeMap::new())),
@@ -110,6 +114,20 @@ impl Server {
     #[must_use]
     pub fn options(&self) -> &Options {
         &self.options
+    }
+
+    /// Replaces unary and subscriber dispatch with `router`.
+    ///
+    /// Configure the router before sharing or starting the server. Streaming
+    /// requests continue to use [`Server::handle_stream`].
+    #[must_use]
+    pub fn with_router(mut self, router: Arc<dyn Router>) -> Self {
+        self.router = Some(router);
+        self
+    }
+
+    pub(crate) fn router(&self) -> Option<&Arc<dyn Router>> {
+        self.router.as_ref()
     }
 
     pub(crate) fn trace_store(&self) -> &Arc<dyn TraceStore> {
@@ -299,8 +317,11 @@ impl Server {
         tracing::info!(address = %addr, bound = %bound, "server listening");
 
         let cancel = self.cancel.lock().clone();
-        let handlers = Arc::clone(&self.handlers);
-        let stream_handlers = Arc::clone(&self.stream_handlers);
+        let routes = Routes {
+            handlers: Arc::clone(&self.handlers),
+            stream_handlers: Arc::clone(&self.stream_handlers),
+            router: self.router.clone(),
+        };
         let name = self.options.name.clone();
         let options = Arc::clone(&self.options);
         let trace = Arc::clone(&self.trace);
@@ -318,8 +339,7 @@ impl Server {
                         accepted = listener.accept() => {
                             match accepted {
                                 Ok(socket) => {
-                                    let handlers = Arc::clone(&handlers);
-                                    let stream_handlers = Arc::clone(&stream_handlers);
+                                    let routes = routes.clone();
                                     let name = name.clone();
                                     let options = Arc::clone(&options);
                                     let token = cancel.clone();
@@ -327,8 +347,7 @@ impl Server {
                                     tasks.spawn(async move {
                                         serve_socket(
                                             socket,
-                                            handlers,
-                                            stream_handlers,
+                                            routes,
                                             name,
                                             options,
                                             token,
@@ -459,6 +478,28 @@ mod tests {
         (server, registry, transport)
     }
 
+    struct EchoRouter {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Router for EchoRouter {
+        async fn serve_request(&self, request: RouterRequest) -> Result<Bytes> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Bytes::from(format!(
+                "routed:{}:{}:{}",
+                request.context.id(),
+                request.endpoint,
+                String::from_utf8_lossy(&request.body)
+            )))
+        }
+
+        async fn process_message(&self, message: RouterMessage) -> Result<()> {
+            message.dispatch().await;
+            Ok(())
+        }
+    }
+
     struct EmptyStream;
 
     #[async_trait]
@@ -550,6 +591,62 @@ mod tests {
         assert_eq!(response.header_get("Micro-Method"), Some("Echo.Call"));
         assert_eq!(response.header_get("X-Micro-Method"), Some("Echo.Call"));
         assert!(response.header_get("Micro-Error").is_none());
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn custom_router_replaces_unary_dispatch_and_keeps_handler_wrappers() {
+        let transport = Arc::new(MemoryTransport::new());
+        let router = Arc::new(EchoRouter {
+            calls: AtomicUsize::new(0),
+        });
+        let wrapper: HandlerWrapper = Arc::new(|handler| {
+            let endpoint = handler.endpoint().to_owned();
+            Arc::new(HandlerFunc::new(endpoint, move |context, body| {
+                let handler = Arc::clone(&handler);
+                async move {
+                    let body = handler.handle(context, body).await?;
+                    Ok(Bytes::from(format!(
+                        "wrapped:{}",
+                        String::from_utf8_lossy(&body)
+                    )))
+                }
+            }))
+        });
+        let server = Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::new(MemoryRegistry::new()),
+            wrappers: vec![wrapper],
+            ..Options::new("custom-router")
+        })
+        .with_router(Arc::clone(&router) as Arc<dyn Router>);
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Router.Call",
+                |_context, _body| async move { Ok(Bytes::from_static(b"default")) },
+            )))
+            .expect("register fallback handler");
+        server.start().await.expect("start");
+
+        let mut socket = transport
+            .dial(&server.address().expect("bound"))
+            .await
+            .expect("dial");
+        let mut request = Frame::default();
+        request.header_set("Micro-Id", "router-request");
+        request.header_set("Micro-Endpoint", "Router.Call");
+        request.body = Bytes::from_static(b"hello");
+        socket.send(request).await.expect("send");
+
+        let response = socket.recv().await.expect("receive");
+        assert_eq!(
+            response.body,
+            Bytes::from_static(b"wrapped:routed:router-request:Router.Call:hello")
+        );
+        assert_eq!(router.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(response.header_get("Micro-Method"), Some("Router.Call"));
 
         server.stop().await.expect("stop");
     }

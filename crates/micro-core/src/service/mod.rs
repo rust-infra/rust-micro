@@ -39,7 +39,8 @@ use crate::{
     registry::Registry,
     selector::{RandomSelector, Selector},
     server::{
-        Handler, HandlerWrapper, Options as ServerOptions, RegisterCheck, Server, StreamHandler,
+        Handler, HandlerWrapper, Options as ServerOptions, RegisterCheck, Router, RouterMessage,
+        Server, StreamHandler,
     },
     trace::TraceStore,
     transport::Transport,
@@ -313,6 +314,25 @@ impl Service {
             .broker
             .as_ref()
             .ok_or_else(|| Error::bad_request("go.micro.service", "service has no broker"))?;
+        let handler = if let Some(router) = self.server.router().cloned() {
+            let fallback = handler;
+            let subscriber = topic.to_owned();
+            crate::broker::handler(move |event| {
+                let router = Arc::clone(&router);
+                let fallback = Arc::clone(&fallback);
+                let subscriber = subscriber.clone();
+                async move {
+                    if let Err(error) = router
+                        .process_message(RouterMessage::new(subscriber, event, fallback))
+                        .await
+                    {
+                        tracing::warn!(error = %error, "router failed to process broker message");
+                    }
+                }
+            })
+        } else {
+            handler
+        };
         let subscriber = broker.subscribe(topic, handler).await?;
         self.server.advertise_subscriber(topic);
         Ok(subscriber)
@@ -521,6 +541,7 @@ pub struct Builder {
     call_wrappers: Vec<CallWrapper>,
     stream_wrappers: Vec<StreamWrapper>,
     subscriber_wrappers: Vec<SubscriberWrapper>,
+    router: Option<Arc<dyn Router>>,
     register_ttl: Option<Duration>,
     register_interval: Option<Duration>,
     register_check: Option<RegisterCheck>,
@@ -549,6 +570,7 @@ impl Default for Builder {
             call_wrappers: Vec::new(),
             stream_wrappers: Vec::new(),
             subscriber_wrappers: Vec::new(),
+            router: None,
             register_ttl: None,
             register_interval: None,
             register_check: None,
@@ -734,6 +756,13 @@ impl Builder {
         self
     }
 
+    /// Replaces the server's default unary and subscriber dispatch paths.
+    #[must_use]
+    pub fn router(mut self, router: Arc<dyn Router>) -> Self {
+        self.router = Some(router);
+        self
+    }
+
     /// Builds the service.
     ///
     /// # Errors
@@ -803,7 +832,7 @@ impl Builder {
             .debug_log
             .unwrap_or_else(crate::debug_log::global_store);
 
-        let server = Arc::new(Server::new(ServerOptions {
+        let server = Server::new(ServerOptions {
             name: name.clone(),
             version: version.clone(),
             id: id.clone(),
@@ -821,7 +850,12 @@ impl Builder {
             register_check: self.register_check,
             trace: Arc::clone(&trace),
             debug_log: Arc::clone(&debug_log),
-        }));
+        });
+        let server = Arc::new(if let Some(router) = self.router {
+            server.with_router(router)
+        } else {
+            server
+        });
         crate::debug::register(&server);
 
         for handler in self.handlers {
@@ -863,7 +897,10 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use async_trait::async_trait;
+    use parking_lot::Mutex;
 
     use super::*;
     use crate::{
@@ -1445,6 +1482,73 @@ mod tests {
         assert_eq!(
             endpoint.metadata.get("subscriber").map(String::as_str),
             Some("true")
+        );
+        subscriber.unsubscribe().await.expect("unsubscribe");
+    }
+
+    #[tokio::test]
+    async fn custom_router_receives_subscriber_messages_and_can_dispatch_them() {
+        struct MessageRouter {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Router for MessageRouter {
+            async fn serve_request(&self, _request: crate::server::RouterRequest) -> Result<Bytes> {
+                Ok(Bytes::new())
+            }
+
+            async fn process_message(&self, message: RouterMessage) -> Result<()> {
+                assert_eq!(message.subscriber(), "events");
+                assert_eq!(message.event().topic, "events");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                message.dispatch().await;
+                Ok(())
+            }
+        }
+
+        let broker: Arc<dyn Broker> = Arc::new(MemoryBroker::new());
+        let router = Arc::new(MessageRouter {
+            calls: AtomicUsize::new(0),
+        });
+        let received = Arc::new(Mutex::new(None));
+        let received_by_handler = Arc::clone(&received);
+        let service = Service::builder()
+            .name("router-subscriber")
+            .registry(Arc::new(MemoryRegistry::new()))
+            .transport(Arc::new(MemoryTransport::new()))
+            .broker(Arc::clone(&broker))
+            .router(Arc::clone(&router) as Arc<dyn Router>)
+            .build()
+            .expect("service");
+        let subscriber = service
+            .subscribe(
+                "events",
+                crate::broker::handler(move |event| {
+                    let received = Arc::clone(&received_by_handler);
+                    async move {
+                        *received.lock() = Some(event.message.body);
+                    }
+                }),
+            )
+            .await
+            .expect("subscribe");
+        broker
+            .publish(
+                "events",
+                crate::broker::Message {
+                    body: Bytes::from_static(b"routed"),
+                    ..crate::broker::Message::default()
+                },
+            )
+            .await
+            .expect("publish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(router.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            received.lock().as_ref().map(Bytes::as_ref),
+            Some(b"routed".as_slice())
         );
         subscriber.unsubscribe().await.expect("unsubscribe");
     }
