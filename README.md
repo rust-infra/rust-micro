@@ -169,6 +169,8 @@ and sets `offline = true`.
   protocol contract, and style rules.
 * [`docs/ARCHITECTURE.html`](docs/ARCHITECTURE.html) — the architecture diagram
   as a standalone HTML page.
+* [`docs/ARCHITECTURE.png`](docs/ARCHITECTURE.png) — a rendered PNG of the
+  architecture diagram.
 * [`docs/CODE_STYLE.md`](docs/CODE_STYLE.md) — Rust style, lints, and the
   `tracing` observability standard.
 * [`docs/STATUS.md`](docs/STATUS.md) — what is implemented, what is blocked, and
