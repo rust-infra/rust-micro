@@ -3,7 +3,7 @@
 //! Messages use go-micro's JSON codec shape (`header` plus base64 `body`), so a
 //! Go service using the NATS broker can exchange events with this driver.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
@@ -15,6 +15,8 @@ use tokio::{sync::Mutex, task::JoinHandle};
 
 pub use crate::nats_registry::NatsRegistry;
 pub use crate::nats_transport::NatsTransport;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// NATS broker.
 pub struct NatsBroker {
@@ -81,6 +83,36 @@ fn message_event(message: &async_nats::Message) -> std::result::Result<Event, St
         message: crate::wire::try_decode(&message.payload)?,
         timestamp: micro_core::util::unix_seconds(),
     })
+}
+
+async fn synchronize(client: &async_nats::Client) -> Result<()> {
+    let inbox = client.new_inbox();
+    let mut subscriber = client
+        .subscribe(inbox.clone())
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+    client
+        .publish(inbox, bytes::Bytes::new())
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+    client
+        .flush()
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, subscriber.next()).await {
+        Ok(Some(_)) => {
+            let _ = subscriber.unsubscribe().await;
+            Ok(())
+        }
+        Ok(None) => Err(Error::service_unavailable(
+            "go.micro.broker.nats",
+            "handshake subscription closed",
+        )),
+        Err(_) => Err(Error::timeout(
+            "go.micro.broker.nats",
+            "NATS handshake timed out",
+        )),
+    }
 }
 
 struct NatsSubscriber {
@@ -156,10 +188,7 @@ impl Broker for NatsBroker {
             None => client.subscribe(topic.to_owned()).await,
         }
         .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-        client
-            .flush()
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        synchronize(&client).await?;
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
                 while let Some(message) = subscriber.next().await {
