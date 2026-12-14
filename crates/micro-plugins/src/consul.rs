@@ -4,7 +4,7 @@
 //! `go-micro`'s Consul plugin, so Go and Rust nodes read each other's records.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write as _,
     sync::Arc,
     time::Duration,
@@ -14,10 +14,16 @@ use async_trait::async_trait;
 use flate2::{Compression, write::ZlibEncoder};
 use micro_core::{
     errors::{Error, Result},
-    registry::{Endpoint, Event, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher},
+    registry::{
+        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+    },
+    util::{unique_id, unix_seconds},
 };
 use serde::Deserialize;
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{Mutex, mpsc, watch},
+    time::Instant,
+};
 
 fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -419,16 +425,27 @@ impl Registry for ConsulRegistry {
         err
     )]
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
+        let registry = Arc::new(Self {
+            base: self.base.clone(),
+            client: self.client.clone(),
+            hashes: Mutex::new(BTreeMap::new()),
+        });
+        let all_updates = if opts.service.is_empty() {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            tokio::spawn(run_consul_watch_all(Arc::clone(&registry), sender));
+            Some(receiver)
+        } else {
+            None
+        };
         Ok(Box::new(ConsulWatcher {
-            registry: Arc::new(Self {
-                base: self.base.clone(),
-                client: self.client.clone(),
-                hashes: Mutex::new(BTreeMap::new()),
-            }),
+            registry,
             service: opts.service,
             index: Mutex::new(None),
             last: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(VecDeque::new()),
+            all_updates,
+            all_state: ConsulWatchAllState::default(),
+            stopped: false,
         }))
     }
 
@@ -439,9 +456,23 @@ impl Registry for ConsulRegistry {
 
 impl ConsulRegistry {
     async fn catalog_services(&self) -> Result<BTreeMap<String, Vec<String>>> {
-        let response = self
+        self.catalog_services_with_index(None)
+            .await
+            .map(|(services, _)| services)
+    }
+
+    async fn catalog_services_with_index(
+        &self,
+        index: Option<u64>,
+    ) -> Result<(BTreeMap<String, Vec<String>>, u64)> {
+        let mut request = self
             .client
-            .get(format!("{}/v1/catalog/services", self.base))
+            .get(format!("{}/v1/catalog/services", self.base));
+        if let Some(index) = index {
+            request = request.query(&[("index", index.to_string()), ("wait", "30s".to_owned())]);
+        }
+        let response = request
+            .timeout(Duration::from_secs(35))
             .send()
             .await
             .map_err(|err| {
@@ -453,21 +484,16 @@ impl ConsulRegistry {
                 format!("list returned {}", response.status()),
             ));
         }
-        response
-            .json()
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.registry.consul", err.to_string()))
-    }
-
-    async fn full_services(&self) -> Result<Vec<Service>> {
-        let names = self.catalog_services().await?;
-        let mut services = Vec::new();
-        for name in names.keys() {
-            if let Ok(versions) = self.get_services(name).await {
-                services.extend(versions);
-            }
-        }
-        Ok(services)
+        let next_index = response
+            .headers()
+            .get("x-consul-index")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| index.unwrap_or_default());
+        let services = response.json().await.map_err(|err| {
+            Error::service_unavailable("go.micro.registry.consul", err.to_string())
+        })?;
+        Ok((services, next_index))
     }
 }
 
@@ -477,42 +503,288 @@ struct ConsulWatcher {
     index: Mutex<Option<u64>>,
     last: Mutex<BTreeMap<String, Service>>,
     pending: Mutex<VecDeque<Event>>,
+    all_updates: Option<mpsc::UnboundedReceiver<WatchAllUpdate>>,
+    all_state: ConsulWatchAllState,
+    stopped: bool,
+}
+
+enum WatchAllUpdate {
+    CatalogAdded {
+        name: String,
+        generation: u64,
+    },
+    CatalogRemoved {
+        name: String,
+        generation: u64,
+    },
+    Services {
+        name: String,
+        generation: u64,
+        services: Vec<Service>,
+    },
+    Error(Error),
+}
+
+#[derive(Default)]
+struct ConsulWatchAllState {
+    active: BTreeMap<String, u64>,
+    last: BTreeMap<String, BTreeMap<String, Service>>,
+}
+
+impl ConsulWatchAllState {
+    fn apply(&mut self, update: WatchAllUpdate) -> Vec<Event> {
+        match update {
+            WatchAllUpdate::CatalogAdded { name, generation } => {
+                self.active.insert(name.clone(), generation);
+                vec![consul_event(
+                    EventType::Create,
+                    Service {
+                        name,
+                        ..Service::default()
+                    },
+                )]
+            }
+            WatchAllUpdate::CatalogRemoved { name, generation } => {
+                if self.active.get(&name) != Some(&generation) {
+                    return Vec::new();
+                }
+                self.active.remove(&name);
+                let previous = self.last.remove(&name).unwrap_or_default();
+                let (mut events, _) =
+                    crate::registry_watch::diff_services("consul", &previous, Vec::new());
+                events.push(consul_event(
+                    EventType::Delete,
+                    Service {
+                        name,
+                        ..Service::default()
+                    },
+                ));
+                events
+            }
+            WatchAllUpdate::Services {
+                name,
+                generation,
+                services,
+            } => {
+                if self.active.get(&name) != Some(&generation) {
+                    return Vec::new();
+                }
+                let previous = self.last.remove(&name).unwrap_or_default();
+                let (events, snapshot) =
+                    crate::registry_watch::diff_services("consul", &previous, services);
+                self.last.insert(name, snapshot);
+                events
+            }
+            WatchAllUpdate::Error(_) => Vec::new(),
+        }
+    }
+}
+
+fn consul_event(kind: EventType, service: Service) -> Event {
+    Event {
+        id: unique_id("consul"),
+        kind,
+        timestamp: unix_seconds(),
+        service: Some(service),
+    }
+}
+
+async fn run_consul_watch_all(
+    registry: Arc<ConsulRegistry>,
+    updates: mpsc::UnboundedSender<WatchAllUpdate>,
+) {
+    let mut catalog_index = None;
+    let mut watchers = BTreeMap::<String, (u64, watch::Sender<bool>)>::new();
+    let mut generation = 0_u64;
+
+    'watch: loop {
+        let query = registry.catalog_services_with_index(catalog_index);
+        let result = tokio::select! {
+            _ = updates.closed() => break,
+            result = query => result,
+        };
+        match result {
+            Ok((catalog, next_index)) => {
+                catalog_index = Some(next_index);
+                let current: BTreeSet<_> = catalog.into_keys().collect();
+                let known: BTreeSet<_> = watchers.keys().cloned().collect();
+
+                for name in current.difference(&known) {
+                    generation = generation.wrapping_add(1);
+                    let current_generation = generation;
+                    if updates
+                        .send(WatchAllUpdate::CatalogAdded {
+                            name: name.clone(),
+                            generation: current_generation,
+                        })
+                        .is_err()
+                    {
+                        break 'watch;
+                    }
+                    let (cancel, cancellation) = watch::channel(false);
+                    tokio::spawn(run_consul_service_watch(
+                        Arc::clone(&registry),
+                        name.clone(),
+                        current_generation,
+                        cancellation,
+                        updates.clone(),
+                    ));
+                    watchers.insert(name.clone(), (current_generation, cancel));
+                }
+
+                for name in known.difference(&current) {
+                    if let Some((current_generation, cancel)) = watchers.remove(name) {
+                        let _ = cancel.send(true);
+                        if updates
+                            .send(WatchAllUpdate::CatalogRemoved {
+                                name: name.clone(),
+                                generation: current_generation,
+                            })
+                            .is_err()
+                        {
+                            break 'watch;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if updates.send(WatchAllUpdate::Error(error)).is_err()
+                    || retry_or_closed(&updates).await
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (_, cancel) in watchers.into_values() {
+        let _ = cancel.send(true);
+    }
+}
+
+async fn run_consul_service_watch(
+    registry: Arc<ConsulRegistry>,
+    name: String,
+    generation: u64,
+    mut cancellation: watch::Receiver<bool>,
+    updates: mpsc::UnboundedSender<WatchAllUpdate>,
+) {
+    let mut index = None;
+    loop {
+        let query = registry.get_health_with_index(&name, index);
+        let result = tokio::select! {
+            _ = updates.closed() => break,
+            _ = service_cancelled(&mut cancellation) => break,
+            result = query => result,
+        };
+        let (services, next_index, retry) = match result {
+            Ok((entries, next_index)) => (
+                group_versions(&name, entries.into_iter().map(|entry| entry.service))
+                    .into_values()
+                    .collect(),
+                next_index,
+                false,
+            ),
+            Err(error) if error.code == 404 => (Vec::new(), index.unwrap_or_default(), true),
+            Err(error) => {
+                if updates.send(WatchAllUpdate::Error(error)).is_err()
+                    || retry_or_cancelled(&updates, &mut cancellation).await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        index = Some(next_index);
+        if updates
+            .send(WatchAllUpdate::Services {
+                name: name.clone(),
+                generation,
+                services,
+            })
+            .is_err()
+        {
+            break;
+        }
+        if retry && retry_or_cancelled(&updates, &mut cancellation).await {
+            break;
+        }
+    }
+}
+
+async fn service_cancelled(cancellation: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn retry_or_closed(updates: &mpsc::UnboundedSender<WatchAllUpdate>) -> bool {
+    tokio::select! {
+        _ = updates.closed() => true,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+    }
+}
+
+async fn retry_or_cancelled(
+    updates: &mpsc::UnboundedSender<WatchAllUpdate>,
+    cancellation: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = updates.closed() => true,
+        _ = service_cancelled(cancellation) => true,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+    }
 }
 
 #[async_trait]
 impl Watcher for ConsulWatcher {
     async fn next(&mut self) -> Result<Option<Event>> {
         loop {
+            if self.stopped {
+                return Ok(None);
+            }
             if let Some(event) = self.pending.lock().await.pop_front() {
                 return Ok(Some(event));
             }
-            let (current, delay) = if self.service.is_empty() {
-                (
-                    self.registry.full_services().await?,
-                    Some(Duration::from_secs(2)),
-                )
-            } else {
-                let index = *self.index.lock().await;
-                let (entries, next_index) = match self
-                    .registry
-                    .get_health_with_index(&self.service, index)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(err) if err.code == 404 => (Vec::new(), index.unwrap_or_default()),
-                    Err(err) => return Err(err),
+            if self.service.is_empty() {
+                let update = match self.all_updates.as_mut() {
+                    Some(updates) => updates.recv().await,
+                    None => return Ok(None),
                 };
-                *self.index.lock().await = Some(next_index);
-                (
-                    group_versions(
-                        &self.service,
-                        entries.into_iter().map(|entry| entry.service),
-                    )
-                    .into_values()
-                    .collect(),
-                    None,
-                )
+                match update {
+                    Some(WatchAllUpdate::Error(error)) => return Err(error),
+                    Some(update) => {
+                        self.pending
+                            .lock()
+                            .await
+                            .extend(self.all_state.apply(update));
+                    }
+                    None => return Ok(None),
+                }
+                continue;
+            }
+            let index = *self.index.lock().await;
+            let (entries, next_index) = match self
+                .registry
+                .get_health_with_index(&self.service, index)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) if err.code == 404 => (Vec::new(), index.unwrap_or_default()),
+                Err(err) => return Err(err),
             };
+            *self.index.lock().await = Some(next_index);
+            let current = group_versions(
+                &self.service,
+                entries.into_iter().map(|entry| entry.service),
+            )
+            .into_values()
+            .collect();
             let events = {
                 let mut last = self.last.lock().await;
                 let (events, snapshot) =
@@ -525,14 +797,14 @@ impl Watcher for ConsulWatcher {
             if let Some(event) = pending.pop_front() {
                 return Ok(Some(event));
             }
-            drop(pending);
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
-            }
         }
     }
 
     async fn stop(&mut self) -> Result<()> {
+        self.stopped = true;
+        if let Some(updates) = self.all_updates.as_mut() {
+            updates.close();
+        }
         Ok(())
     }
 }
@@ -806,5 +1078,56 @@ mod tests {
             .with_tls(micro_core::transport::TlsOptions::insecure())
             .expect("TLS client");
         assert_eq!(registry.base(), "https://127.0.0.1:8500");
+    }
+
+    #[test]
+    fn watch_all_tracks_services_and_discards_stale_generations() {
+        let service = |version: &str| Service {
+            name: "greeter".to_owned(),
+            version: version.to_owned(),
+            ..Service::default()
+        };
+        let mut state = ConsulWatchAllState::default();
+        let added = state.apply(WatchAllUpdate::CatalogAdded {
+            name: "greeter".to_owned(),
+            generation: 1,
+        });
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].kind, EventType::Create);
+        assert_eq!(
+            added[0].service.as_ref().map(|value| value.name.as_str()),
+            Some("greeter")
+        );
+
+        let created = state.apply(WatchAllUpdate::Services {
+            name: "greeter".to_owned(),
+            generation: 1,
+            services: vec![service("v1"), service("v2")],
+        });
+        assert_eq!(created.len(), 2);
+        assert!(created.iter().all(|event| event.kind == EventType::Create));
+
+        let removed = state.apply(WatchAllUpdate::CatalogRemoved {
+            name: "greeter".to_owned(),
+            generation: 1,
+        });
+        assert_eq!(removed.len(), 3);
+        assert!(
+            removed[..2]
+                .iter()
+                .all(|event| event.kind == EventType::Delete)
+        );
+        assert_eq!(removed[2].kind, EventType::Delete);
+        assert_eq!(
+            removed[2].service.as_ref().map(|value| value.name.as_str()),
+            Some("greeter")
+        );
+
+        let stale = state.apply(WatchAllUpdate::Services {
+            name: "greeter".to_owned(),
+            generation: 1,
+            services: vec![service("stale")],
+        });
+        assert!(stale.is_empty());
     }
 }

@@ -144,7 +144,7 @@ rust-micro/
    Rust 侧使用 `flate2` (zlib) + `hex` + `mdns-sd` 严格执行相同编解码流水线，确保本机启动即与 Go 服务互相发现；`ListServices` 与 Go 一样按服务名称去重返回。
 3. **Etcd & Consul 存储规范**：
    - **Etcd**：默认路径前缀 `/micro/registry/{service_name_escaped}/{node_id}`，每个 node 写入一条 Go 兼容 JSON 记录，使用 Lease TTL，并在重复注册时复用 lease 与 KeepAliveOnce；未变更的 node 按 Go 的 hash 规则跳过写入。watcher 使用原生 Watch。后台持续续约仍留待 v0.2。
-   - **Consul**：对接 `/v1/agent/service/register` 与 `/v1/health/service/{name}`，将 `version`、序列化后的 `endpoints` 与 `metadata` 按 `go-micro` 标签/Meta 编码规范写入；重复注册按 Go 的 service hash 复用并在 TTL 场景调用 PassTTL，`ListServices` 按 Go 只返回名称，service watcher 使用 `X-Consul-Index` blocking query。
+   - **Consul**：对接 `/v1/agent/service/register` 与 `/v1/health/service/{name}`，将 `version`、序列化后的 `endpoints` 与 `metadata` 按 `go-micro` 标签/Meta 编码规范写入；重复注册按 Go 的 service hash 复用并在 TTL 场景调用 PassTTL，`ListServices` 按 Go 只返回名称，watch-all 用 catalog blocking query 动态维护各服务的 health blocking query。
 
 ### 3.4 内置调试端点 (`Debug.*`)
 每个 `Server` 启动时挂载内置调试处理器：
@@ -227,7 +227,7 @@ async fn main() -> Result<()> {
 | **生命周期** | `service`, `service::Group`, `cmd`, 单一 `micro` binary；feature-gated plugin factories | server connection draining、全面的任务取消与优雅排空 |
 | **RPC 通信** | HTTP/1.1、raw H2C 与 Rust `h2c-framed`；HTTP/gRPC transport TLS（PEM 或自签证书、ALPN、mTLS 身份）；etcd/Consul/NATS/RabbitMQ 驱动 TLS；`HTTPS_PROXY`/`NO_PROXY` 与固定 URL 的 CONNECT 代理；tonic gRPC transport；客户端空闲连接池（100/地址、60s TTL） | `transport(nats)` |
 | **编解码** | JSON、Protobuf、bytes、text 与 Rust length-delimited framing | 增补 codec 组合；Go `net/rpc` jsonrpc/protorpc 明确不适配 |
-| **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul service-level blocking query；random、round-robin selector | `registry(nats)`；Consul watch-all 目录轮询；单版本兼容 API 的多版本化 |
+| **发现与路由** | mDNS、memory、etcd、Consul；多版本 `get_services` 聚合与 watcher 事件；etcd 原生 watch、Consul catalog 与 service-level blocking query；random、round-robin selector | `registry(nats)`；单版本兼容 API 的多版本化 |
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory | `events(file)` |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
 | **安全与可观测** | `NoopAuth`、HS256/RS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring；`otel` feature 提供 W3C `traceparent` 传播与 OTLP/gRPC 导出 | - |

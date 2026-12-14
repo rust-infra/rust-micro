@@ -49,8 +49,9 @@ not blanket go-micro parity:
 - Runtime discovery uses `Registry::get_services` and aggregates nodes from all
   registered versions. The compatibility `Registry::get_service` still returns
   one version; drivers must not mix nodes across versions.
-- etcd watchers use native etcd watch; Consul service watchers use blocking
-  queries with `X-Consul-Index`. Consul watch-all still polls the catalog.
+- etcd watchers use native etcd watch; Consul watch-all uses a catalog blocking
+  query to maintain per-service health blocking queries, all indexed by
+  `X-Consul-Index`.
 
 The Go interoperability gate uses `go-micro.dev/v5` v5.30.1, auto-selects an
 active multicast IPv4 interface, and writes
@@ -162,7 +163,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | :--- | :--- |
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate, mTLS identities; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
 | `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
-| `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, blocking health queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
+| `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, catalog and per-service health blocking queries that keep warning nodes and drop critical ones, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
 | `nats` | JSON broker envelope publish/subscribe with published-subject event topics and shared queue groups, TLS with CA/webpki roots or verification disabled |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
 | `rabbitmq` | `micro` topic exchange, raw body and Go-`%v` AMQP header text, routing-key event/`Micro-Topic` defaults, named and durable queues, ack, reconnect/resubscribe, `amqps` TLS with a trusted CA chain (lapin has no insecure-verification hook) |

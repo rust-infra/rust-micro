@@ -31,10 +31,12 @@ The Go baseline here is `go-micro.dev/v5` v5.2.0 with the pinned plugin modules
 (`v1.0.2`); it is separate from the v5.30.1 core wire matrix. Registry tests
 include a multi-version case: Go and Rust `get_services` must both see every
 version with its own nodes. The single-version compatibility `get_service`
-must select one version and must not mix nodes from another. A watcher case
-verifies Rust emits create events for both versions and a delete event when one
-version is removed; it exercises etcd's native watch and Consul blocking
-queries.
+must select one version and must not mix nodes from another. Watcher cases
+verify Rust emits create events for both versions and a delete event when one
+version is removed; they exercise etcd's native watch and Consul's catalog plus
+per-service blocking queries. The Consul watch-all case also checks catalog
+additions and multi-version health updates without periodic full-catalog
+polling.
 
 The Rust Kafka integration test also creates a two-partition topic and verifies
 that a message produced to partition 1 is delivered by the multi-partition

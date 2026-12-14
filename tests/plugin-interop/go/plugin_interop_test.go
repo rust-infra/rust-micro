@@ -833,6 +833,80 @@ func testRegistryCrossLanguage(t *testing.T, name, address string) {
 			t.Fatalf("expected delete event for v2, got %#v", deleted)
 		}
 	})
+
+	if name == "consul" {
+		t.Run("WatchAll", func(t *testing.T) {
+			serviceName := fmt.Sprintf("watch-all-%s-%d", name, time.Now().UnixNano())
+			process := startHelper(t,
+				"registry-watch",
+				"--registry", name,
+				"--address", address,
+				"--count", "64",
+			)
+			process.line(t, "READY")
+
+			v1 := &registry.Service{
+				Name:    serviceName,
+				Version: "v1",
+				Nodes: []*registry.Node{{
+					Id:      fmt.Sprintf("%s-v1-%d", serviceName, time.Now().UnixNano()),
+					Address: "127.0.0.1:19401",
+				}},
+			}
+			v2 := &registry.Service{
+				Name:    serviceName,
+				Version: "v2",
+				Nodes: []*registry.Node{{
+					Id:      fmt.Sprintf("%s-v2-%d", serviceName, time.Now().UnixNano()),
+					Address: "127.0.0.1:19402",
+				}},
+			}
+			if err := instance.Register(v1, registry.RegisterTTL(30*time.Second)); err != nil {
+				t.Fatalf("go register watch-all v1: %v", err)
+			}
+			t.Cleanup(func() { _ = instance.Deregister(v1) })
+			if err := instance.Register(v2, registry.RegisterTTL(30*time.Second)); err != nil {
+				t.Fatalf("go register watch-all v2: %v", err)
+			}
+			t.Cleanup(func() { _ = instance.Deregister(v2) })
+
+			parseEvent := func() rustRegistryEvent {
+				line := process.line(t, "EVENT:")
+				var event rustRegistryEvent
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "EVENT:")), &event); err != nil {
+					t.Fatalf("decode Rust watch-all event: %v\n%s", err, line)
+				}
+				return event
+			}
+
+			catalogAdded := false
+			created := map[string]bool{}
+			for !catalogAdded || len(created) < 2 {
+				event := parseEvent()
+				if event.Service.Name != serviceName || event.Type != 0 {
+					continue
+				}
+				if event.Service.Version == "" {
+					catalogAdded = true
+					continue
+				}
+				created[event.Service.Version] = true
+			}
+			if !created["v1"] || !created["v2"] {
+				t.Fatalf("Rust watch-all missed service versions: %#v", created)
+			}
+
+			if err := instance.Deregister(v2); err != nil {
+				t.Fatalf("go deregister watch-all v2: %v", err)
+			}
+			for {
+				deleted := parseEvent()
+				if deleted.Type == 2 && deleted.Service.Name == serviceName && deleted.Service.Version == "v2" {
+					break
+				}
+			}
+		})
+	}
 }
 
 func TestConsulRegistryCrossLanguage(t *testing.T) {
