@@ -88,8 +88,9 @@ fn main() -> micro_cli::Result<()> {
 ```
 
 If you are using Codex, Claude Code, or another coding agent, start with the
-task recipes: [`docs/recipes/README.md`](docs/recipes/README.md). New projects
-scaffolded with `micro new` also include an Agent Skill at
+Agent Skill at [`skills/rust-micro/SKILL.md`](skills/rust-micro/SKILL.md) or the
+task recipes at [`docs/recipes/README.md`](docs/recipes/README.md). New
+projects scaffolded with `micro new` also include the skill at
 `.claude/skills/rust-micro/SKILL.md`. Install or refresh it in an existing
 project with:
 
@@ -154,6 +155,8 @@ and sets `offline = true`.
 
 ## Documentation
 
+* [`skills/rust-micro/SKILL.md`](skills/rust-micro/SKILL.md) — the Agent Skill
+  for Claude Code and other agent CLIs.
 * [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — the plan of
   record: design decisions, wire protocol contract, code style, and milestones.
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — condensed architecture,
