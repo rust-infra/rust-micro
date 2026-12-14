@@ -569,6 +569,13 @@ mod tests {
     }
 
     #[test]
+    fn registration_defaults_match_go() {
+        let config = Config::default();
+        assert_eq!(config.register_ttl, 60);
+        assert_eq!(config.register_interval, 30);
+    }
+
+    #[test]
     fn flags_override_environment() -> Result<()> {
         let env = vec![
             ("MICRO_REGISTRY".to_owned(), "memory".to_owned()),
