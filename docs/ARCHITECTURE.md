@@ -9,7 +9,7 @@
 - **D3 — Runtime `cmd` + Standalone CLI**: Runtime flag and `MICRO_*` environment wiring for drivers, server identity, store database/table, and client request/pool durations, plus one `micro` binary (`services`, `describe`, `generate`, `call`, `stream`, `health`, `plugins`, `new`).
 - **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
 - **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, `nats`, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
-- **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli`.
+- **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` (library plus thin `micro` binary).
 - **D7 — Context & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro) + native 4 wrapper types + `tower::Layer` bridge.
 - **D8 — Web & API Gateway**: `web::Service` mounts `axum::Router` / `tower` HTTP services; `api` implements `rpc`, `proxy`, `event`, and `api` gateway handlers.
 - **D9 — Verification Harness**: `tests/go-interop` covers its documented Go/Rust paths; `docker-compose.yml` runs the external plugin matrix. Harness adapters and boundaries are documented.
@@ -25,6 +25,10 @@
 - `Micro-Error`: Server-side error string (JSON-encoded `errors::Error`)
 - `Micro-Stream` / `Micro-Topic`: Stream / event metadata
 - All user `Context` `Metadata` entries propagate transparently as transport headers.
+- HTTP/1.1 unary calls are standard `POST /` exchanges with `Content-Length` bodies.
+  HTTP/1.1 streams are Rust-to-Rust only: one request/response whose bodies carry
+  length-prefixed frames (`u32` length + kind + payload; DATA/ERROR/EOS), shared
+  with `h2c-framed`. Official Go HTTP/1.1 stream interop is out of scope.
 
 ### 2.2 Content-Type Codec Mapping
 - `application/protobuf` -> `proto`

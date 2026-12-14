@@ -47,6 +47,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use heck::{ToSnakeCase as _, ToUpperCamelCase as _};
 use micro_core::errors::{Error, Result};
 use prost::Message as _;
 use prost_types::{
@@ -300,7 +301,7 @@ fn write_service_scaffolds(set: &FileDescriptorSet, dir: &Path) -> Result<()> {
                 format!("service {service_name} has no methods"),
             ));
         }
-        let module = format!("{}_service", snake_case(service_name));
+        let module = format!("{}_service", service_name.to_snake_case());
         if !names.insert(module.clone()) {
             return Err(Error::bad_request(
                 "go.micro.build",
@@ -332,7 +333,7 @@ fn write_service_scaffolds(set: &FileDescriptorSet, dir: &Path) -> Result<()> {
                 &mut source,
                 format!(
                     "pub use {module}::register as register_{};",
-                    snake_case(service)
+                    service.to_snake_case()
                 ),
             )?;
         }
@@ -354,7 +355,7 @@ fn service_scaffold(
         format!("{}.{service_name}", file.package())
     };
     let trait_name = format!("{service_name}Service");
-    let register_name = format!("register_{}", snake_case(service_name));
+    let register_name = format!("register_{}", service_name.to_snake_case());
     let mut source = String::new();
     write_line(
         &mut source,
@@ -370,13 +371,27 @@ fn service_scaffold(
     write_line(&mut source, "#[derive(Default)]")?;
     write_line(&mut source, format!("pub struct {service_name};"))?;
     write_line(&mut source, "")?;
+    write_line(&mut source, format!("impl {service_name} {{"))?;
+    write_line(
+        &mut source,
+        "    /// Default registry name derived from the proto service.",
+    )?;
+    write_line(
+        &mut source,
+        format!(
+            "    pub const NAME: &'static str = \"{}\";",
+            service_name.to_snake_case()
+        ),
+    )?;
+    write_line(&mut source, "}")?;
+    write_line(&mut source, "")?;
     write_line(&mut source, "#[rust_micro::async_trait]")?;
     write_line(
         &mut source,
         format!("impl {trait_name} for {service_name} {{"),
     )?;
     for method in &service.method {
-        let name = snake_case(method.name());
+        let name = method.name().to_snake_case();
         let request = service_type_path(&rust_type(file, method.input_type(), packages)?);
         let response = service_type_path(&rust_type(file, method.output_type(), packages)?);
         let endpoint = format!("{service_name}.{}", method.name());
@@ -475,7 +490,7 @@ fn emit_service(
 
     let trait_name = format!("{service_name}Service");
     let client_name = format!("{service_name}Client");
-    let register_name = format!("register_{}", snake_case(service_name));
+    let register_name = format!("register_{}", service_name.to_snake_case());
 
     write_line(
         out,
@@ -548,7 +563,7 @@ fn emit_trait_method(
     method: &MethodDescriptorProto,
     packages: &[String],
 ) -> Result<()> {
-    let name = snake_case(method.name());
+    let name = method.name().to_snake_case();
     let request = rust_type(file, method.input_type(), packages)?;
     let response = rust_type(file, method.output_type(), packages)?;
     let signature = match (method.client_streaming(), method.server_streaming()) {
@@ -580,7 +595,7 @@ fn emit_handler(
     let endpoint = format!("{service_name}.{}", method.name());
     let request = rust_type(file, method.input_type(), packages)?;
     let response = rust_type(file, method.output_type(), packages)?;
-    let call = snake_case(method.name());
+    let call = method.name().to_snake_case();
 
     write_line(out, format!("\t/// Generated handler for `{endpoint}`."))?;
     write_line(out, "\t#[doc(hidden)]")?;
@@ -671,7 +686,7 @@ fn emit_client_method(
     method: &MethodDescriptorProto,
     packages: &[String],
 ) -> Result<()> {
-    let name = snake_case(method.name());
+    let name = method.name().to_snake_case();
     let endpoint = format!("{service_name}.{}", method.name());
     let request = rust_type(file, method.input_type(), packages)?;
     let response = rust_type(file, method.output_type(), packages)?;
@@ -750,14 +765,14 @@ fn service_descriptor(set: &FileDescriptorSet) -> Result<String> {
 }
 
 fn handler_type(service: &str, method: &str) -> String {
-    format!("{service}{}Handler", pascal_case(method))
+    format!("{service}{}Handler", method.to_upper_camel_case())
 }
 
 fn package_module_path(package: &str) -> String {
     package
         .split('.')
         .filter(|part| !part.is_empty())
-        .map(snake_case)
+        .map(|part| part.to_snake_case())
         .collect::<Vec<_>>()
         .join("::")
 }
@@ -803,7 +818,7 @@ fn rust_type(file: &FileDescriptorProto, full_name: &str, packages: &[String]) -
     }
     for module in components {
         path.push_str("::");
-        path.push_str(&snake_case(module));
+        path.push_str(&module.to_snake_case());
     }
     path.push_str("::");
     path.push_str(type_name);
@@ -812,51 +827,6 @@ fn rust_type(file: &FileDescriptorProto, full_name: &str, packages: &[String]) -
 
 fn is_streaming(method: &MethodDescriptorProto) -> bool {
     method.client_streaming() || method.server_streaming()
-}
-
-fn pascal_case(value: &str) -> String {
-    let mut out = String::new();
-    let mut uppercase = true;
-    for character in value.chars() {
-        if character == '_' || character == '-' || character == '.' {
-            uppercase = true;
-        } else if uppercase {
-            out.extend(character.to_uppercase());
-            uppercase = false;
-        } else {
-            out.push(character);
-        }
-    }
-    out
-}
-
-fn snake_case(value: &str) -> String {
-    let mut out = String::new();
-    let mut previous_lower_or_digit = false;
-    let characters: Vec<char> = value.chars().collect();
-    for (index, character) in characters.iter().copied().enumerate() {
-        if character == '_' || character == '-' || character == '.' {
-            if !out.ends_with('_') {
-                out.push('_');
-            }
-            previous_lower_or_digit = false;
-            continue;
-        }
-        if character.is_uppercase() {
-            let next_is_lower = characters
-                .get(index + 1)
-                .is_some_and(|next| next.is_lowercase());
-            if index > 0 && (previous_lower_or_digit || next_is_lower) && !out.ends_with('_') {
-                out.push('_');
-            }
-            out.extend(character.to_lowercase());
-            previous_lower_or_digit = false;
-        } else {
-            out.push(character);
-            previous_lower_or_digit = character.is_lowercase() || character.is_ascii_digit();
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -912,6 +882,7 @@ service Greeter {
         assert!(source.contains("pub trait GreeterService"));
         assert!(source.contains("pub struct GreeterClient"));
         assert!(source.contains("Greeter.Hello"));
+        assert!(!source.contains("const NAME"));
         assert!(source.contains("register_greeter"));
         assert!(out.join("demo.v1.rs").is_file());
         assert!(out.join("rust_micro.json").is_file());
@@ -942,6 +913,7 @@ service Greeter {
         let scaffold = std::fs::read_to_string(&scaffold_path).expect("scaffold");
         assert!(scaffold.contains("pub struct Greeter"));
         assert!(scaffold.contains("impl GreeterService for Greeter"));
+        assert!(scaffold.contains("pub const NAME: &'static str = \"greeter\";"));
         assert!(scaffold.contains("crate::generated::demo::v1::HelloRequest"));
         assert!(scaffold.contains("register_greeter"));
         let module = std::fs::read_to_string(service_dir.join("mod.rs")).expect("module");
@@ -966,8 +938,13 @@ service Greeter {
 
     #[test]
     fn converts_names() {
-        assert_eq!(snake_case("GetURL"), "get_url");
-        assert_eq!(snake_case("HelloWorld"), "hello_world");
-        assert_eq!(pascal_case("hello_world"), "HelloWorld");
+        assert_eq!("GetURL".to_snake_case(), "get_url");
+        assert_eq!("HelloWorld".to_snake_case(), "hello_world");
+        assert_eq!("HTTPServer".to_snake_case(), "http_server");
+        assert_eq!("already_snake".to_snake_case(), "already_snake");
+        assert_eq!("demo.v1".to_snake_case(), "demo_v1");
+        assert_eq!("hello_world".to_upper_camel_case(), "HelloWorld");
+        assert_eq!("hello-world".to_upper_camel_case(), "HelloWorld");
+        assert_eq!("demo.v1".to_upper_camel_case(), "DemoV1");
     }
 }

@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+heck.workspace = true
 micro-core.workspace = true
 prost.workspace = true
 prost-types = "0.14"

@@ -69,6 +69,7 @@ service Greeter {
     assert!(!bindings.contains("OUT_DIR"));
     assert!(bindings.contains("pub trait GreeterService"));
     assert!(bindings.contains("pub struct GreeterClient"));
+    assert!(!bindings.contains("const NAME"));
 
     let includes = fs::read_to_string(out_dir.join("_prost.rs"))
         .map_err(|err| io_error("read", &out_dir.join("_prost.rs"), err))?;
@@ -81,6 +82,7 @@ service Greeter {
         fs::read_to_string(&service_path).map_err(|err| io_error("read", &service_path, err))?;
     assert!(service.contains("pub struct Greeter"));
     assert!(service.contains("impl GreeterService for Greeter"));
+    assert!(service.contains("pub const NAME: &'static str = \"greeter\";"));
     assert!(service.contains("crate::generated::demo::v1::HelloRequest"));
     assert!(service.contains("register_greeter"));
     let module = fs::read_to_string(service_dir.join("mod.rs"))

@@ -304,7 +304,7 @@ async fn main() -> Result<()> {
 1. **Milestone 1 — 核心协议地基、工程规范与 Go 双向互通闭环**
    - 建立 6-Crate Workspace 骨架，落地 `rustfmt.toml`、`[workspace.lints]`（Clippy 门禁）与 `tracing` / `tracing-subscriber` 基础观测体系。
    - 完成 `metadata`, `errors`, `logger` (`tracing` 封装), `codec`（JSON + Protobuf + RPC 帧封装）, `transport` (`memory` + `http`), `registry` (`memory` + `mdns` zlib/hex 兼容实现), `selector`, `broker` (`memory` + `http`), `server`, `client`, `debug`, `cmd`, `service` (含 `Group`)。
-   - 建立 `tests/go-interop`：使用 Go `go-micro.dev/v5` 客户端/服务端验证文档列出的 JSON/Protobuf、stream、Health、HTTP/1.1、H2C adapter 与 gRPC 路径。mDNS 对拍的 Go registry 和 H2C 一侧使用测试 adapter，边界见 `tests/go-interop/README.md`。
+   - 建立 `tests/go-interop`：使用 Go `go-micro.dev/v5` 客户端/服务端验证文档列出的 JSON/Protobuf、Health、HTTP/1.1 unary、H2C stream/adapter 与 gRPC 路径。HTTP/1.1 streams 为 Rust-only（单请求/响应对上的 length-prefixed frames），不对官方 Go HTTP/1.1 stream 对拍。mDNS 对拍的 Go registry 和 H2C 一侧使用测试 adapter，边界见 `tests/go-interop/README.md`。
 2. **Milestone 2 — 双模代码生成与 Tower 中间件生态**
    - 实现 `crates/micro-macros`：`#[micro::handler]` / `#[micro::service]` 过程宏，自动生成路由绑定与 `registry::Endpoint` 参数结构描述。
    - 实现 `crates/micro-build`：基于 `prost-build` + vendored `protoc` 从 `.proto` 生成 `go-micro` 兼容的 Rust Server Trait 与 Client Stub，并与 Go `protoc-gen-micro` 生成代码对拍。
@@ -316,7 +316,7 @@ async fn main() -> Result<()> {
 4. **Milestone 4 — `web`、`api` 网关与 `micro-cli` 工具**
    - `web::Service` 托管 `axum::Router` / WebSocket 并注册服务；TTL 续约循环的可靠性增强列入 v0.2。
    - 完成 `api` 网关核心（路径到服务名的动态解析 + `rpc` / `proxy` / `event` / `api` 四种转发模式）。
-   - 完成 `crates/micro-cli`（`micro services`、`micro describe`、`micro generate`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架）。
+   - 完成 `crates/micro-cli`（`micro services`、`micro describe`、`micro generate`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架），并暴露可复用 library API 供业务自定义 CLI/脚手架使用。
 5. **Milestone 5 — 外部基础设施插件全家桶与 Docker 联调套件**
    - 在 `crates/micro-plugins` 中实现 `grpc`、`etcd`、`consul`、`nats`、`redis`、`rabbitmq`、`kafka`、`sqlx` (Postgres/MySQL/SQLite) 驱动并接入 `cmd` 插件工厂。
    - 编写 `docker-compose.yml` 与跨中间件 Go <-> Rust 联调集成测试，输出完整的架构说明文档 `docs/ARCHITECTURE.md` 与示例工程 `examples/`。

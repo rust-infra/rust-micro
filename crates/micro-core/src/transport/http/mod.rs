@@ -1,9 +1,11 @@
 //! HTTP transport compatible with `go-micro.dev/v5/transport/http`.
 //!
-//! The listener accepts HTTP/1.1 and cleartext HTTP/2. Each transport frame maps
-//! to one HTTP/1.1 request/response pair. H2C defaults to go-micro's raw DATA
-//! chunk convention; `HttpVersion::H2cFramed` adds length-prefixed frames for
-//! Rust peers and the test adapter, including empty messages and structured EOS.
+//! The listener accepts HTTP/1.1 and cleartext HTTP/2. Unary HTTP/1.1 calls use
+//! one standard request/response with a `Content-Length` body. HTTP/1.1 streams
+//! use one request/response whose bodies carry length-prefixed frames (shared
+//! with `h2c-framed`). H2C defaults to go-micro's raw DATA chunk convention;
+//! `HttpVersion::H2cFramed` adds length-prefixed frames for Rust peers and the
+//! test adapter, including empty messages and structured EOS.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -21,9 +23,9 @@ use crate::errors::{Error, Result};
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const MAX_HEADER_LINE: usize = 64 * 1024;
-const MAX_HEADERS: usize = 256;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
+mod frame;
 mod h2;
 mod http1;
 mod proxy;
@@ -33,11 +35,10 @@ mod version;
 
 pub use super::TlsOptions;
 
-pub(crate) use http1::read_http1_response;
 pub use version::HttpVersion;
 
 use h2::{Http2ClientSocket, accept_h2c, detect_protocol};
-use http1::{Http1ClientSocket, send_http1_socket};
+use http1::{Http1ClientSocket, serve_http1};
 use proxy::{ProxyMode, ProxyTarget, parse_proxy, proxy_connect, proxy_from_environment};
 use stream::Stream;
 use tls::{client_tls_config, host_part, server_tls_config};
@@ -175,7 +176,9 @@ impl Transport for HttpTransport {
             None => stream,
         };
         match self.version {
-            HttpVersion::Http1 => Ok(Box::new(Http1ClientSocket::new(stream, local, remote))),
+            HttpVersion::Http1 => Ok(Box::new(
+                Http1ClientSocket::new(stream, address, local, remote).await?,
+            )),
             HttpVersion::H2c => Ok(Box::new(
                 Http2ClientSocket::new(stream, address, false, local, remote).await?,
             )),
@@ -240,7 +243,7 @@ impl Transport for HttpTransport {
                                             tracing::debug!(error = %err, "h2 TLS handshake failed");
                                         }
                                     } else if let Err(err) =
-                                        send_http1_socket(stream, local, remote, tx).await
+                                        serve_http1(stream, local, remote, tx).await
                                     {
                                         tracing::debug!(error = %err, "https handshake failed");
                                     }
@@ -248,7 +251,7 @@ impl Transport for HttpTransport {
                                 }
                                 match detect_protocol(&stream).await {
                                     Ok(HttpVersion::Http1) => {
-                                        if let Err(err) = send_http1_socket(
+                                        if let Err(err) = serve_http1(
                                             Stream::Plain(stream),
                                             local,
                                             remote,
@@ -324,40 +327,42 @@ pub type SharedHttpTransport = Arc<HttpTransport>;
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::http1::{read_http_message, write_http1_request};
     use super::proxy::{is_loopback_host, no_proxy_matches};
     use super::*;
     use crate::transport::Message;
 
     #[tokio::test]
-    async fn accepts_empty_chunked_http_frames() {
-        let input = b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        let mut reader = BufReader::new(std::io::Cursor::new(input));
-        let message = read_http_message(&mut reader).await.expect("chunked frame");
-        assert!(message.body.is_empty());
-        assert!(message.header_get("Transfer-Encoding").is_none());
-    }
+    async fn http1_honours_connection_close() {
+        let transport = HttpTransport::with_version(HttpVersion::Http1);
+        let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
+        let address = listener.addr().to_string();
+        let client_transport = transport.clone();
+        let client = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let mut socket = client_transport.dial(&address).await.expect("dial");
+                let mut frame = Message::default();
+                frame.header_set("Connection", "close");
+                frame.body = Bytes::from_static(b"bye");
+                socket.send(frame).await.expect("send");
+                socket.recv().await.expect("recv")
+            },
+            tracing::Span::current(),
+        ));
 
-    #[tokio::test]
-    async fn decodes_chunked_http_bodies() {
-        let input = b"Transfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
-        let mut reader = BufReader::new(std::io::Cursor::new(input));
-        let message = read_http_message(&mut reader).await.expect("chunked frame");
-        assert_eq!(message.body, Bytes::from_static(b"test"));
-    }
-
-    #[tokio::test]
-    async fn http1_writes_connection_close() {
-        let mut output = Vec::new();
-        let mut message = Message::default();
-        message.header_set("Connection", "close");
-        write_http1_request(&mut output, "127.0.0.1:8080", &message)
-            .await
-            .expect("write");
-        let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("Connection: close\r\n"), "{text}");
+        let mut server_socket = listener.accept().await.expect("accept");
+        let frame = server_socket.recv().await.expect("server recv");
+        assert_eq!(frame.body, Bytes::from_static(b"bye"));
+        assert_eq!(frame.header_get("Connection"), Some("close"));
+        let mut reply = Message::default();
+        reply.header_set("Connection", "close");
+        reply.body = Bytes::from_static(b"closed");
+        server_socket.send(reply).await.expect("server send");
+        assert_eq!(
+            client.await.expect("join").body,
+            Bytes::from_static(b"closed")
+        );
     }
 
     async fn roundtrip(version: HttpVersion) {
@@ -812,6 +817,7 @@ mod tests {
                     frame.body = Bytes::from(value.to_string());
                     socket.send(frame).await.expect("send");
                     let response = socket.recv().await.expect("recv");
+                    assert_eq!(response.header_get("Micro-Stream"), Some("stream-1"));
                     assert_eq!(response.body, Bytes::from((value + 10).to_string()));
                 }
             },

@@ -2,9 +2,22 @@
 //!
 //! Only what mDNS registration and browsing needs: name encoding with pointer
 //! decompression, and the record types `go-micro` uses — `A`, `AAAA`, `PTR`,
-//! `SRV`, `TXT`.
+//! `SRV`, `TXT`. The wire format is handled by `hickory-proto`; this module maps
+//! it onto the small model below.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+use hickory_proto::{
+    op::{
+        Message as HickoryMessage, MessageType, Metadata, OpCode, Query as HickoryQuery,
+        ResponseCode,
+    },
+    rr::{
+        DNSClass, Name, RData as HickoryRData, Record as HickoryRecord, RecordType,
+        rdata::{A, AAAA, NULL, PTR, SRV, TXT},
+    },
+    serialize::binary::{BinEncodable, BinEncoder, NameEncoding},
+};
 
 use crate::errors::{Error, Result};
 
@@ -25,6 +38,8 @@ pub const CLASS_IN: u16 = 1;
 pub const FLAG_RESPONSE: u16 = 0x8000;
 /// DNS header flag: authoritative answer.
 pub const FLAG_AUTHORITATIVE: u16 = 0x0400;
+
+const MDNS: &str = "go.micro.registry.mdns";
 
 /// Record payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,141 +119,50 @@ pub struct Message {
     pub additionals: Vec<Record>,
 }
 
-fn write_name(out: &mut Vec<u8>, name: &str) {
-    for label in name.split('.').filter(|label| !label.is_empty()) {
-        let bytes = label.as_bytes();
-        let len = bytes.len().min(63);
-        out.push(u8::try_from(len).unwrap_or(63));
-        out.extend_from_slice(&bytes[..len]);
-    }
-    out.push(0);
+fn wire_name(name: &str) -> Result<Name> {
+    let labels = name
+        .split('.')
+        .filter(|label| !label.is_empty())
+        .map(|label| &label.as_bytes()[..label.len().min(63)]);
+    Name::from_labels(labels)
+        .map_err(|error| Error::bad_request(MDNS, format!("invalid DNS name {name:?}: {error}")))
 }
 
-fn read_name(bytes: &[u8], cursor: &mut usize) -> Result<String> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut position = *cursor;
-    let mut jumped = false;
-    let mut hops = 0_usize;
-
-    loop {
-        if position >= bytes.len() {
-            return Err(Error::bad_request(
-                "go.micro.registry.mdns",
-                "truncated name",
-            ));
-        }
-        if hops > 32 {
-            return Err(Error::bad_request(
-                "go.micro.registry.mdns",
-                "DNS compression loop",
-            ));
-        }
-        let len = bytes[position];
-        if len == 0 {
-            position += 1;
-            if !jumped {
-                *cursor = position;
-            }
-            break;
-        }
-        if len & 0xC0 == 0xC0 {
-            if position + 1 >= bytes.len() {
-                return Err(Error::bad_request(
-                    "go.micro.registry.mdns",
-                    "truncated pointer",
-                ));
-            }
-            let pointer = (usize::from(len & 0x3F) << 8) | usize::from(bytes[position + 1]);
-            if !jumped {
-                *cursor = position + 2;
-            }
-            jumped = true;
-            hops += 1;
-            position = pointer;
-            continue;
-        }
-        let len = usize::from(len);
-        let start = position + 1;
-        let end = start + len;
-        if end > bytes.len() {
-            return Err(Error::bad_request(
-                "go.micro.registry.mdns",
-                "truncated label",
-            ));
-        }
-        labels.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-        position = end;
-    }
-
-    Ok(labels.join("."))
+fn name_text(name: &Name) -> String {
+    name.to_utf8().trim_end_matches('.').to_owned()
 }
 
 impl Message {
     /// Encodes the message.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(512);
-        out.extend_from_slice(&self.id.to_be_bytes());
-        out.extend_from_slice(&self.flags.to_be_bytes());
-        let questions = u16::try_from(self.questions.len()).unwrap_or(u16::MAX);
-        let answers = u16::try_from(self.answers.len()).unwrap_or(u16::MAX);
-        let additionals = u16::try_from(self.additionals.len()).unwrap_or(u16::MAX);
-        out.extend_from_slice(&questions.to_be_bytes());
-        out.extend_from_slice(&answers.to_be_bytes());
-        out.extend_from_slice(&0_u16.to_be_bytes());
-        out.extend_from_slice(&additionals.to_be_bytes());
+    ///
+    /// # Errors
+    /// Fails when a name or record cannot be represented in a DNS packet.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut message = HickoryMessage::new(self.id, MessageType::Query, OpCode::Query);
+        message.metadata = metadata_from_flags(self.id, self.flags);
+        message.queries = self
+            .questions
+            .iter()
+            .map(question_to_hickory)
+            .collect::<Result<Vec<_>>>()?;
+        message.answers = self
+            .answers
+            .iter()
+            .map(record_to_hickory)
+            .collect::<Result<Vec<_>>>()?;
+        message.additionals = self
+            .additionals
+            .iter()
+            .map(record_to_hickory)
+            .collect::<Result<Vec<_>>>()?;
 
-        for question in &self.questions {
-            write_name(&mut out, &question.name);
-            out.extend_from_slice(&question.qtype.to_be_bytes());
-            let qclass = if question.unicast_response {
-                CLASS_IN | 0x8000
-            } else {
-                CLASS_IN
-            };
-            out.extend_from_slice(&qclass.to_be_bytes());
-        }
-
-        for record in self.answers.iter().chain(self.additionals.iter()) {
-            write_name(&mut out, &record.name);
-            out.extend_from_slice(&record.rtype.to_be_bytes());
-            out.extend_from_slice(&CLASS_IN.to_be_bytes());
-            out.extend_from_slice(&record.ttl.to_be_bytes());
-
-            let mut rdata = Vec::new();
-            match &record.data {
-                RData::A(address) => rdata.extend_from_slice(&address.octets()),
-                RData::Aaaa(address) => rdata.extend_from_slice(&address.octets()),
-                RData::Ptr(target) => write_name(&mut rdata, target),
-                RData::Srv {
-                    priority,
-                    weight,
-                    port,
-                    target,
-                } => {
-                    rdata.extend_from_slice(&priority.to_be_bytes());
-                    rdata.extend_from_slice(&weight.to_be_bytes());
-                    rdata.extend_from_slice(&port.to_be_bytes());
-                    write_name(&mut rdata, target);
-                }
-                RData::Txt(entries) => {
-                    for entry in entries {
-                        let len = entry.len().min(255);
-                        rdata.push(u8::try_from(len).unwrap_or(255));
-                        rdata.extend_from_slice(&entry[..len]);
-                    }
-                    if entries.is_empty() {
-                        rdata.push(0);
-                    }
-                }
-                RData::Raw(raw) => rdata.extend_from_slice(raw),
-            }
-
-            out.extend_from_slice(&u16::try_from(rdata.len()).unwrap_or(u16::MAX).to_be_bytes());
-            out.extend_from_slice(&rdata);
-        }
-
-        out
+        let mut buffer = Vec::with_capacity(512);
+        let mut encoder = BinEncoder::new(&mut buffer);
+        encoder.set_name_encoding(NameEncoding::Uncompressed);
+        message
+            .emit(&mut encoder)
+            .map_err(|error| Error::internal_server_error(MDNS, error.to_string()))?;
+        Ok(buffer)
     }
 
     /// Decodes a message.
@@ -246,79 +170,23 @@ impl Message {
     /// # Errors
     /// Fails on truncated or malformed packets.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 12 {
-            return Err(Error::bad_request(
-                "go.micro.registry.mdns",
-                "packet too short",
-            ));
-        }
-        let id = u16::from_be_bytes([bytes[0], bytes[1]]);
-        let flags = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let qd = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-        let an = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
-        let ns = usize::from(u16::from_be_bytes([bytes[8], bytes[9]]));
-        let ar = usize::from(u16::from_be_bytes([bytes[10], bytes[11]]));
-
-        let mut cursor = 12;
-        let mut questions = Vec::with_capacity(qd);
-        for _ in 0..qd {
-            let name = read_name(bytes, &mut cursor)?;
-            if cursor + 4 > bytes.len() {
-                return Err(Error::bad_request(
-                    "go.micro.registry.mdns",
-                    "truncated question",
-                ));
-            }
-            let qtype = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
-            let qclass = u16::from_be_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
-            cursor += 4;
-            questions.push(Question {
-                name,
-                qtype,
-                unicast_response: qclass & 0x8000 != 0,
-            });
-        }
-
-        let total = an + ns + ar;
-        let mut records: Vec<Record> = Vec::with_capacity(total);
-        for _ in 0..total {
-            let name = read_name(bytes, &mut cursor)?;
-            if cursor + 10 > bytes.len() {
-                return Err(Error::bad_request(
-                    "go.micro.registry.mdns",
-                    "truncated record",
-                ));
-            }
-            let rtype = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
-            let ttl = u32::from_be_bytes([
-                bytes[cursor + 4],
-                bytes[cursor + 5],
-                bytes[cursor + 6],
-                bytes[cursor + 7],
-            ]);
-            let length = usize::from(u16::from_be_bytes([bytes[cursor + 8], bytes[cursor + 9]]));
-            cursor += 10;
-            let end = cursor + length;
-            if end > bytes.len() {
-                return Err(Error::bad_request(
-                    "go.micro.registry.mdns",
-                    "truncated rdata",
-                ));
-            }
-            let data = decode_rdata(bytes, cursor, end, rtype)?;
-            cursor = end;
-            records.push(Record::new(name, rtype, ttl, data));
-        }
-
-        let answers = records.iter().take(an).cloned().collect();
-        let additionals = records.iter().skip(an + ns).cloned().collect();
+        let message = HickoryMessage::from_vec(bytes)
+            .map_err(|error| Error::bad_request(MDNS, error.to_string()))?;
 
         Ok(Self {
-            id,
-            flags,
-            questions,
-            answers,
-            additionals,
+            id: message.metadata.id,
+            flags: flags_from_metadata(&message.metadata),
+            questions: message.queries.iter().map(question_from_hickory).collect(),
+            answers: message
+                .answers
+                .iter()
+                .map(record_from_hickory)
+                .collect::<Result<Vec<_>>>()?,
+            additionals: message
+                .additionals
+                .iter()
+                .map(record_from_hickory)
+                .collect::<Result<Vec<_>>>()?,
         })
     }
 
@@ -329,52 +197,246 @@ impl Message {
     }
 }
 
-fn decode_rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<RData> {
-    let raw = &bytes[start..end];
-    match rtype {
-        TYPE_A if raw.len() == 4 => Ok(RData::A(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]))),
-        TYPE_AAAA if raw.len() == 16 => {
-            let mut octets = [0_u8; 16];
-            octets.copy_from_slice(raw);
-            Ok(RData::Aaaa(Ipv6Addr::from(octets)))
-        }
-        TYPE_PTR => {
-            let mut cursor = start;
-            let name = read_name(bytes, &mut cursor)?;
-            Ok(RData::Ptr(name))
-        }
-        TYPE_SRV if raw.len() >= 7 => {
-            let priority = u16::from_be_bytes([raw[0], raw[1]]);
-            let weight = u16::from_be_bytes([raw[2], raw[3]]);
-            let port = u16::from_be_bytes([raw[4], raw[5]]);
-            let mut cursor = start + 6;
-            let target = read_name(bytes, &mut cursor)?;
-            Ok(RData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            })
-        }
-        TYPE_TXT => {
-            let mut entries = Vec::new();
-            let mut index = 0;
-            while index < raw.len() {
-                let len = usize::from(raw[index]);
-                let from = index + 1;
-                let to = (from + len).min(raw.len());
-                entries.push(raw[from..to].to_vec());
-                index = to;
-            }
-            Ok(RData::Txt(entries))
-        }
-        _ => Ok(RData::Raw(raw.to_vec())),
+fn metadata_from_flags(id: u16, flags: u16) -> Metadata {
+    let message_type = if flags & FLAG_RESPONSE != 0 {
+        MessageType::Response
+    } else {
+        MessageType::Query
+    };
+    let mut metadata = Metadata::new(
+        id,
+        message_type,
+        OpCode::from_u8(((flags >> 11) & 0x0F) as u8),
+    );
+    metadata.authoritative = flags & FLAG_AUTHORITATIVE != 0;
+    metadata.truncation = flags & 0x0200 != 0;
+    metadata.recursion_desired = flags & 0x0100 != 0;
+    metadata.recursion_available = flags & 0x0080 != 0;
+    metadata.authentic_data = flags & 0x0020 != 0;
+    metadata.checking_disabled = flags & 0x0010 != 0;
+    metadata.response_code = ResponseCode::from_low((flags & 0x000F) as u8);
+    metadata
+}
+
+fn flags_from_metadata(metadata: &Metadata) -> u16 {
+    let mut flags = u16::from(u8::from(metadata.op_code)) << 11;
+    if metadata.message_type == MessageType::Response {
+        flags |= FLAG_RESPONSE;
     }
+    if metadata.authoritative {
+        flags |= FLAG_AUTHORITATIVE;
+    }
+    if metadata.truncation {
+        flags |= 0x0200;
+    }
+    if metadata.recursion_desired {
+        flags |= 0x0100;
+    }
+    if metadata.recursion_available {
+        flags |= 0x0080;
+    }
+    if metadata.authentic_data {
+        flags |= 0x0020;
+    }
+    if metadata.checking_disabled {
+        flags |= 0x0010;
+    }
+    flags | u16::from(metadata.response_code.low())
+}
+
+fn question_to_hickory(question: &Question) -> Result<HickoryQuery> {
+    let mut query =
+        HickoryQuery::query(wire_name(&question.name)?, RecordType::from(question.qtype));
+    query.set_mdns_unicast_response(question.unicast_response);
+    Ok(query)
+}
+
+fn question_from_hickory(question: &HickoryQuery) -> Question {
+    Question {
+        name: name_text(question.name()),
+        qtype: u16::from(question.query_type()),
+        unicast_response: question.mdns_unicast_response(),
+    }
+}
+
+fn record_to_hickory(record: &Record) -> Result<HickoryRecord> {
+    let mut target = HickoryRecord::from_rdata(
+        wire_name(&record.name)?,
+        record.ttl,
+        rdata_to_hickory(record.rtype, &record.data)?,
+    );
+    target.dns_class = DNSClass::IN;
+    Ok(target)
+}
+
+fn record_from_hickory(record: &HickoryRecord) -> Result<Record> {
+    Ok(Record::new(
+        name_text(&record.name),
+        u16::from(record.record_type()),
+        record.ttl,
+        rdata_from_hickory(&record.data)?,
+    ))
+}
+
+fn rdata_to_hickory(rtype: u16, data: &RData) -> Result<HickoryRData> {
+    let natural_type = match data {
+        RData::A(_) => TYPE_A,
+        RData::Aaaa(_) => TYPE_AAAA,
+        RData::Ptr(_) => TYPE_PTR,
+        RData::Srv { .. } => TYPE_SRV,
+        RData::Txt(_) => TYPE_TXT,
+        RData::Raw(_) => rtype,
+    };
+
+    let encoded = match data {
+        RData::A(address) => HickoryRData::A(A(*address)),
+        RData::Aaaa(address) => HickoryRData::AAAA(AAAA(*address)),
+        RData::Ptr(target) => HickoryRData::PTR(PTR(wire_name(target)?)),
+        RData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => HickoryRData::SRV(SRV::new(*priority, *weight, *port, wire_name(target)?)),
+        RData::Txt(entries) => {
+            let entries: Vec<Box<[u8]>> = if entries.is_empty() {
+                vec![Vec::new().into_boxed_slice()]
+            } else {
+                entries
+                    .iter()
+                    .map(|entry| entry[..entry.len().min(255)].to_vec().into_boxed_slice())
+                    .collect()
+            };
+            HickoryRData::TXT(
+                TXT::try_new(entries.into_iter())
+                    .map_err(|error| Error::bad_request(MDNS, error.to_string()))?,
+            )
+        }
+        RData::Raw(raw) => HickoryRData::Unknown {
+            code: RecordType::from(rtype),
+            rdata: if raw.is_empty() {
+                NULL::new()
+            } else {
+                NULL::with(raw.clone())
+            },
+        },
+    };
+
+    if natural_type == rtype {
+        return Ok(encoded);
+    }
+
+    let mut buffer = Vec::new();
+    let mut encoder = BinEncoder::new(&mut buffer);
+    encoder.set_name_encoding(NameEncoding::Uncompressed);
+    encoded
+        .emit(&mut encoder)
+        .map_err(|error| Error::internal_server_error(MDNS, error.to_string()))?;
+    Ok(HickoryRData::Unknown {
+        code: RecordType::from(rtype),
+        rdata: if buffer.is_empty() {
+            NULL::new()
+        } else {
+            NULL::with(buffer)
+        },
+    })
+}
+
+fn rdata_from_hickory(data: &HickoryRData) -> Result<RData> {
+    Ok(match data {
+        HickoryRData::A(address) => RData::A(address.0),
+        HickoryRData::AAAA(address) => RData::Aaaa(address.0),
+        HickoryRData::PTR(target) => RData::Ptr(name_text(&target.0)),
+        HickoryRData::SRV(record) => RData::Srv {
+            priority: record.priority,
+            weight: record.weight,
+            port: record.port,
+            target: name_text(&record.target),
+        },
+        HickoryRData::TXT(record) => {
+            RData::Txt(record.txt_data.iter().map(|entry| entry.to_vec()).collect())
+        }
+        HickoryRData::Unknown { rdata, .. } => RData::Raw(rdata.anything.clone()),
+        other => RData::Raw(rdata_bytes(other)?),
+    })
+}
+
+fn rdata_bytes(data: &HickoryRData) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut encoder = BinEncoder::new(&mut buffer);
+    encoder.set_name_encoding(NameEncoding::Uncompressed);
+    data.emit(&mut encoder)
+        .map_err(|error| Error::bad_request(MDNS, error.to_string()))?;
+    Ok(buffer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "hex fixture must contain whole bytes");
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex fixture"))
+            .collect()
+    }
+
+    fn golden_query() -> Message {
+        Message {
+            questions: vec![Question {
+                name: "_services._dns-sd._udp.micro".to_owned(),
+                qtype: TYPE_PTR,
+                unicast_response: false,
+            }],
+            ..Message::default()
+        }
+    }
+
+    fn golden_response() -> Message {
+        Message {
+            id: 0x1234,
+            flags: FLAG_RESPONSE | FLAG_AUTHORITATIVE,
+            answers: vec![
+                Record::new(
+                    "_greeter._tcp.micro",
+                    TYPE_PTR,
+                    120,
+                    RData::Ptr("greeter-1._greeter._tcp.micro".to_owned()),
+                ),
+                Record::new(
+                    "greeter-1._greeter._tcp.micro",
+                    TYPE_SRV,
+                    120,
+                    RData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 9001,
+                        target: "rust-micro-host.micro".to_owned(),
+                    },
+                ),
+                Record::new(
+                    "rust-micro-host.micro",
+                    TYPE_A,
+                    120,
+                    RData::A(Ipv4Addr::new(127, 0, 0, 1)),
+                ),
+                Record::new(
+                    "greeter-1._greeter._tcp.micro",
+                    TYPE_TXT,
+                    120,
+                    RData::Txt(vec![b"abc".to_vec(), b"def".to_vec()]),
+                ),
+            ],
+            additionals: vec![Record::new(
+                "extra.local",
+                TYPE_AAAA,
+                60,
+                RData::Aaaa(Ipv6Addr::LOCALHOST),
+            )],
+            ..Message::default()
+        }
+    }
 
     #[test]
     fn encodes_and_decodes_a_query() {
@@ -386,7 +448,7 @@ mod tests {
             }],
             ..Message::default()
         };
-        let bytes = message.encode();
+        let bytes = message.encode().expect("encode");
         let decoded = Message::decode(&bytes).expect("decode");
         assert_eq!(decoded.questions, message.questions);
     }
@@ -429,7 +491,7 @@ mod tests {
             ..Message::default()
         };
 
-        let bytes = message.encode();
+        let bytes = message.encode().expect("encode");
         let decoded = Message::decode(&bytes).expect("decode");
         assert_eq!(decoded.answers, message.answers);
     }
@@ -437,5 +499,143 @@ mod tests {
     #[test]
     fn rejects_truncated_packets() {
         assert!(Message::decode(&[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn preserves_header_flags_and_unicast_response() {
+        let flags = FLAG_RESPONSE
+            | FLAG_AUTHORITATIVE
+            | 0x2800
+            | 0x0200
+            | 0x0100
+            | 0x0080
+            | 0x0020
+            | 0x0010
+            | 0x0003;
+        let message = Message {
+            id: 0x4321,
+            flags,
+            questions: vec![Question {
+                name: "_greeter._tcp.local".to_owned(),
+                qtype: TYPE_PTR,
+                unicast_response: true,
+            }],
+            ..Message::default()
+        };
+
+        let decoded = Message::decode(&message.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded.id, message.id);
+        assert_eq!(decoded.flags, flags);
+        assert_eq!(decoded.questions, message.questions);
+    }
+
+    #[test]
+    fn empty_and_oversized_txt_entries_keep_wire_behavior() {
+        let message = Message {
+            answers: vec![
+                Record::new("empty.local", TYPE_TXT, 60, RData::Txt(Vec::new())),
+                Record::new(
+                    "long.local",
+                    TYPE_TXT,
+                    60,
+                    RData::Txt(vec![vec![b'a'; 300]]),
+                ),
+            ],
+            ..Message::default()
+        };
+
+        let decoded = Message::decode(&message.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded.answers[0].data, RData::Txt(vec![Vec::new()]));
+        assert_eq!(decoded.answers[1].data, RData::Txt(vec![vec![b'a'; 255]]));
+    }
+
+    #[test]
+    fn unknown_record_types_stay_raw() {
+        let message = Message {
+            answers: vec![Record::new("x.local", 99, 60, RData::Raw(vec![1, 2, 3]))],
+            ..Message::default()
+        };
+
+        let decoded = Message::decode(&message.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded.answers, message.answers);
+    }
+
+    #[test]
+    fn record_type_wins_over_mismatched_payload() {
+        let message = Message {
+            answers: vec![Record::new(
+                "x.local",
+                99,
+                60,
+                RData::A(Ipv4Addr::LOCALHOST),
+            )],
+            ..Message::default()
+        };
+
+        let decoded = Message::decode(&message.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded.answers[0].rtype, 99);
+        assert_eq!(decoded.answers[0].data, RData::Raw(vec![127, 0, 0, 1]));
+    }
+
+    #[test]
+    fn decodes_compressed_names() {
+        let mut bytes = vec![
+            0, 0, // id
+            0x84, 0x00, // response + authoritative
+            0, 1, // questions
+            0, 1, // answers
+            0, 0, // authorities
+            0, 0, // additionals
+        ];
+        for (len, label) in [
+            (8_u8, b"_greeter".as_slice()),
+            (4, b"_tcp".as_slice()),
+            (5, b"local".as_slice()),
+        ] {
+            bytes.push(len);
+            bytes.extend_from_slice(label);
+        }
+        bytes.push(0);
+        bytes.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        bytes.extend_from_slice(&CLASS_IN.to_be_bytes());
+
+        bytes.extend_from_slice(&[0xC0, 0x0C]); // owner name pointer to offset 12
+        bytes.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        bytes.extend_from_slice(&CLASS_IN.to_be_bytes());
+        bytes.extend_from_slice(&120_u32.to_be_bytes());
+        bytes.extend_from_slice(&6_u16.to_be_bytes()); // "svc" + pointer
+        bytes.push(3);
+        bytes.extend_from_slice(b"svc");
+        bytes.extend_from_slice(&[0xC0, 0x0C]);
+
+        let decoded = Message::decode(&bytes).expect("decode");
+        assert_eq!(decoded.questions[0].name, "_greeter._tcp.local");
+        assert_eq!(decoded.answers[0].name, "_greeter._tcp.local");
+        assert_eq!(
+            decoded.answers[0].data,
+            RData::Ptr("svc._greeter._tcp.local".to_owned())
+        );
+    }
+
+    #[test]
+    fn query_matches_pinned_wire_bytes() {
+        let message = golden_query();
+        let golden = hex_bytes(
+            "000000000001000000000000095f7365727669636573075f646e732d7364045f756470056d6963726f00000c0001",
+        );
+
+        assert_eq!(message.encode().expect("encode"), golden);
+        assert_eq!(Message::decode(&golden).expect("decode"), message);
+    }
+
+    #[test]
+    fn response_matches_pinned_wire_bytes() {
+        let message = golden_response();
+        let golden = hex_bytes(
+            "123484000000000400000001085f67726565746572045f746370056d6963726f00000c000100000078001f09677265657465722d31085f67726565746572045f746370056d6963726f0009677265657465722d31085f67726565746572045f746370056d6963726f000021000100000078001d0000000023290f727573742d6d6963726f2d686f7374056d6963726f000f727573742d6d6963726f2d686f7374056d6963726f00000100010000007800047f00000109677265657465722d31085f67726565746572045f746370056d6963726f00001000010000007800080361626303646566056578747261056c6f63616c00001c00010000003c001000000000000000000000000000000001",
+        );
+
+        assert_eq!(message.encode().expect("encode"), golden);
+        assert_eq!(Message::decode(&golden).expect("decode"), message);
     }
 }

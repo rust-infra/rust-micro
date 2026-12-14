@@ -34,8 +34,13 @@ flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 h2 = "0.4"
-hmac = "0.12"
+heck = "0.5"
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 http = "1"
+http-body-util = { version = "0.1", features = ["channel"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 krafka = "0.33.1"
 lapin = "4"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
@@ -52,9 +57,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = { version = "2", default-features = false, features = ["std"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", features = ["oid"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "postgres", "mysql", "sqlite"] }
 syn = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros", "fs"] }
