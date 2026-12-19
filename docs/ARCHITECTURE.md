@@ -10,7 +10,7 @@
 - **D4 — Dual Service Definition**: `micro-build` (`.proto` codegen) + `#[rust_micro::handler]` proc-macro (zero-proto Rust structs with `serde` and automatic Endpoint Schema generation).
 - **D5 — Implemented Drivers**: Built-ins include `mdns`/`memory`, `http`/`memory`, memory/file store and cache, and `noop`/`jwt`; feature-gated drivers include `grpc`, `etcd`, `consul`, NATS registry/broker/transport, `redis`, `rabbitmq`, `kafka`, and SQL for Postgres/MySQL/SQLite. See §5 for unimplemented drivers.
 - **D6 — Layered Workspace**: `rust-micro` (facade) + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` (library plus thin `micro` binary).
-- **D7 — Context, Routing & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account`, optional in `#[handler]` macro), optional `server::Router` for unary and subscriber dispatch, native 4 wrapper types, and a `tower::Layer` bridge.
+- **D7 — Context, Routing & Wrappers**: Explicit `Context` (`Metadata`/`Deadline`/`Account` plus process-local typed `Extensions`, optional in `#[handler]` macro), optional `server::Router` for unary and subscriber dispatch, native 4 wrapper types, and a `tower::Layer` bridge.
 - **D8 — Web & API Gateway**: `web::Service` mounts `axum::Router` / `tower` HTTP services; `api` implements `rpc`, `proxy`, `event`, and `api` gateway handlers.
 - **D9 — Verification Harness**: `tests/go-interop` covers its documented Go/Rust paths; `docker-compose.yml` runs the external plugin matrix. Harness adapters and boundaries are documented.
 - **D10 — Toolchain & Dependencies**: Stable Rust, Edition 2024, and pure-Rust async libraries where practical.
@@ -25,6 +25,7 @@
 - `Micro-Error`: Server-side error string (JSON-encoded `errors::Error`)
 - `Micro-Stream` / `Micro-Topic`: Stream / event metadata
 - All user `Context` `Metadata` entries propagate transparently as transport headers.
+- `Context` `Extensions` are typed process-local values; they are never serialized or forwarded to peers.
 - HTTP/1.1 unary calls are standard `POST /` exchanges with `Content-Length` bodies.
   HTTP/1.1 streams are Rust-to-Rust only: one request/response whose bodies carry
   length-prefixed frames (`u32` length + kind + payload; DATA/ERROR/EOS), shared

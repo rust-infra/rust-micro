@@ -25,7 +25,7 @@
 | **D4** | **RPC 服务定义方式** | **双模支持**：`micro-build`（`.proto` 编译生成强类型桩代码）+ `#[rust_micro::handler]` 过程宏（纯 Rust `struct` + `serde` 零 proto 开发并自动导出 Endpoint Schema） |
 | **D5** | **插件后端范围** | v0.1 包含当前实现的内置与 feature-gated 驱动；缺失驱动和可靠性增强见 §5 Roadmap |
 | **D6** | **Workspace 拓扑** | 分层多 Crate + 顶层门面：`rust-micro` + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` |
-| **D7** | **上下文、Router 与中间件** | 显式 `Context`（携带 `Metadata` / `Deadline` / `Account`，宏支持省略 `Context` 的简写）+ 可选 unary/pub-sub `server::Router` 扩展 + 原生四类 Wrapper + `tower::Layer` 双向桥接 |
+| **D7** | **上下文、Router 与中间件** | 显式 `Context`（携带 `Metadata` / `Deadline` / `Account` 及进程内类型化 `Extensions`，宏支持省略 `Context` 的简写）+ 可选 unary/pub-sub `server::Router` 扩展 + 原生四类 Wrapper + `tower::Layer` 双向桥接 |
 | **D8** | **Web 与 API 网关** | `web::Service` 原生支持挂载 `axum::Router` / `tower` HTTP 服务；`api` 模块完整实现 `rpc` / `proxy` / `event` / `api` 四种网关处理器模式 |
 | **D9** | **一致性验收体系** | `tests/go-interop`、`tests/proto-interop` 和 `tests/plugin-interop` 按 README 中列出的对端、叶子用例和 adapter 边界验收 |
 | **D10** | **编译器与依赖策略** | 使用稳定版 Rust Edition 2024；网络与存储优先采用纯 Rust 异步生态 |

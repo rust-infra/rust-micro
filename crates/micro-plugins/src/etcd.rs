@@ -42,6 +42,9 @@ impl std::fmt::Debug for EtcdRegistry {
 
 impl EtcdRegistry {
     /// Creates a registry from etcd endpoints (default `127.0.0.1:2379`).
+    ///
+    /// When both `ETCD_USERNAME` and `ETCD_PASSWORD` are set, they are used
+    /// as default credentials; [`EtcdRegistry::with_auth`] overrides them.
     #[must_use]
     pub fn new(endpoints: &[String]) -> Self {
         Self {
@@ -59,7 +62,10 @@ impl EtcdRegistry {
                     .collect()
             },
             tls: None,
-            auth: None,
+            auth: credentials_from_env(
+                std::env::var("ETCD_USERNAME").ok(),
+                std::env::var("ETCD_PASSWORD").ok(),
+            ),
             client: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
             hashes: Mutex::new(BTreeMap::new()),
@@ -526,6 +532,18 @@ impl Watcher for EtcdWatcher {
     }
 }
 
+fn credentials_from_env(
+    username: Option<String>,
+    secret: Option<String>,
+) -> Option<(String, String)> {
+    match (username, secret) {
+        (Some(username), Some(secret)) if !username.is_empty() && !secret.is_empty() => {
+            Some((username, secret))
+        }
+        _ => None,
+    }
+}
+
 /// Registers the etcd driver with `micro_core::cmd`.
 pub fn register() {
     micro_core::cmd::register_registry(
@@ -545,6 +563,24 @@ mod tests {
     fn stores_auth_credentials() {
         let registry = EtcdRegistry::new(&[]).with_auth("user", "pass");
         assert_eq!(registry.auth, Some(("user".to_owned(), "pass".to_owned())));
+    }
+
+    #[test]
+    fn credentials_require_both_non_empty_environment_values() {
+        assert_eq!(
+            credentials_from_env(Some("user".to_owned()), Some("pass".to_owned())),
+            Some(("user".to_owned(), "pass".to_owned()))
+        );
+        assert_eq!(credentials_from_env(Some("user".to_owned()), None), None);
+        assert_eq!(credentials_from_env(None, Some("pass".to_owned())), None);
+        assert_eq!(
+            credentials_from_env(Some(String::new()), Some("pass".to_owned())),
+            None
+        );
+        assert_eq!(
+            credentials_from_env(Some("user".to_owned()), Some(String::new())),
+            None
+        );
     }
 
     #[tokio::test]

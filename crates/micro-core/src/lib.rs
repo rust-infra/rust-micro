@@ -72,5 +72,5 @@ pub mod trace;
 pub mod transport;
 pub mod util;
 pub mod web;
-pub use context::Context;
+pub use context::{Context, Extensions};
 pub use errors::{Error, Result};

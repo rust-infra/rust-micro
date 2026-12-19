@@ -77,7 +77,7 @@ still rejects loopback; CI selects a real multicast interface.
 | :--- | :--- |
 | `errors` | `{id, code, detail, status}` envelope, `parse`, HTTP-style constructors |
 | `metadata` | Go-compatible canonical keys (`micro-id` -> `Micro-Id`) |
-| `context` | request id, metadata, deadline, account |
+| `context` | request id, metadata, typed process-local extensions, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL, plus NATS request/reply transport using service subjects and per-client inboxes |
@@ -121,8 +121,9 @@ registry semantics, service groups, and the full Go/Rust matrix.
 
 * `store`: `MemoryStore` and `FileStore`, TTL, prefix/suffix/limit/offset, and
   `read_with` prefix/suffix reads that paginate before filtering like Go's
-  `Store.Read`; `Store::close` releases backend resources and the SQL driver
-  closes its pool. `FileStore` uses Go's record JSON names (`Key`, `Value`,
+  `Store.Read`; `Store::close` releases backend resources, and the SQL driver
+  closes its pool and recreates the schema if a later operation reopens it.
+  `FileStore` uses Go's record JSON names (`Key`, `Value`,
   `Metadata`, `ExpiresAt`) and still reads the legacy lowercase shape.
 * `cache`: `MemoryCache` and `FileCache`; file TTLs round up to the store's
   second granularity instead of turning a sub-second TTL into no expiry.
@@ -182,7 +183,7 @@ registry semantics, service groups, and the full Go/Rust matrix.
 | driver | implementation |
 | :--- | :--- |
 | `grpc` | tonic transport using the go-micro `Transport.Stream(stream Message)` protocol, with optional TLS (PEM or generated self-signed certificate, mTLS identities; `secure()` matches Go's insecure-by-default client unless `MICRO_TLS_SECURE=true`) |
-| `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, username/secret authentication, TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
+| `etcd` | per-node `/micro/registry/<service>/<node>` JSON records, lease reuse/KeepAliveOnce, hash-skipped unchanged registrations, multi-node reads, native watch, username/secret authentication (`with_auth` or `ETCD_USERNAME`/`ETCD_PASSWORD`), TLS with CA or webpki roots (the etcd client has no insecure-verification hook) |
 | `consul` | agent registration with hash/PassTTL reuse, names-only `ListServices`, stale reads by default (with a consistent-read switch), catalog and per-service health blocking queries that keep warning nodes and drop critical ones, id-based node watch diffs so address changes emit update without a delete, node-address fallback for empty service addresses, zlib/hex `v-`/`e-`/`t-` tags, HTTPS with CA or insecure verification |
 | `nats` | broadcast registry using `micro.registry.nats.query` and `micro.registry.nats.watch`, multi-version aggregation, service/action watcher events, and a configurable `create`/`update`/`put` registration action; JSON broker envelope publish/subscribe with published-subject event topics, shared queue groups, and a server-roundtrip subscription handshake; request/reply transport using service subjects and per-client inboxes; TLS with CA/webpki roots or verification disabled |
 | `redis` | Redis pub/sub broker with delivered-channel event topics |
