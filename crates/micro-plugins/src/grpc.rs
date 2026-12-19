@@ -514,8 +514,12 @@ impl Transport for GrpcTransport {
 pub fn register() {
     micro_core::cmd::register_transport(
         "grpc",
-        Arc::new(|_config: &micro_core::cmd::Config| {
-            Ok(Arc::new(GrpcTransport::new()) as Arc<dyn Transport>)
+        Arc::new(|config: &micro_core::cmd::Config| {
+            let transport = match config.tls_options()? {
+                Some(tls) => GrpcTransport::with_tls(tls),
+                None => GrpcTransport::new(),
+            };
+            Ok(Arc::new(transport) as Arc<dyn Transport>)
         }),
     );
 }
@@ -541,7 +545,7 @@ mod tests {
         client_key: String,
     }
 
-    fn mtls_pems() -> MtlsPems {
+    fn mtls_pems_with_server_names(names: &[&str]) -> MtlsPems {
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().expect("ca key");
@@ -549,9 +553,13 @@ mod tests {
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
         let server_key = rcgen::KeyPair::generate().expect("server key");
-        let mut server_params =
-            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .expect("server params");
+        let mut server_params = rcgen::CertificateParams::new(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .expect("server params");
         server_params
             .extended_key_usages
             .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
@@ -576,6 +584,10 @@ mod tests {
             client_certificate: client_certificate.pem(),
             client_key: client_key.serialize_pem(),
         }
+    }
+
+    fn mtls_pems() -> MtlsPems {
+        mtls_pems_with_server_names(&["localhost", "127.0.0.1"])
     }
 
     async fn roundtrip(server: GrpcTransport, client: GrpcTransport) {
@@ -669,6 +681,44 @@ mod tests {
             client_task.await.expect("join").body,
             Bytes::from_static(b"ok")
         );
+    }
+
+    #[tokio::test]
+    async fn config_tls_options_drive_an_mtls_client() {
+        let pems = mtls_pems_with_server_names(&["wallet"]);
+        let dir = std::env::temp_dir().join(format!(
+            "rust-micro-grpc-tls-{}",
+            micro_core::util::unique_id("")
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ca = dir.join("ca.pem");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&ca, pems.ca.as_bytes()).expect("write ca");
+        std::fs::write(&cert, pems.client_certificate.as_bytes()).expect("write cert");
+        std::fs::write(&key, pems.client_key.as_bytes()).expect("write key");
+
+        let config = micro_core::cmd::Config {
+            tls_ca: ca.to_string_lossy().into_owned(),
+            tls_cert: cert.to_string_lossy().into_owned(),
+            tls_key: key.to_string_lossy().into_owned(),
+            tls_server_name: "wallet".to_owned(),
+            ..micro_core::cmd::Config::default()
+        };
+        let tls = config
+            .tls_options()
+            .expect("tls config")
+            .expect("tls enabled");
+        let client = GrpcTransport::with_tls(tls);
+        let server = GrpcTransport::with_tls(TlsOptions {
+            certificate_pem: Some(pems.server_certificate.into_bytes()),
+            private_key_pem: Some(pems.server_key.into_bytes()),
+            client_ca_pem: Some(pems.ca.into_bytes()),
+            ..TlsOptions::default()
+        });
+
+        roundtrip(server, client).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

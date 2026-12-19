@@ -49,6 +49,10 @@ OPTIONS (global, also via MICRO_* env vars):
     --broker <name>          http | memory (plus compiled plugins: nats, redis, rabbitmq, kafka)
     --broker_address <a,b>   Broker addresses
     --server_address <addr>  Server bind address
+    --tls_ca <file>          PEM CA bundle for TLS server verification
+    --tls_cert <file>        PEM client certificate for mTLS
+    --tls_key <file>         PEM client private key for mTLS
+    --tls_server_name <name> TLS server name (defaults to the called service)
 ";
 
 /// Registers every enabled `micro-plugins` driver.

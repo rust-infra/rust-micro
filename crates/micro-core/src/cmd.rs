@@ -18,7 +18,7 @@ use crate::{
     errors::{Error, Result},
     registry::Registry,
     store::{MemoryStore, Store},
-    transport::Transport,
+    transport::{TlsOptions, Transport},
 };
 
 /// Factory for a named registry driver.
@@ -139,6 +139,17 @@ pub struct Config {
     pub client_pool_ttl: Duration,
     /// Bound on closing an idle client connection.
     pub client_pool_close_timeout: Duration,
+    /// PEM CA bundle used to verify TLS servers (`--tls_ca` / `MICRO_TLS_CA`).
+    pub tls_ca: String,
+    /// PEM client certificate presented to mTLS servers (`--tls_cert` /
+    /// `MICRO_TLS_CERT`).
+    pub tls_cert: String,
+    /// PEM client private key matching [`Self::tls_cert`] (`--tls_key` /
+    /// `MICRO_TLS_KEY`).
+    pub tls_key: String,
+    /// TLS server name checked on outbound dials (`--tls_server_name` /
+    /// `MICRO_TLS_SERVER_NAME`).
+    pub tls_server_name: String,
     /// Server name from `--server_name` / `MICRO_SERVER_NAME`.
     pub server_name: String,
     /// Server version from `--server_version` / `MICRO_SERVER_VERSION`.
@@ -183,6 +194,10 @@ impl Default for Config {
             client_pool_size: 100,
             client_pool_ttl: Duration::from_secs(60),
             client_pool_close_timeout: Duration::from_secs(1),
+            tls_ca: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            tls_server_name: String::new(),
             server_name: String::new(),
             server_version: String::new(),
             server_id: String::new(),
@@ -400,6 +415,10 @@ impl Config {
             "client_pool_close_timeout" => {
                 self.client_pool_close_timeout = parse_duration(value)?;
             }
+            "tls_ca" => self.tls_ca = value.to_owned(),
+            "tls_cert" => self.tls_cert = value.to_owned(),
+            "tls_key" => self.tls_key = value.to_owned(),
+            "tls_server_name" => self.tls_server_name = value.to_owned(),
             "server_name" => self.server_name = value.to_owned(),
             "server_version" => self.server_version = value.to_owned(),
             "server_id" => self.server_id = value.to_owned(),
@@ -495,7 +514,7 @@ impl Config {
     /// Builds the configured transport.
     ///
     /// # Errors
-    /// Fails for an unknown driver name.
+    /// Fails for an unknown driver name or invalid TLS configuration.
     pub fn build_transport(&self) -> Result<Arc<dyn Transport>> {
         if let Some(factory) = transport_factories().read().get(&self.transport).cloned() {
             return factory(self);
@@ -503,14 +522,70 @@ impl Config {
         match self.transport.as_str() {
             "memory" => Ok(Arc::new(crate::transport::memory::MemoryTransport::new())),
             #[cfg(feature = "http-transport")]
-            "http" => Ok(Arc::new(
-                crate::transport::http::HttpTransport::with_version(self.http_version.parse()?),
-            )),
+            "http" => {
+                let version = self.http_version.parse()?;
+                let transport = match self.tls_options()? {
+                    Some(tls) => {
+                        crate::transport::http::HttpTransport::with_version_and_tls(version, tls)
+                    }
+                    None => crate::transport::http::HttpTransport::with_version(version),
+                };
+                Ok(Arc::new(transport))
+            }
             other => Err(Error::bad_request(
                 "go.micro.cmd",
                 format!("unknown transport {other}"),
             )),
         }
+    }
+
+    /// Loads outbound TLS settings from the configured PEM file paths.
+    ///
+    /// Returns `None` when neither a CA bundle nor a client identity is
+    /// configured. Server certificate verification is always enabled.
+    ///
+    /// # Errors
+    /// Fails when only one of the client certificate and private key is set,
+    /// or when a configured PEM file cannot be read.
+    pub fn tls_options(&self) -> Result<Option<TlsOptions>> {
+        let has_certificate = !self.tls_cert.is_empty();
+        let has_key = !self.tls_key.is_empty();
+        if has_certificate != has_key {
+            return Err(Error::bad_request(
+                "go.micro.cmd",
+                "TLS client certificate and private key must be provided together",
+            ));
+        }
+        if self.tls_ca.is_empty() && !has_certificate {
+            return Ok(None);
+        }
+        let read = |label: &str, path: &str| -> Result<Vec<u8>> {
+            std::fs::read(path).map_err(|err| {
+                Error::bad_request("go.micro.cmd", format!("read TLS {label} {path}: {err}"))
+            })
+        };
+        let trusted_ca_pem = if self.tls_ca.is_empty() {
+            None
+        } else {
+            Some(read("CA", &self.tls_ca)?)
+        };
+        let client_certificate_pem = if has_certificate {
+            Some(read("client certificate", &self.tls_cert)?)
+        } else {
+            None
+        };
+        let client_private_key_pem = if has_key {
+            Some(read("client key", &self.tls_key)?)
+        } else {
+            None
+        };
+        Ok(Some(TlsOptions {
+            trusted_ca_pem,
+            client_certificate_pem,
+            client_private_key_pem,
+            server_name: (!self.tls_server_name.is_empty()).then(|| self.tls_server_name.clone()),
+            ..TlsOptions::default()
+        }))
     }
 
     /// Builds the configured store.
@@ -661,6 +736,42 @@ mod tests {
         assert_eq!(config.server_id, "node-a");
         assert_eq!(config.store_database, "services");
         assert_eq!(config.store_table, "records");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_tls_client_options() -> Result<()> {
+        let config = Config::from_parts(
+            &args(&[
+                "--tls-ca=/ca.pem",
+                "--tls_cert",
+                "/cert.pem",
+                "--tls-key=/key.pem",
+            ]),
+            &[("MICRO_TLS_SERVER_NAME".to_owned(), "wallet".to_owned())],
+        )?;
+        assert_eq!(config.tls_ca, "/ca.pem");
+        assert_eq!(config.tls_cert, "/cert.pem");
+        assert_eq!(config.tls_key, "/key.pem");
+        assert_eq!(config.tls_server_name, "wallet");
+        Ok(())
+    }
+
+    #[test]
+    fn tls_options_require_enabled_material_and_identity_pairs() -> Result<()> {
+        assert!(Config::default().tls_options()?.is_none());
+
+        let server_name_only = Config {
+            tls_server_name: "wallet".to_owned(),
+            ..Config::default()
+        };
+        assert!(server_name_only.tls_options()?.is_none());
+
+        let missing_key = Config {
+            tls_cert: "/cert.pem".to_owned(),
+            ..Config::default()
+        };
+        assert!(missing_key.tls_options().is_err());
         Ok(())
     }
 

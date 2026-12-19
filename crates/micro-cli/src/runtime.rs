@@ -63,6 +63,23 @@ pub fn client(config: &Config) -> Result<Client> {
         .with_options(config.client_options()))
 }
 
+/// Builds an RPC client for `service`, defaulting the TLS server name to the
+/// service name when no explicit override is configured.
+///
+/// # Errors
+/// Fails when the configured registry or transport cannot be built.
+pub fn client_for_service(config: &Config, service: &str) -> Result<Client> {
+    client(&config_for_service(config, service))
+}
+
+fn config_for_service(config: &Config, service: &str) -> Config {
+    let mut config = config.clone();
+    if config.tls_server_name.is_empty() {
+        config.tls_server_name = service.to_owned();
+    }
+    config
+}
+
 /// Lists registered service records.
 ///
 /// # Errors
@@ -78,7 +95,7 @@ pub async fn services(config: &Config) -> Result<Vec<micro_core::registry::Servi
 /// fails.
 pub async fn call(config: &Config, service: &str, endpoint: &str, body: &str) -> Result<Bytes> {
     validate_json(body)?;
-    let client = client(config)?;
+    let client = client_for_service(config, service)?;
     let ctx = Context::new(micro_core::util::unique_id(""));
     client
         .call_raw(
@@ -96,7 +113,7 @@ pub async fn call(config: &Config, service: &str, endpoint: &str, body: &str) ->
 /// # Errors
 /// Fails when the client cannot be built or the health call fails.
 pub async fn health(config: &Config, service: &str) -> Result<Bytes> {
-    let client = client(config)?;
+    let client = client_for_service(config, service)?;
     let ctx = Context::new(micro_core::util::unique_id(""));
     client
         .call_raw(
@@ -121,7 +138,7 @@ pub async fn open_stream(
     body: &str,
 ) -> Result<micro_core::client::Stream> {
     validate_json(body)?;
-    let client = client(config)?;
+    let client = client_for_service(config, service)?;
     let ctx = Context::new(micro_core::util::unique_id(""));
     client
         .stream_raw(
@@ -183,6 +200,21 @@ mod tests {
                 .map(|value| value.as_str())
                 .collect::<Vec<_>>(),
             ["greeter", "Greeter.Hello", "{}"]
+        );
+    }
+
+    #[test]
+    fn tls_server_name_defaults_to_the_called_service() {
+        let defaulted = config_for_service(&Config::default(), "wallet");
+        assert_eq!(defaulted.tls_server_name, "wallet");
+
+        let explicit = Config {
+            tls_server_name: "custom".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(
+            config_for_service(&explicit, "wallet").tls_server_name,
+            "custom"
         );
     }
 }

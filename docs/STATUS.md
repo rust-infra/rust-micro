@@ -174,7 +174,10 @@ registry semantics, service groups, and the full Go/Rust matrix.
   writes `.claude/skills/rust-micro/SKILL.md` and an `AGENTS.md` guide for
   coding agents. `micro skill install [--dir <dir>] [--force]` adds the same
   skill to existing projects; `--dir ~` installs it for all projects.
-  Global flags accept both `--flag=value` and `--flag value`.
+  Global flags accept both `--flag=value` and `--flag value`. Client TLS/mTLS
+  options `--tls_ca`, `--tls_cert`, `--tls_key`, and `--tls_server_name` apply
+  to outbound transport dials while keeping server certificate verification
+  enabled.
 
 ## M5 — external drivers
 

@@ -59,7 +59,10 @@ example exposes unary endpoints only. See
 
 Configuration follows `go-micro`: `--registry`, `--transport`, `--broker`,
 `--server_address`, or `MICRO_REGISTRY`, `MICRO_TRANSPORT`, ... (flags win over
-environment).
+environment). For TLS transports, `--tls_ca`, `--tls_cert`, and `--tls_key`
+load PEM files for server verification and client certificates; the CLI
+defaults `--tls_server_name` to the called service for `call`, `stream`, and
+`health`.
 
 ## Library API
 

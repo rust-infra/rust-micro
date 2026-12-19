@@ -189,7 +189,8 @@ micro plugins
 
 - `micro skill install --dir ~` installs into `~/.claude/skills` so the skill applies to every project.
 - `micro describe --json` reports registered versions, endpoints, schemas, and nodes.
-- Global flags: `--registry`, `--registry_address`, `--transport`, `--broker`, `--broker_address`, `--server_address`. Every flag has a `MICRO_*` environment variable; flags win.
+- Global flags: `--registry`, `--registry_address`, `--transport`, `--broker`, `--broker_address`, `--server_address`, `--tls_ca`, `--tls_cert`, `--tls_key`, `--tls_server_name`. Every flag has a `MICRO_*` environment variable; flags win.
+- For TLS/mTLS transports, pass `--tls_ca`, `--tls_cert`, and `--tls_key` as PEM file paths. `call`, `stream`, and `health` default `--tls_server_name` to the target service; server verification stays enabled.
 
 ## Common mistakes
 
