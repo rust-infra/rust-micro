@@ -6,6 +6,7 @@ use bytes::Bytes;
 use crate::{
     context::Context,
     errors::{Error, Result},
+    metadata::Metadata,
     trace::TraceStore,
     transport::Message as Frame,
 };
@@ -23,6 +24,7 @@ impl Client {
         content_type: &str,
         settings: &CallSettings,
     ) -> Result<Bytes> {
+        ctx.clear_response_metadata();
         self.with_retry(
             ctx,
             service,
@@ -78,6 +80,7 @@ impl Client {
             }
         };
 
+        ctx.set_response_metadata(Metadata::from_map(response.header.clone()));
         let result = if let Some(raw) = response.header_get("Micro-Error")
             && !raw.is_empty()
         {

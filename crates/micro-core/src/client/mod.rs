@@ -752,6 +752,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unary_calls_populate_response_metadata() {
+        let registry = MemoryRegistry::new();
+        let transport = MemoryTransport::new();
+
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::new(transport.clone()),
+            registry: Arc::new(registry.clone()),
+            ..ServerOptions::new("metadata")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Echo.Metadata",
+                |ctx, body| async move {
+                    ctx.set_response_value("x-request-id", "response-1");
+                    Ok(body)
+                },
+            )))
+            .expect("handle");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            Arc::new(registry),
+            Arc::new(RandomSelector),
+            Arc::new(transport),
+        );
+        let ctx = Context::new("request-1");
+        let echoed: serde_json::Value = client
+            .call_with_context(
+                &ctx,
+                "metadata",
+                "Echo.Metadata",
+                &serde_json::json!({"name": "rust"}),
+            )
+            .await
+            .expect("call");
+        assert_eq!(echoed["name"], "rust");
+        assert_eq!(
+            ctx.response_value("x-request-id").as_deref(),
+            Some("response-1")
+        );
+
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn typed_calls_use_configured_content_type() {
         let registry = Arc::new(MemoryRegistry::new());
         let transport = Arc::new(MemoryTransport::new());

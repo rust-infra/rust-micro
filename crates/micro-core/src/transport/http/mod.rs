@@ -154,13 +154,18 @@ impl Transport for HttpTransport {
         let stream = if let Some(options) = &self.tls {
             let config = client_tls_config(options, self.version)?;
             let connector = TlsConnector::from(Arc::new(config));
-            let server_name =
-                ServerName::try_from(host_part(connect_address).to_owned()).map_err(|_| {
-                    Error::bad_request(
-                        "go.micro.transport.http",
-                        format!("invalid TLS server name for {connect_address}"),
-                    )
-                })?;
+            let server_name = ServerName::try_from(
+                options
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| host_part(connect_address).to_owned()),
+            )
+            .map_err(|_| {
+                Error::bad_request(
+                    "go.micro.transport.http",
+                    format!("invalid TLS server name for {connect_address}"),
+                )
+            })?;
             let stream = connector.connect(server_name, tcp).await.map_err(|err| {
                 Error::service_unavailable(
                     "go.micro.transport.http",
