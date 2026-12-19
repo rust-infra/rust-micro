@@ -77,7 +77,7 @@ still rejects loopback; CI selects a real multicast interface.
 | :--- | :--- |
 | `errors` | `{id, code, detail, status}` envelope, `parse`, HTTP-style constructors |
 | `metadata` | Go-compatible canonical keys (`micro-id` -> `Micro-Id`) |
-| `context` | request id, metadata, deadline, account |
+| `context` | request id, metadata, typed process-local extensions, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL, plus NATS request/reply transport using service subjects and per-client inboxes |

@@ -53,9 +53,9 @@ pub use micro_core as core;
 /// `#[async_trait]`; use as `#[rust_micro::async_trait]`.
 pub use micro_core::async_trait::async_trait;
 pub use micro_core::{
-    Context, Error, Result, api, async_trait, auth, broker, bytes, cache, cmd, codec, config,
-    context, debug, debug_log, errors, events, logger, metadata, registry, selector, server,
-    service, store, trace, transport, util, web,
+    Context, Error, Extensions, Result, api, async_trait, auth, broker, bytes, cache, cmd, codec,
+    config, context, debug, debug_log, errors, events, logger, metadata, registry, selector,
+    server, service, store, trace, transport, util, web,
 };
 /// Feature-gated infrastructure drivers when any plugin feature is enabled.
 #[cfg(any(
