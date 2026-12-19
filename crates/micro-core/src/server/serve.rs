@@ -292,6 +292,7 @@ async fn dispatch(
             Error::not_found("go.micro.server", format!("endpoint {endpoint} not found")),
         );
     };
+    let response_metadata = ctx.response_metadata_handle();
     let result = {
         use tracing::Instrument as _;
         handler
@@ -305,6 +306,17 @@ async fn dispatch(
     }
 
     let mut response = Frame::default();
+    let metadata = response_metadata
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    for (key, value) in metadata.iter() {
+        let lower = key.to_ascii_lowercase();
+        if lower == "content-type" || lower.starts_with("micro-") {
+            continue;
+        }
+        response.header_set(key, value);
+    }
     set_response_header(&mut response, "Micro-Id", &request_id);
     set_response_header(&mut response, "Micro-Service", service);
     set_response_header(&mut response, "Micro-Endpoint", &endpoint);

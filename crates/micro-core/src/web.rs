@@ -34,6 +34,7 @@ pub struct Service {
     address: String,
     advertise: String,
     metadata: BTreeMap<String, String>,
+    shutdown_timeout: Duration,
     bound: RwLock<Option<SocketAddr>>,
     running: AtomicBool,
     cancel: Mutex<CancellationToken>,
@@ -64,6 +65,7 @@ impl Service {
             address: "127.0.0.1:0".to_owned(),
             advertise: String::new(),
             metadata: BTreeMap::new(),
+            shutdown_timeout: Duration::from_secs(10),
             bound: RwLock::new(None),
             running: AtomicBool::new(false),
             cancel: Mutex::new(CancellationToken::new()),
@@ -103,6 +105,13 @@ impl Service {
     #[must_use]
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Sets how long [`stop`](Self::stop) waits for in-flight requests.
+    #[must_use]
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
         self
     }
 
@@ -157,9 +166,12 @@ impl Service {
         let router = self.router.clone();
         let serve = tokio::spawn(tracing::Instrument::instrument(
             async move {
-                let result = axum::serve(listener, router)
-                    .with_graceful_shutdown(serve_cancel.cancelled_owned())
-                    .await;
+                let result = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(serve_cancel.cancelled_owned())
+                .await;
                 if let Err(err) = result {
                     tracing::error!(error = %err, "web server stopped with an error");
                 }
@@ -203,10 +215,26 @@ impl Service {
     pub async fn stop(&self) -> Result<()> {
         self.running.store(false, Ordering::SeqCst);
         self.cancel.lock().cancel();
-        let tasks = std::mem::take(&mut *self.tasks.lock());
-        for task in tasks {
-            task.abort();
-            let _ = task.await;
+        // `start` stores [serve, renew]; cancel the renewal loop immediately,
+        // then let axum's graceful shutdown finish in-flight requests.
+        let mut tasks = std::mem::take(&mut *self.tasks.lock());
+        if let Some(renew) = tasks.pop() {
+            renew.abort();
+            let _ = renew.await;
+        }
+        if let Some(mut serve) = tasks.pop() {
+            match tokio::time::timeout(self.shutdown_timeout, &mut serve).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "web server task failed"),
+                Err(_) => {
+                    tracing::warn!(
+                        timeout = ?self.shutdown_timeout,
+                        "graceful shutdown timed out; closing remaining web connections"
+                    );
+                    serve.abort();
+                    let _ = serve.await;
+                }
+            }
         }
         let record = self.service_record();
         *self.bound.write() = None;
@@ -313,5 +341,78 @@ mod tests {
         service.stop().await.expect("stop");
         assert!(!service.is_running());
         assert!(registry.get_service("web-test").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn exposes_connect_info_and_drains_in_flight_requests() {
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let route_entered = Arc::clone(&entered);
+        let route_release = Arc::clone(&release);
+        let router =
+            Router::new()
+                .route(
+                    "/connect",
+                    axum::routing::get(
+                        |axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<
+                            SocketAddr,
+                        >| async move { addr.to_string() },
+                    ),
+                )
+                .route(
+                    "/slow",
+                    axum::routing::get(move || {
+                        let entered = Arc::clone(&route_entered);
+                        let release = Arc::clone(&route_release);
+                        async move {
+                            entered.wait().await;
+                            release.notified().await;
+                            "done"
+                        }
+                    }),
+                );
+
+        let registry = Arc::new(MemoryRegistry::new());
+        let service = Service::new("web-shutdown", router)
+            .with_registry(Arc::clone(&registry) as Arc<dyn Registry>)
+            .with_address("127.0.0.1:0")
+            .with_shutdown_timeout(Duration::from_secs(2));
+        service.start().await.expect("start");
+        let address = service.address().expect("address");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let connected = client
+            .get(format!("http://{address}/connect"))
+            .send()
+            .await
+            .expect("connect")
+            .text()
+            .await
+            .expect("body");
+        assert!(connected.starts_with("127.0.0.1:"), "{connected}");
+
+        let request = tokio::spawn(async move {
+            client
+                .get(format!("http://{address}/slow"))
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await
+                .expect("slow")
+                .text()
+                .await
+                .expect("body")
+        });
+        entered.wait().await;
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release.notify_one();
+        });
+
+        service.stop().await.expect("stop");
+        assert_eq!(request.await.expect("join"), "done");
+        release_task.await.expect("release");
     }
 }

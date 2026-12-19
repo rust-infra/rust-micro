@@ -17,7 +17,7 @@ use std::{
     any::{Any, TypeId},
     collections::BTreeMap,
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -110,7 +110,11 @@ impl Extensions {
 /// Per-call context passed to handlers and wrappers.
 ///
 /// The correlation id and metadata travel across RPC frames; extensions,
-/// deadline, and account are process-local state.
+/// deadline, and account are process-local state. Clones share
+/// `response_metadata`, so a handler can set response metadata on its copy
+/// while the server reads it after the handler returns, and a client call
+/// wrapper can clone the context while still exposing response metadata to
+/// the caller.
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     /// Request correlation id, sent as `Micro-Id`.
@@ -119,6 +123,7 @@ pub struct Context {
     metadata: Metadata,
     /// Typed process-local values that never travel over the wire.
     extensions: Extensions,
+    response_metadata: Arc<Mutex<Metadata>>,
     /// Absolute deadline used by [`Context::remaining`] and [`Context::is_expired`].
     deadline: Option<Instant>,
     /// Verified identity attached by an auth wrapper after checking
@@ -216,17 +221,65 @@ impl Context {
         self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
-    /// Verified account attached by the auth handler wrapper, if present.
+    /// Authenticated account, when the `auth` wrapper populated one.
     #[must_use]
     pub fn account(&self) -> Option<&Account> {
         self.account.as_ref()
     }
 
-    /// Attaches a verified account to the context for downstream handlers.
+    /// Attaches an authenticated account.
     #[must_use]
     pub fn with_account(mut self, account: Account) -> Self {
         self.account = Some(account);
         self
+    }
+
+    /// Response metadata: what a server handler returns to its caller, or what
+    /// a client received from the callee.
+    #[must_use]
+    pub fn response_metadata(&self) -> Metadata {
+        self.response_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Reads one response metadata value.
+    #[must_use]
+    pub fn response_value(&self, key: &str) -> Option<String> {
+        self.response_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .map(str::to_owned)
+    }
+
+    /// Sets one response metadata value, for example `x-request-id`.
+    pub fn set_response_value(&self, key: impl AsRef<str>, value: impl Into<String>) {
+        self.response_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set(key, value);
+    }
+
+    /// Replaces the response metadata map.
+    pub fn set_response_metadata(&self, metadata: Metadata) {
+        *self
+            .response_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = metadata;
+    }
+
+    /// Clears response metadata, for example before a new client call.
+    pub fn clear_response_metadata(&self) {
+        *self
+            .response_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Metadata::new();
+    }
+
+    pub(crate) fn response_metadata_handle(&self) -> Arc<Mutex<Metadata>> {
+        Arc::clone(&self.response_metadata)
     }
 }
 
@@ -277,5 +330,26 @@ mod tests {
         let context = Context::new("1").with_extension(5u8).with_extension("tag");
         assert_eq!(context.extensions().extension::<u8>(), Some(&5));
         assert_eq!(context.extensions().extension::<&str>(), Some(&"tag"));
+    }
+
+    #[test]
+    fn response_metadata_is_shared_across_clones() {
+        let context = Context::new("1");
+        context.set_response_value("x-request-id", "req-1");
+
+        let cloned = context.clone();
+        assert_eq!(
+            cloned.response_value("x-request-id").as_deref(),
+            Some("req-1")
+        );
+
+        cloned.set_response_value("x-request-id", "req-2");
+        assert_eq!(
+            context.response_value("x-request-id").as_deref(),
+            Some("req-2")
+        );
+
+        context.clear_response_metadata();
+        assert!(cloned.response_metadata().is_empty());
     }
 }

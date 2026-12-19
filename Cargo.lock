@@ -2368,6 +2368,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]

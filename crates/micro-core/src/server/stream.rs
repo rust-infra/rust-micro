@@ -167,6 +167,14 @@ impl Stream {
 
     fn response_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
         let mut frame = Frame::default();
+        let metadata = self.context.response_metadata();
+        for (key, value) in metadata.iter() {
+            let lower = key.to_ascii_lowercase();
+            if lower == "content-type" || lower.starts_with("micro-") {
+                continue;
+            }
+            frame.header_set(key, value);
+        }
         set_response_header(&mut frame, "Micro-Id", &self.id);
         set_response_header(&mut frame, "Micro-Service", &self.service);
         set_response_header(&mut frame, "Micro-Endpoint", &self.endpoint);

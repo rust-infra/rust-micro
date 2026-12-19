@@ -41,6 +41,7 @@ tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-native
 tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
 webpki-roots = { workspace = true, optional = true }
+x509-parser = { version = "0.18", optional = true }
 
 [build-dependencies]
 prost-build = { version = "0.14", default-features = false }
@@ -64,6 +65,7 @@ grpc = [
     "dep:tokio-util",
     "dep:tonic",
     "dep:tonic-prost",
+    "dep:x509-parser",
 ]
 etcd = ["dep:etcd-client", "dep:rustls", "dep:serde_json", "dep:tokio"]
 consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]

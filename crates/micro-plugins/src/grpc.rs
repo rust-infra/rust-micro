@@ -1,6 +1,6 @@
 //! gRPC transport driver compatible with the go-micro gRPC transport protocol.
 
-use std::{net::SocketAddr, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,6 +20,7 @@ use tonic::{
     Request, Response, Status, Streaming,
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig},
 };
+use x509_parser::extensions::GeneralName;
 
 /// Generated go-micro transport protocol.
 #[allow(missing_docs, clippy::all)]
@@ -160,7 +161,10 @@ fn ensure_crypto_provider() {
 
 fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Result<Endpoint> {
     ensure_crypto_provider();
-    let domain = host_part(address).to_owned();
+    let domain = options
+        .server_name
+        .clone()
+        .unwrap_or_else(|| host_part(address).to_owned());
     let client_identity = match (
         &options.client_certificate_pem,
         &options.client_private_key_pem,
@@ -238,10 +242,28 @@ fn wire(message: Message) -> WireMessage {
     }
 }
 
-fn frame(message: WireMessage) -> Message {
+fn frame(message: WireMessage, peer: Option<&str>, sanitize_peer_headers: bool) -> Message {
+    let mut header = BTreeMap::new();
+    for (key, value) in message.header {
+        if sanitize_peer_headers && is_peer_header(&key) {
+            continue;
+        }
+        header.insert(key, value);
+    }
+    if let Some(peer) = peer {
+        header.insert("Peer".to_owned(), peer.to_owned());
+    }
     Message {
-        header: message.header.into_iter().collect(),
+        header,
         body: Bytes::from(message.body),
+    }
+}
+
+fn is_peer_header(key: &str) -> bool {
+    match key.len() {
+        4 => key.eq_ignore_ascii_case("peer"),
+        10 => key.eq_ignore_ascii_case("micro-peer"),
+        _ => false,
     }
 }
 
@@ -250,6 +272,8 @@ struct GrpcSocket {
     outgoing: mpsc::Sender<WireMessage>,
     local: String,
     remote: String,
+    peer: Option<String>,
+    sanitize_peer_headers: bool,
     _channel: Option<Channel>,
 }
 
@@ -263,11 +287,14 @@ impl Socket for GrpcSocket {
     }
 
     async fn recv(&mut self) -> Result<Message> {
-        self.incoming
-            .recv()
-            .await
-            .map(frame)
-            .ok_or_else(|| Error::service_unavailable("go.micro.transport.grpc", "stream closed"))
+        let message = self.incoming.recv().await.ok_or_else(|| {
+            Error::service_unavailable("go.micro.transport.grpc", "stream closed")
+        })?;
+        Ok(frame(
+            message,
+            self.peer.as_deref(),
+            self.sanitize_peer_headers,
+        ))
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -313,6 +340,27 @@ impl Listener for GrpcListener {
     }
 }
 
+fn peer_name(request: &Request<Streaming<WireMessage>>) -> Option<String> {
+    let certs = request.peer_certs()?;
+    let cert = certs.first()?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+    let san = parsed.subject_alternative_name().ok()??;
+    let names: Vec<&str> = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some(*dns),
+            _ => None,
+        })
+        .collect();
+    if names.len() == 1 {
+        Some(names[0].to_owned())
+    } else {
+        None
+    }
+}
+
 struct GrpcService {
     accept: mpsc::Sender<Box<dyn Socket>>,
 }
@@ -327,6 +375,7 @@ impl TransportService for GrpcService {
         &self,
         request: Request<Streaming<WireMessage>>,
     ) -> std::result::Result<Response<Self::StreamStream>, Status> {
+        let peer = peer_name(&request);
         let mut incoming = request.into_inner();
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, out_rx) = mpsc::channel(64);
@@ -336,6 +385,8 @@ impl TransportService for GrpcService {
                 outgoing: out_tx,
                 local: "grpc".to_owned(),
                 remote: "grpc".to_owned(),
+                peer,
+                sanitize_peer_headers: true,
                 _channel: None,
             }))
             .await
@@ -405,6 +456,8 @@ impl Transport for GrpcTransport {
             outgoing: out_tx,
             local: "grpc".to_owned(),
             remote: address,
+            peer: None,
+            sanitize_peer_headers: false,
             _channel: Some(channel),
         }))
     }
@@ -616,5 +669,23 @@ mod tests {
             client_task.await.expect("join").body,
             Bytes::from_static(b"ok")
         );
+    }
+
+    #[test]
+    fn verified_peer_replaces_spoofed_headers() {
+        let mut original = Message::default();
+        original.header_set("peer", "spoofed");
+        original.header_set("micro-peer", "spoofed");
+        original.header_set("traceparent", "trace-1");
+
+        let framed = frame(wire(original), Some("gateway"), true);
+        assert_eq!(framed.header.len(), 2);
+        assert_eq!(
+            framed.header_get("peer"),
+            Some("gateway"),
+            "verified peer must replace spoofed values"
+        );
+        assert!(framed.header_get("micro-peer").is_none());
+        assert_eq!(framed.header_get("traceparent"), Some("trace-1"));
     }
 }

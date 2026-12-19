@@ -145,6 +145,9 @@ pub struct TlsOptions {
     /// PEM CA certificates trusted for client certificates by listeners
     /// (mTLS). Setting this requires clients to present a certificate.
     pub client_ca_pem: Option<Vec<u8>>,
+    /// Server name checked on outbound TLS dials. When `None`, the dialed
+    /// address's host is used, matching Go's `tls.Config.ServerName`.
+    pub server_name: Option<String>,
     /// Skip server certificate verification, like Go's `InsecureSkipVerify`.
     pub insecure_skip_verify: bool,
 }
