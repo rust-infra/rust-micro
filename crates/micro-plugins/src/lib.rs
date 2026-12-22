@@ -40,6 +40,8 @@ pub mod kafka;
 #[cfg(feature = "nats")]
 pub mod nats;
 #[cfg(feature = "nats")]
+mod nats_connection;
+#[cfg(feature = "nats")]
 pub mod nats_registry;
 #[cfg(feature = "nats")]
 pub mod nats_transport;

@@ -18,15 +18,14 @@ use micro_core::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
+use crate::nats_connection::{ClientReuse, NatsConnection, NatsDriver};
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// NATS transport using request/reply subjects and per-client inboxes.
 #[derive(Clone, Debug)]
 pub struct NatsTransport {
-    addresses: Vec<String>,
-    tls: Option<Arc<TlsOptions>>,
+    connection: NatsConnection,
     timeout: Duration,
 }
 
@@ -38,8 +37,11 @@ impl NatsTransport {
     #[must_use]
     pub fn new(addresses: impl Into<String>) -> Self {
         Self {
-            addresses: normalize_addresses(&addresses.into()),
-            tls: None,
+            connection: NatsConnection::new(
+                NatsDriver::Transport,
+                ClientReuse::PerOperation,
+                [addresses.into()],
+            ),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -47,7 +49,7 @@ impl NatsTransport {
     /// Requires TLS using the supplied certificate and trust settings.
     #[must_use]
     pub fn with_tls(mut self, tls: TlsOptions) -> Self {
-        self.tls = Some(Arc::new(tls));
+        self.connection.set_tls(tls);
         self
     }
 
@@ -56,39 +58,6 @@ impl NatsTransport {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
-    }
-
-    async fn connect(&self) -> Result<Client> {
-        let mut options = async_nats::ConnectOptions::new().connection_timeout(CONNECT_TIMEOUT);
-        if let Some(tls) = &self.tls {
-            options = options
-                .require_tls(true)
-                .tls_client_config(micro_core::transport::tls::client_config(tls)?);
-        }
-        options
-            .connect(&self.addresses)
-            .await
-            .map_err(|err| transport_error("connect", err))
-    }
-}
-
-fn normalize_addresses(addresses: &str) -> Vec<String> {
-    let addresses: Vec<_> = addresses
-        .split(',')
-        .map(str::trim)
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            if address.starts_with("nats://") || address.starts_with("tls://") {
-                address.to_owned()
-            } else {
-                format!("nats://{address}")
-            }
-        })
-        .collect();
-    if addresses.is_empty() {
-        vec![DEFAULT_NATS_URL.to_owned()]
-    } else {
-        addresses
     }
 }
 
@@ -154,7 +123,7 @@ impl Transport for NatsTransport {
     )]
     async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
         validate_subject("dial", address)?;
-        let client = self.connect().await?;
+        let client = self.connection.client().await?;
         let inbox = client.new_inbox();
         let subscriber = client
             .subscribe(inbox.clone())
@@ -181,7 +150,7 @@ impl Transport for NatsTransport {
         err
     )]
     async fn listen(&self, address: &str) -> Result<Box<dyn Listener>> {
-        let client = self.connect().await?;
+        let client = self.connection.client().await?;
         let subject = resolve_listen_subject(&client, address)?;
         let subscriber = client
             .subscribe(subject.clone())
@@ -428,15 +397,6 @@ impl Socket for NatsServerSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalizes_server_addresses_like_go() {
-        assert_eq!(normalize_addresses(""), [DEFAULT_NATS_URL]);
-        assert_eq!(
-            normalize_addresses("127.0.0.1:4222, nats://nats:4222"),
-            ["nats://127.0.0.1:4222", "nats://nats:4222"]
-        );
-    }
 
     #[test]
     fn transport_frames_use_the_go_json_envelope() {

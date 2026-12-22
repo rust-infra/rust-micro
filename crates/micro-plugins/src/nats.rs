@@ -11,7 +11,9 @@ use micro_core::{
     broker::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber},
     errors::{Error, Result},
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::task::JoinHandle;
+
+use crate::nats_connection::{ClientReuse, NatsConnection, NatsDriver};
 
 pub use crate::nats_registry::NatsRegistry;
 pub use crate::nats_transport::NatsTransport;
@@ -20,15 +22,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// NATS broker.
 pub struct NatsBroker {
-    url: String,
-    tls: Option<Arc<micro_core::transport::TlsOptions>>,
-    client: Mutex<Option<async_nats::Client>>,
+    connection: NatsConnection,
 }
 
 impl std::fmt::Debug for NatsBroker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NatsBroker")
-            .field("url", &self.url)
+            .field("url", &self.connection.addresses().join(","))
             .finish()
     }
 }
@@ -39,40 +39,15 @@ impl NatsBroker {
     pub fn new(url: impl Into<String>) -> Self {
         let url = url.into();
         Self {
-            url: if url.is_empty() {
-                "nats://127.0.0.1:4222".to_owned()
-            } else {
-                url
-            },
-            tls: None,
-            client: Mutex::new(None),
+            connection: NatsConnection::new(NatsDriver::Broker, ClientReuse::Cached, [url]),
         }
     }
 
     /// Requires TLS, using the given certificate settings.
     #[must_use]
     pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Self {
-        self.tls = Some(Arc::new(tls));
+        self.connection.set_tls(tls);
         self
-    }
-
-    async fn client(&self) -> Result<async_nats::Client> {
-        let mut client = self.client.lock().await;
-        if let Some(client) = client.as_ref() {
-            return Ok(client.clone());
-        }
-        let mut options = async_nats::ConnectOptions::new();
-        if let Some(tls) = &self.tls {
-            options = options
-                .require_tls(true)
-                .tls_client_config(micro_core::transport::tls::client_config(tls)?);
-        }
-        let connected = options
-            .connect(self.url.as_str())
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-        *client = Some(connected.clone());
-        Ok(connected)
     }
 }
 
@@ -136,13 +111,13 @@ impl Subscriber for NatsSubscriber {
 impl Broker for NatsBroker {
     #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "nats"), err)]
     async fn connect(&self) -> Result<()> {
-        let _ = self.client().await?;
+        let _ = self.connection.client().await?;
         Ok(())
     }
 
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "nats"), err)]
     async fn disconnect(&self) -> Result<()> {
-        *self.client.lock().await = None;
+        self.connection.disconnect().await;
         Ok(())
     }
 
@@ -154,7 +129,7 @@ impl Broker for NatsBroker {
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let payload = micro_core::broker::wire::encode(&message)?;
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         client
             .publish(topic.to_owned(), bytes::Bytes::from(payload))
             .await
@@ -182,7 +157,7 @@ impl Broker for NatsBroker {
         handler: Handler,
         options: SubscribeOptions,
     ) -> Result<Box<dyn Subscriber>> {
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         let mut subscriber = match options.queue.filter(|queue| !queue.is_empty()) {
             Some(queue) => client.queue_subscribe(topic.to_owned(), queue).await,
             None => client.subscribe(topic.to_owned()).await,

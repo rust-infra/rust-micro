@@ -23,12 +23,12 @@ use micro_core::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, task::AbortHandle};
 
-const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
+use crate::nats_connection::{CONNECT_TIMEOUT, ClientReuse, NatsConnection, NatsDriver};
+
 const DEFAULT_QUERY_TOPIC: &str = "micro.registry.nats.query";
 const DEFAULT_WATCH_TOPIC: &str = "micro.registry.nats.watch";
 const DEFAULT_REGISTER_ACTION: &str = "create";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_POLICY: MergePolicy = MergePolicy {
     metadata: MetadataConflict::Keep,
     ..MergePolicy::REPLACE_EXISTING
@@ -49,13 +49,11 @@ struct RegistryState {
 
 /// NATS registry using go-micro's broadcast query protocol.
 pub struct NatsRegistry {
-    addresses: Vec<String>,
-    tls: Option<Arc<micro_core::transport::TlsOptions>>,
+    connection: NatsConnection,
     query_topic: String,
     watch_topic: String,
     register_action: String,
     timeout: Duration,
-    client: Mutex<Option<Client>>,
     state: Arc<Mutex<RegistryState>>,
     responders: StdMutex<BTreeMap<String, AbortHandle>>,
 }
@@ -63,7 +61,7 @@ pub struct NatsRegistry {
 impl std::fmt::Debug for NatsRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NatsRegistry")
-            .field("addresses", &self.addresses)
+            .field("addresses", &self.connection.addresses())
             .field("query_topic", &self.query_topic)
             .field("watch_topic", &self.watch_topic)
             .finish()
@@ -78,13 +76,11 @@ impl NatsRegistry {
     #[must_use]
     pub fn new(addresses: &[String]) -> Self {
         Self {
-            addresses: normalize_addresses(addresses),
-            tls: None,
+            connection: NatsConnection::new(NatsDriver::Registry, ClientReuse::Cached, addresses),
             query_topic: DEFAULT_QUERY_TOPIC.to_owned(),
             watch_topic: DEFAULT_WATCH_TOPIC.to_owned(),
             register_action: DEFAULT_REGISTER_ACTION.to_owned(),
             timeout: DEFAULT_TIMEOUT,
-            client: Mutex::new(None),
             state: Arc::new(Mutex::new(RegistryState::default())),
             responders: StdMutex::new(BTreeMap::new()),
         }
@@ -93,7 +89,7 @@ impl NatsRegistry {
     /// Requires TLS, using the given certificate settings.
     #[must_use]
     pub fn with_tls(mut self, tls: micro_core::transport::TlsOptions) -> Self {
-        self.tls = Some(Arc::new(tls));
+        self.connection.set_tls(tls);
         self
     }
 
@@ -123,30 +119,11 @@ impl NatsRegistry {
         self
     }
 
-    async fn client(&self) -> Result<Client> {
-        let mut client = self.client.lock().await;
-        if let Some(client) = client.as_ref() {
-            return Ok(client.clone());
-        }
-        let mut options = async_nats::ConnectOptions::new().connection_timeout(CONNECT_TIMEOUT);
-        if let Some(tls) = &self.tls {
-            options = options
-                .require_tls(true)
-                .tls_client_config(micro_core::transport::tls::client_config(tls)?);
-        }
-        let connected = options
-            .connect(&self.addresses)
-            .await
-            .map_err(|err| registry_error("connect", err))?;
-        *client = Some(connected.clone());
-        Ok(connected)
-    }
-
     async fn ensure_responder(&self, name: &str) -> Result<()> {
         if self.responder_active(name) {
             return Ok(());
         }
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         let mut subscriber = client
             .subscribe(self.query_topic.clone())
             .await
@@ -237,7 +214,7 @@ impl NatsRegistry {
     }
 
     async fn query(&self, service: Option<&str>) -> Result<Vec<Service>> {
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         let inbox = client.new_inbox();
         let mut subscriber = client
             .subscribe(inbox.clone())
@@ -294,7 +271,7 @@ impl NatsRegistry {
     }
 
     async fn publish_event(&self, action: &str, service: Service) -> Result<()> {
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         let payload = serde_json::to_vec(&RegistryResult {
             service: Some(service),
             action: action.to_owned(),
@@ -443,7 +420,7 @@ impl Registry for NatsRegistry {
         err
     )]
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
-        let client = self.client().await?;
+        let client = self.connection.client().await?;
         let subscriber = client
             .subscribe(self.watch_topic.clone())
             .await
@@ -532,27 +509,6 @@ fn watch_event_type(action: &str) -> Option<EventType> {
     }
 }
 
-fn normalize_addresses(addresses: &[String]) -> Vec<String> {
-    let addresses: Vec<_> = addresses
-        .iter()
-        .flat_map(|address| address.split(','))
-        .map(str::trim)
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            if address.starts_with("nats://") || address.starts_with("tls://") {
-                address.to_owned()
-            } else {
-                format!("nats://{address}")
-            }
-        })
-        .collect();
-    if addresses.is_empty() {
-        vec![DEFAULT_NATS_URL.to_owned()]
-    } else {
-        addresses
-    }
-}
-
 fn registry_error(action: &str, error: impl std::fmt::Display) -> Error {
     Error::service_unavailable("go.micro.registry.nats", format!("{action}: {error}"))
 }
@@ -631,14 +587,5 @@ mod tests {
         .expect("deserialize");
         assert_eq!(result.action, "delete");
         assert_eq!(result.service.expect("service").name, "greeter");
-    }
-
-    #[test]
-    fn addresses_default_and_normalize() {
-        assert_eq!(normalize_addresses(&[]), [DEFAULT_NATS_URL]);
-        assert_eq!(
-            normalize_addresses(&["127.0.0.1:4222, tls://nats:4222".to_owned()]),
-            ["nats://127.0.0.1:4222", "tls://nats:4222"]
-        );
     }
 }
