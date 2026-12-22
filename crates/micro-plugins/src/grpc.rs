@@ -7,11 +7,13 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
 use micro_core::{
     errors::{Error, Result},
-    transport::{Listener, Message, Socket, TlsOptions, Transport},
-};
-use rustls::{
-    DigitallySignedStruct, SignatureScheme,
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    transport::{
+        Listener, Message, Socket, TlsOptions, Transport,
+        tls::{
+            client_identity_pem, ensure_crypto_provider, host_part, insecure_verifier,
+            server_identity_pem,
+        },
+    },
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -78,116 +80,22 @@ impl GrpcTransport {
     }
 }
 
-#[derive(Debug)]
-struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-fn host_part(address: &str) -> &str {
-    if let Some(rest) = address.strip_prefix('[')
-        && let Some((host, _)) = rest.split_once("]:")
-    {
-        return host;
-    }
-    address.rsplit_once(':').map_or(address, |(host, _)| host)
-}
-
-fn certificate_names(address: &str) -> Vec<String> {
-    let host = host_part(address);
-    let mut names = vec![
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-        "::1".to_owned(),
-    ];
-    if host.is_empty() || host == "0.0.0.0" || host == "::" {
-        if let Some(ip) = micro_core::util::local_ip() {
-            names.push(ip.to_string());
-        }
-    } else if !names.iter().any(|name| name == host) {
-        names.push(host.to_owned());
-    }
-    names
-}
-
-fn ensure_crypto_provider() {
-    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    ONCE.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Result<Endpoint> {
     ensure_crypto_provider();
     let domain = options
         .server_name
         .clone()
         .unwrap_or_else(|| host_part(address).to_owned());
-    let client_identity = match (
-        &options.client_certificate_pem,
-        &options.client_private_key_pem,
-    ) {
-        (Some(certificate), Some(key)) => Some(Identity::from_pem(certificate, key)),
-        (None, None) => None,
-        _ => {
-            return Err(Error::bad_request(
-                "go.micro.transport.grpc",
-                "TLS client certificate and private key must be provided together",
-            ));
-        }
-    };
+    let client_identity = client_identity_pem(options)?
+        .map(|(certificate, key)| Identity::from_pem(certificate, key));
     let config = ClientTlsConfig::new().domain_name(domain);
     let config = match client_identity {
         Some(identity) => config.identity(identity),
         None => config,
     };
     if options.insecure_skip_verify {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = Arc::new(NoCertificateVerification(provider));
         return endpoint
-            .tls_config_with_verifier(config, verifier)
+            .tls_config_with_verifier(config, insecure_verifier())
             .map_err(|err| {
                 Error::bad_request(
                     "go.micro.transport.grpc",
@@ -209,25 +117,8 @@ fn endpoint_tls(endpoint: Endpoint, options: &TlsOptions, address: &str) -> Resu
 
 fn server_tls(options: &TlsOptions, address: &str) -> Result<ServerTlsConfig> {
     ensure_crypto_provider();
-    let identity = match (&options.certificate_pem, &options.private_key_pem) {
-        (Some(certificate), Some(key)) => Identity::from_pem(certificate, key),
-        (None, None) => {
-            let generated = rcgen::generate_simple_self_signed(certificate_names(address))
-                .map_err(|err| {
-                    Error::internal_server_error(
-                        "go.micro.transport.grpc",
-                        format!("generate self-signed certificate: {err}"),
-                    )
-                })?;
-            Identity::from_pem(generated.cert.pem(), generated.signing_key.serialize_pem())
-        }
-        _ => {
-            return Err(Error::bad_request(
-                "go.micro.transport.grpc",
-                "TLS certificate and private key must be provided together",
-            ));
-        }
-    };
+    let (certificate, key) = server_identity_pem(options, address)?;
+    let identity = Identity::from_pem(certificate, key);
     let config = ServerTlsConfig::new().identity(identity);
     Ok(match &options.client_ca_pem {
         Some(ca) => config.client_ca_root(Certificate::from_pem(ca)),

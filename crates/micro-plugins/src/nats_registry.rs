@@ -127,7 +127,7 @@ impl NatsRegistry {
         if let Some(tls) = &self.tls {
             options = options
                 .require_tls(true)
-                .tls_client_config(crate::tls::client_config(tls)?);
+                .tls_client_config(micro_core::transport::tls::client_config(tls)?);
         }
         let connected = options
             .connect(&self.addresses)

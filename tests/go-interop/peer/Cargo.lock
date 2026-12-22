@@ -1435,15 +1435,14 @@ dependencies = [
  "prost-build",
  "protoc-bin-vendored",
  "rcgen",
- "rustls",
  "tokio",
- "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]

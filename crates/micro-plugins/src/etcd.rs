@@ -102,7 +102,7 @@ impl EtcdRegistry {
                         "etcd TLS cannot disable certificate verification",
                     ));
                 }
-                ensure_crypto_provider();
+                micro_core::transport::tls::ensure_crypto_provider();
                 let config = etcd_client::TlsOptions::new();
                 let config = match &tls.trusted_ca_pem {
                     Some(pem) => config.ca_certificate(etcd_client::Certificate::from_pem(pem)),
@@ -137,13 +137,6 @@ impl EtcdRegistry {
         *client = Some(connected.clone());
         Ok(connected)
     }
-}
-
-fn ensure_crypto_provider() {
-    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    ONCE.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 fn node_path(service: &str, id: &str) -> String {

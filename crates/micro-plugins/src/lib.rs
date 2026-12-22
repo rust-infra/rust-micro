@@ -51,8 +51,6 @@ pub mod redis;
 mod registry_watch;
 #[cfg(feature = "sql")]
 pub mod sql;
-#[cfg(feature = "nats")]
-mod tls;
 #[cfg(any(feature = "kafka", feature = "nats", feature = "redis"))]
 mod wire;
 

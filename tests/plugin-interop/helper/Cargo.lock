@@ -1955,14 +1955,11 @@ dependencies = [
  "protoc-bin-vendored",
  "redis",
  "reqwest",
- "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",
  "tonic-prost-build",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]

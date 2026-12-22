@@ -65,7 +65,7 @@ impl NatsBroker {
         if let Some(tls) = &self.tls {
             options = options
                 .require_tls(true)
-                .tls_client_config(crate::tls::client_config(tls)?);
+                .tls_client_config(micro_core::transport::tls::client_config(tls)?);
         }
         let connected = options
             .connect(self.url.as_str())
@@ -295,9 +295,9 @@ mod tests {
 
     #[test]
     fn tls_client_configs_build() {
-        crate::tls::client_config(&micro_core::transport::TlsOptions::default())
-            .expect("webpki roots");
-        crate::tls::client_config(&micro_core::transport::TlsOptions::insecure())
+        micro_core::transport::tls::client_config(&micro_core::transport::TlsOptions::default())
+            .expect("default roots");
+        micro_core::transport::tls::client_config(&micro_core::transport::TlsOptions::insecure())
             .expect("insecure");
     }
 }

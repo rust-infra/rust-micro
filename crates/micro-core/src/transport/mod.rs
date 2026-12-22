@@ -14,6 +14,9 @@ use crate::errors::Result;
 
 pub mod memory;
 
+#[cfg(feature = "tls")]
+pub mod tls;
+
 #[cfg(feature = "http-transport")]
 pub mod http;
 
