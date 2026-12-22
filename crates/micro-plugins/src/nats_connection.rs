@@ -93,6 +93,11 @@ impl NatsConnection {
         &self.addresses
     }
 
+    /// TLS settings, when enabled.
+    pub(crate) fn tls(&self) -> Option<&TlsOptions> {
+        self.tls.as_deref()
+    }
+
     /// Returns a client according to the configured reuse policy.
     pub(crate) async fn client(&self) -> Result<Client> {
         if self.reuse == ClientReuse::PerOperation {

@@ -40,6 +40,7 @@ use proto::{
 #[derive(Clone, Debug, Default)]
 pub struct GrpcTransport {
     tls: Option<Arc<TlsOptions>>,
+    listen_tls: bool,
 }
 
 impl GrpcTransport {
@@ -49,11 +50,24 @@ impl GrpcTransport {
         Self::default()
     }
 
-    /// Creates a transport with explicit TLS settings.
+    /// Creates a transport with explicit TLS settings for dials and listeners.
     #[must_use]
     pub fn with_tls(tls: TlsOptions) -> Self {
         Self {
             tls: Some(Arc::new(tls)),
+            listen_tls: true,
+        }
+    }
+
+    /// Creates a transport that uses TLS for outbound dials only.
+    ///
+    /// Listeners stay plaintext; use [`Self::with_tls`] to enable TLS for both
+    /// dials and listeners.
+    #[must_use]
+    pub fn with_outbound_tls(tls: TlsOptions) -> Self {
+        Self {
+            tls: Some(Arc::new(tls)),
+            listen_tls: false,
         }
     }
 
@@ -73,7 +87,7 @@ impl GrpcTransport {
         })
     }
 
-    /// TLS settings, when enabled.
+    /// Outbound TLS settings, when enabled.
     #[must_use]
     pub fn tls(&self) -> Option<&TlsOptions> {
         self.tls.as_deref()
@@ -367,7 +381,7 @@ impl Transport for GrpcTransport {
         let shutdown = cancel.clone();
         let service = GrpcService { accept: accept_tx };
         let mut builder = tonic::transport::Server::builder();
-        if let Some(tls) = &self.tls {
+        if let Some(tls) = self.tls.as_deref().filter(|_| self.listen_tls) {
             builder = builder
                 .tls_config(server_tls(tls, &addr.to_string())?)
                 .map_err(|err| {
@@ -406,13 +420,17 @@ pub fn register() {
     micro_core::cmd::register_transport(
         "grpc",
         Arc::new(|config: &micro_core::cmd::Config| {
-            let transport = match config.tls_options()? {
-                Some(tls) => GrpcTransport::with_tls(tls),
-                None => GrpcTransport::new(),
-            };
+            let transport = transport_from_config(config)?;
             Ok(Arc::new(transport) as Arc<dyn Transport>)
         }),
     );
+}
+
+fn transport_from_config(config: &micro_core::cmd::Config) -> Result<GrpcTransport> {
+    Ok(match config.tls_options()? {
+        Some(tls) => GrpcTransport::with_outbound_tls(tls),
+        None => GrpcTransport::new(),
+    })
 }
 
 #[cfg(test)]
@@ -517,12 +535,44 @@ mod tests {
                 private_key_pem: Some(key.into_bytes()),
                 ..TlsOptions::default()
             }),
-            GrpcTransport::with_tls(TlsOptions {
+            GrpcTransport::with_outbound_tls(TlsOptions {
                 trusted_ca_pem: Some(certificate.into_bytes()),
                 ..TlsOptions::default()
             }),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_keeps_the_listener_plaintext() {
+        roundtrip(
+            GrpcTransport::with_outbound_tls(TlsOptions::insecure()),
+            GrpcTransport::new(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_still_secures_dials() {
+        let (certificate, key) = self_signed_pem();
+        roundtrip(
+            GrpcTransport::with_tls(TlsOptions {
+                certificate_pem: Some(certificate.clone().into_bytes()),
+                private_key_pem: Some(key.into_bytes()),
+                ..TlsOptions::default()
+            }),
+            GrpcTransport::with_outbound_tls(TlsOptions {
+                trusted_ca_pem: Some(certificate.into_bytes()),
+                ..TlsOptions::default()
+            }),
+        )
+        .await;
+    }
+
+    #[test]
+    fn tls_modes_set_listener_policy() {
+        assert!(GrpcTransport::with_tls(TlsOptions::default()).listen_tls);
+        assert!(!GrpcTransport::with_outbound_tls(TlsOptions::default()).listen_tls);
     }
 
     #[tokio::test]
@@ -600,7 +650,7 @@ mod tests {
             .tls_options()
             .expect("tls config")
             .expect("tls enabled");
-        let client = GrpcTransport::with_tls(tls);
+        let client = GrpcTransport::with_outbound_tls(tls);
         let server = GrpcTransport::with_tls(TlsOptions {
             certificate_pem: Some(pems.server_certificate.into_bytes()),
             private_key_pem: Some(pems.server_key.into_bytes()),
@@ -610,6 +660,31 @@ mod tests {
 
         roundtrip(server, client).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_transport_factory_applies_outbound_tls() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-micro-grpc-factory-tls-{}",
+            micro_core::util::unique_id("")
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, b"ca").expect("write ca");
+
+        let config = micro_core::cmd::Config {
+            tls_ca: ca.to_string_lossy().into_owned(),
+            ..micro_core::cmd::Config::default()
+        };
+        let transport = transport_from_config(&config)?;
+        assert!(transport.tls().is_some());
+        assert!(!transport.listen_tls);
+
+        let plain = transport_from_config(&micro_core::cmd::Config::default())?;
+        assert!(plain.tls().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

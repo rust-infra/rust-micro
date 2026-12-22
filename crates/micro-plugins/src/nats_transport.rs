@@ -53,6 +53,12 @@ impl NatsTransport {
         self
     }
 
+    /// TLS settings, when enabled.
+    #[must_use]
+    pub fn tls(&self) -> Option<&TlsOptions> {
+        self.connection.tls()
+    }
+
     /// Sets the send and receive timeout. A zero duration disables it.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

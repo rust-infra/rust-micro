@@ -530,6 +530,10 @@ impl Config {
 
     /// Builds the configured transport.
     ///
+    /// Client TLS options apply to outbound RPC dials. They do not enable TLS
+    /// on built-in HTTP or gRPC listeners; supply a transport constructed with
+    /// TLS when the service itself must serve TLS.
+    ///
     /// # Errors
     /// Fails for an unknown driver name or invalid TLS configuration.
     pub fn build_transport(&self) -> Result<Arc<dyn Transport>> {
@@ -543,7 +547,9 @@ impl Config {
                 let version = self.http_version.parse()?;
                 let transport = match self.tls_options()? {
                     Some(tls) => {
-                        crate::transport::http::HttpTransport::with_version_and_tls(version, tls)
+                        crate::transport::http::HttpTransport::with_version_and_outbound_tls(
+                            version, tls,
+                        )
                     }
                     None => crate::transport::http::HttpTransport::with_version(version),
                 };
@@ -800,6 +806,96 @@ mod tests {
             ..Config::default()
         };
         assert!(missing_key.tls_options().is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "http-transport")]
+    #[tokio::test]
+    async fn http_tls_config_applies_to_dials_not_listeners() -> Result<()> {
+        use crate::transport::{Message, TlsOptions, Transport, http::HttpTransport};
+
+        let generated = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+        ])
+        .expect("generate certificate");
+        let certificate = generated.cert.pem();
+        let key = generated.signing_key.serialize_pem();
+        let dir =
+            std::env::temp_dir().join(format!("rust-micro-cmd-tls-{}", crate::util::unique_id("")));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, certificate.as_bytes()).expect("write ca");
+
+        let config = Config {
+            transport: "http".to_owned(),
+            tls_ca: ca.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let transport = config.build_transport().expect("transport");
+
+        let mut listener = transport.listen("127.0.0.1:0").await.expect("listen");
+        let address = listener.addr().to_string();
+        let server = tokio::spawn(async move {
+            let mut socket = listener.accept().await.expect("accept");
+            let frame = socket.recv().await.expect("server recv");
+            assert_eq!(frame.body, bytes::Bytes::from_static(b"plain"));
+            let mut reply = Message::default();
+            reply.body = bytes::Bytes::from_static(b"ok");
+            socket.send(reply).await.expect("server send");
+        });
+        let mut plain = HttpTransport::new()
+            .without_proxy()
+            .dial(&address)
+            .await
+            .expect("plaintext dial");
+        let mut frame = Message::default();
+        frame.body = bytes::Bytes::from_static(b"plain");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            plain.send(frame).await.expect("send");
+            assert_eq!(
+                plain.recv().await.expect("recv").body,
+                bytes::Bytes::from_static(b"ok")
+            );
+        })
+        .await
+        .expect("listener must stay plaintext");
+        server.await.expect("server task");
+
+        let server_transport = HttpTransport::with_tls(TlsOptions {
+            certificate_pem: Some(certificate.into_bytes()),
+            private_key_pem: Some(key.into_bytes()),
+            ..TlsOptions::default()
+        })
+        .without_proxy();
+        let mut listener = server_transport
+            .listen("127.0.0.1:0")
+            .await
+            .expect("tls listen");
+        let address = listener.addr().to_string();
+        let server = tokio::spawn(async move {
+            let mut socket = listener.accept().await.expect("accept");
+            let frame = socket.recv().await.expect("server recv");
+            assert_eq!(frame.body, bytes::Bytes::from_static(b"tls"));
+            let mut reply = Message::default();
+            reply.body = bytes::Bytes::from_static(b"ok");
+            socket.send(reply).await.expect("server send");
+        });
+        let mut tls = transport.dial(&address).await.expect("outbound tls dial");
+        let mut frame = Message::default();
+        frame.body = bytes::Bytes::from_static(b"tls");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tls.send(frame).await.expect("send");
+            assert_eq!(
+                tls.recv().await.expect("recv").body,
+                bytes::Bytes::from_static(b"ok")
+            );
+        })
+        .await
+        .expect("outbound dial must use tls");
+        server.await.expect("server task");
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

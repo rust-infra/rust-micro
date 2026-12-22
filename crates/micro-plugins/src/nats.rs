@@ -220,9 +220,21 @@ pub fn register() {
                         .flatten()
                 })
                 .unwrap_or_default();
-            Ok(Arc::new(NatsTransport::new(address)) as Arc<dyn micro_core::transport::Transport>)
+            let transport = transport_from_config(config, address)?;
+            Ok(Arc::new(transport) as Arc<dyn micro_core::transport::Transport>)
         }),
     );
+}
+
+fn transport_from_config(
+    config: &micro_core::cmd::Config,
+    address: impl Into<String>,
+) -> Result<NatsTransport> {
+    let transport = NatsTransport::new(address);
+    Ok(match config.tls_options()? {
+        Some(tls) => transport.with_tls(tls),
+        None => transport,
+    })
 }
 
 #[cfg(test)]
@@ -274,5 +286,29 @@ mod tests {
             .expect("default roots");
         micro_core::transport::tls::client_config(&micro_core::transport::TlsOptions::insecure())
             .expect("insecure");
+    }
+
+    #[test]
+    fn transport_factory_applies_tls_from_config() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-micro-nats-tls-{}",
+            micro_core::util::unique_id("")
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, b"ca").expect("write ca");
+
+        let config = micro_core::cmd::Config {
+            tls_ca: ca.to_string_lossy().into_owned(),
+            ..micro_core::cmd::Config::default()
+        };
+        let transport = transport_from_config(&config, "127.0.0.1:4222")?;
+        assert!(transport.tls().is_some());
+
+        let plain = transport_from_config(&micro_core::cmd::Config::default(), "127.0.0.1:4222")?;
+        assert!(plain.tls().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

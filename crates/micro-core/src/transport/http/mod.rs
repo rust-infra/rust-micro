@@ -48,6 +48,7 @@ use tls::{client_tls_config, host_part, server_tls_config};
 pub struct HttpTransport {
     version: HttpVersion,
     tls: Option<Arc<TlsOptions>>,
+    listen_tls: bool,
     proxy: ProxyMode,
 }
 
@@ -64,26 +65,59 @@ impl HttpTransport {
         Self {
             version,
             tls: None,
+            listen_tls: false,
             proxy: ProxyMode::Environment,
         }
     }
 
-    /// Creates an HTTP/1.1 transport with TLS.
+    /// Creates an HTTP/1.1 transport with TLS for dials and listeners.
     #[must_use]
     pub fn with_tls(tls: TlsOptions) -> Self {
         Self {
             version: HttpVersion::Http1,
             tls: Some(Arc::new(tls)),
+            listen_tls: true,
             proxy: ProxyMode::Environment,
         }
     }
 
-    /// Creates a transport with an explicit outbound version and TLS.
+    /// Creates a transport with an explicit outbound version and TLS for dials
+    /// and listeners.
     #[must_use]
     pub fn with_version_and_tls(version: HttpVersion, tls: TlsOptions) -> Self {
         Self {
             version,
             tls: Some(Arc::new(tls)),
+            listen_tls: true,
+            proxy: ProxyMode::Environment,
+        }
+    }
+
+    /// Creates an HTTP/1.1 transport that uses TLS for outbound dials only.
+    ///
+    /// Listeners stay plaintext; use [`Self::with_tls`] to enable TLS for both
+    /// dials and listeners.
+    #[must_use]
+    pub fn with_outbound_tls(tls: TlsOptions) -> Self {
+        Self {
+            version: HttpVersion::Http1,
+            tls: Some(Arc::new(tls)),
+            listen_tls: false,
+            proxy: ProxyMode::Environment,
+        }
+    }
+
+    /// Creates a transport with an explicit outbound version and TLS for
+    /// outbound dials only.
+    ///
+    /// Listeners stay plaintext; use [`Self::with_version_and_tls`] to enable
+    /// TLS for both dials and listeners.
+    #[must_use]
+    pub fn with_version_and_outbound_tls(version: HttpVersion, tls: TlsOptions) -> Self {
+        Self {
+            version,
+            tls: Some(Arc::new(tls)),
+            listen_tls: false,
             proxy: ProxyMode::Environment,
         }
     }
@@ -108,7 +142,7 @@ impl HttpTransport {
         self.version
     }
 
-    /// TLS options, when enabled.
+    /// Outbound TLS options, when enabled.
     #[must_use]
     pub fn tls(&self) -> Option<&TlsOptions> {
         self.tls.as_deref()
@@ -202,7 +236,7 @@ impl Transport for HttpTransport {
             )
         })?;
         let bound = listener.local_addr()?;
-        let acceptor = match &self.tls {
+        let acceptor = match self.tls.as_deref().filter(|_| self.listen_tls) {
             Some(options) => Some(TlsAcceptor::from(Arc::new(server_tls_config(
                 options,
                 &bound.to_string(),
@@ -370,9 +404,10 @@ mod tests {
         );
     }
 
-    async fn roundtrip(version: HttpVersion) {
-        let server_transport = HttpTransport::with_version(version);
-        let client_transport = HttpTransport::with_version(version);
+    async fn roundtrip_transports(
+        server_transport: HttpTransport,
+        client_transport: HttpTransport,
+    ) {
         let mut listener = server_transport
             .listen("127.0.0.1:0")
             .await
@@ -403,6 +438,14 @@ mod tests {
 
         let response = client.await.expect("join");
         assert_eq!(response.body, Bytes::from_static(b"pong"));
+    }
+
+    async fn roundtrip(version: HttpVersion) {
+        roundtrip_transports(
+            HttpTransport::with_version(version),
+            HttpTransport::with_version(version),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -514,42 +557,39 @@ mod tests {
                 ..TlsOptions::default()
             },
         );
-        let client_transport = HttpTransport::with_version_and_tls(
+        let client_transport = HttpTransport::with_version_and_outbound_tls(
             version,
             TlsOptions {
                 trusted_ca_pem: Some(certificate.into_bytes()),
                 ..TlsOptions::default()
             },
         );
-        let mut listener = server_transport
-            .listen("127.0.0.1:0")
-            .await
-            .expect("listen");
-        let address = listener.addr().to_string();
+        roundtrip_transports(server_transport, client_transport).await;
+    }
 
-        let client = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                let mut socket = client_transport.dial(&address).await.expect("dial");
-                let mut frame = Message::default();
-                frame.header_set("Micro-Endpoint", "Greeter.Hello");
-                frame.body = Bytes::from_static(b"ping");
-                socket.send(frame).await.expect("send");
-                socket.recv().await.expect("recv")
-            },
-            tracing::Span::current(),
-        ));
+    #[tokio::test]
+    async fn outbound_tls_keeps_the_listener_plaintext() {
+        let server_transport = HttpTransport::with_version_and_outbound_tls(
+            HttpVersion::Http1,
+            TlsOptions::insecure(),
+        );
+        let client_transport = HttpTransport::with_version(HttpVersion::Http1);
+        roundtrip_transports(server_transport, client_transport).await;
+    }
 
-        let mut server_socket = listener.accept().await.expect("accept");
-        let frame = server_socket.recv().await.expect("server recv");
-        assert_eq!(frame.body, Bytes::from_static(b"ping"));
-        assert_eq!(frame.header_get("Micro-Endpoint"), Some("Greeter.Hello"));
-
-        let mut reply = Message::default();
-        reply.body = Bytes::from_static(b"pong");
-        server_socket.send(reply).await.expect("server send");
-
-        let response = client.await.expect("join");
-        assert_eq!(response.body, Bytes::from_static(b"pong"));
+    #[tokio::test]
+    async fn outbound_tls_still_secures_dials() {
+        let (certificate, key) = self_signed_pem();
+        let server_transport = HttpTransport::with_tls(TlsOptions {
+            certificate_pem: Some(certificate.clone().into_bytes()),
+            private_key_pem: Some(key.into_bytes()),
+            ..TlsOptions::default()
+        });
+        let client_transport = HttpTransport::with_outbound_tls(TlsOptions {
+            trusted_ca_pem: Some(certificate.into_bytes()),
+            ..TlsOptions::default()
+        });
+        roundtrip_transports(server_transport, client_transport).await;
     }
 
     #[tokio::test]
@@ -560,6 +600,19 @@ mod tests {
     #[tokio::test]
     async fn tls_h2c_roundtrip() {
         tls_roundtrip(HttpVersion::H2c).await;
+    }
+
+    #[test]
+    fn tls_modes_set_listener_policy() {
+        assert!(HttpTransport::with_tls(TlsOptions::default()).listen_tls);
+        assert!(
+            HttpTransport::with_version_and_tls(HttpVersion::H2c, TlsOptions::default()).listen_tls
+        );
+        assert!(!HttpTransport::with_outbound_tls(TlsOptions::default()).listen_tls);
+        assert!(
+            !HttpTransport::with_version_and_outbound_tls(HttpVersion::H2c, TlsOptions::default())
+                .listen_tls
+        );
     }
 
     #[tokio::test]
