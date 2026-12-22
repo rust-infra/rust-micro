@@ -51,8 +51,6 @@ pub mod redis;
 mod registry_watch;
 #[cfg(feature = "sql")]
 pub mod sql;
-#[cfg(any(feature = "kafka", feature = "nats", feature = "redis"))]
-mod wire;
 
 /// A driver and whether this build can use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -105,12 +105,12 @@ fn encode(message: Message) -> Result<Bytes> {
         header: message.header,
         body: message.body,
     };
-    crate::wire::encode(&envelope).map(Bytes::from)
+    micro_core::broker::wire::encode(&envelope).map(Bytes::from)
 }
 
 fn decode(payload: &[u8]) -> Result<Message> {
-    let message = crate::wire::try_decode(payload)
-        .map_err(|err| Error::bad_request("go.micro.transport.nats", err))?;
+    let message = micro_core::broker::wire::decode(payload)
+        .map_err(|err| Error::bad_request("go.micro.transport.nats", err.detail))?;
     Ok(Message {
         header: message.header,
         body: message.body,

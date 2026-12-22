@@ -18,13 +18,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use base64::Engine as _;
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber};
+use super::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber, wire};
 use crate::{
     errors::{Error, Result},
     registry::{Node, RegisterOptions, Registry, Service},
@@ -36,22 +34,6 @@ const REGISTER_TTL: u64 = 60;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct WireMessage {
-    #[serde(default, rename = "Header", deserialize_with = "null_default")]
-    header: BTreeMap<String, String>,
-    #[serde(default, rename = "Body", deserialize_with = "null_default")]
-    body: String,
-}
 
 #[derive(Clone)]
 struct Subscription {
@@ -249,14 +231,11 @@ impl Broker for HttpBroker {
                 "topic is required",
             ));
         }
-        let mut header = message.header;
-        header.insert("Micro-Topic".to_owned(), topic.to_owned());
-        let wire = WireMessage {
-            header,
-            body: encode_base64(&message.body),
-        };
-        let body = serde_json::to_vec(&wire)
-            .map_err(|err| Error::internal_server_error("go.micro.broker.http", err.to_string()))?;
+        let mut message = message;
+        message
+            .header
+            .insert("Micro-Topic".to_owned(), topic.to_owned());
+        let body = wire::encode(&message)?;
         let services = match self.inner.registry.get_services(SERVICE_NAME).await {
             Ok(services) => services,
             Err(err) if err.code == 404 => return Ok(()),
@@ -457,20 +436,20 @@ async fn handle_publish(
         }
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let wire: WireMessage = match serde_json::from_slice(&body) {
-        Ok(wire) => wire,
+    let message = match wire::decode(&body) {
+        Ok(message) => message,
         Err(err) => {
             tracing::debug!(error = %err, "HTTP broker message rejected");
             return broker_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Error::internal_server_error(
                     "go.micro.broker",
-                    format!("Error parsing request body: {err}"),
+                    format!("Error parsing request body: {}", err.detail),
                 ),
             );
         }
     };
-    let Some(topic) = wire
+    let Some(topic) = message
         .header
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("Micro-Topic"))
@@ -494,22 +473,6 @@ async fn handle_publish(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let message = match decode_base64(&wire.body) {
-        Ok(body) => Message {
-            header: wire.header,
-            body,
-        },
-        Err(err) => {
-            tracing::debug!(error = %err, "HTTP broker body rejected");
-            return broker_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Error::internal_server_error(
-                    "go.micro.broker",
-                    format!("Error parsing request body: {err}"),
-                ),
-            );
-        }
-    };
     let event = Event {
         id: id.unwrap_or_else(|| crate::util::unique_id("")),
         topic,
@@ -560,17 +523,6 @@ async fn post_json(client: &reqwest::Client, address: &str, path: &str, body: &[
     Ok(())
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-fn decode_base64(value: &str) -> Result<bytes::Bytes> {
-    base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .map(bytes::Bytes::from)
-        .map_err(|err| Error::bad_request("go.micro.broker.http", format!("invalid base64: {err}")))
-}
-
 struct HttpSubscriber {
     broker: HttpBroker,
     topic: String,
@@ -603,25 +555,6 @@ mod tests {
 
     use super::*;
     use crate::registry::memory::MemoryRegistry;
-
-    #[test]
-    fn base64_roundtrip() {
-        for value in [b"hello".as_slice(), b"a".as_slice(), br#""json"#.as_slice()] {
-            assert_eq!(
-                decode_base64(&encode_base64(value)).expect("decode"),
-                bytes::Bytes::copy_from_slice(value)
-            );
-        }
-    }
-
-    #[test]
-    fn wire_message_accepts_missing_or_null_fields() {
-        for raw in [r#"{}"#, r#"{"Header":null,"Body":null}"#] {
-            let wire: WireMessage = serde_json::from_str(raw).expect("wire message");
-            assert!(wire.header.is_empty());
-            assert!(wire.body.is_empty());
-        }
-    }
 
     #[tokio::test]
     async fn malformed_messages_return_500_like_go() {

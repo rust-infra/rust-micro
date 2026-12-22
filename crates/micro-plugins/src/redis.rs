@@ -60,7 +60,8 @@ fn message_event(message: &redis::Msg) -> std::result::Result<Event, String> {
     Ok(Event {
         id: micro_core::util::unique_id("redis"),
         topic: message.get_channel_name().to_owned(),
-        message: crate::wire::try_decode(message.get_payload_bytes())?,
+        message: micro_core::broker::wire::decode(message.get_payload_bytes())
+            .map_err(|err| err.detail)?,
         timestamp: micro_core::util::unix_seconds(),
     })
 }
@@ -103,7 +104,7 @@ impl Broker for RedisBroker {
         err
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
-        let payload = crate::wire::encode(&message)?;
+        let payload = micro_core::broker::wire::encode(&message)?;
         let mut connection = self.connection().await?;
         let _: i64 = connection
             .publish(topic, payload)
@@ -190,7 +191,7 @@ mod tests {
             ..Message::default()
         };
         message.header_set("X-Test", "1");
-        let payload = crate::wire::encode(&message).expect("encode");
+        let payload = micro_core::broker::wire::encode(&message).expect("encode");
         let event = message_event(&redis_msg(b"orders.created", payload)).expect("event");
         assert_eq!(event.topic, "orders.created");
         assert_eq!(event.message, message);

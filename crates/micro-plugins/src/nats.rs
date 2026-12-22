@@ -80,7 +80,7 @@ fn message_event(message: &async_nats::Message) -> std::result::Result<Event, St
     Ok(Event {
         id: micro_core::util::unique_id("nats"),
         topic: message.subject.to_string(),
-        message: crate::wire::try_decode(&message.payload)?,
+        message: micro_core::broker::wire::decode(&message.payload).map_err(|err| err.detail)?,
         timestamp: micro_core::util::unix_seconds(),
     })
 }
@@ -153,7 +153,7 @@ impl Broker for NatsBroker {
         err
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
-        let payload = crate::wire::encode(&message)?;
+        let payload = micro_core::broker::wire::encode(&message)?;
         let client = self.client().await?;
         client
             .publish(topic.to_owned(), bytes::Bytes::from(payload))
@@ -275,7 +275,7 @@ mod tests {
         payload_message.header_set("X-Test", "yes");
         let event = message_event(&nats_message(
             "orders.created",
-            bytes::Bytes::from(crate::wire::encode(&payload_message).expect("encode")),
+            bytes::Bytes::from(micro_core::broker::wire::encode(&payload_message).expect("encode")),
         ))
         .expect("event");
         assert_eq!(event.topic, "orders.created");

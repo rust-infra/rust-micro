@@ -132,7 +132,7 @@ fn record_message(record: &ConsumerRecord) -> std::result::Result<Option<Message
     let Some(value) = record.value.as_deref() else {
         return Ok(None);
     };
-    let mut message = crate::wire::try_decode(value)?;
+    let mut message = micro_core::broker::wire::decode(value).map_err(|err| err.detail)?;
     for (key, value) in &record.headers {
         let value = value
             .as_deref()
@@ -188,7 +188,7 @@ impl Broker for KafkaBroker {
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         self.ensure_topic(topic).await?;
-        let payload = crate::wire::encode(&message)?;
+        let payload = micro_core::broker::wire::encode(&message)?;
         let producer = self.producer().await?;
         let _ = producer
             .send(Record::new(topic, bytes::Bytes::from(payload)))

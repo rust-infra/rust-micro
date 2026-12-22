@@ -14,7 +14,6 @@ categories.workspace = true
 [dependencies]
 async-nats = { version = "0.53", optional = true }
 async-trait.workspace = true
-base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 etcd-client = { workspace = true, optional = true, features = ["tls-ring", "tls-webpki-roots"] }
@@ -38,6 +37,9 @@ tonic = { workspace = true, optional = true, features = ["tls-ring", "tls-native
 tonic-prost = { workspace = true, optional = true }
 tracing.workspace = true
 x509-parser = { version = "0.18", optional = true }
+
+[dev-dependencies]
+base64.workspace = true
 
 [build-dependencies]
 prost-build = { version = "0.14", default-features = false }
@@ -66,7 +68,6 @@ etcd = ["dep:etcd-client", "micro-core/tls", "dep:serde_json", "dep:tokio"]
 consul = ["dep:flate2", "dep:hex", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
 nats = [
     "dep:async-nats",
-    "dep:base64",
     "dep:bytes",
     "dep:futures-util",
     "micro-core/tls",
@@ -74,7 +75,7 @@ nats = [
     "dep:serde_json",
     "dep:tokio",
 ]
-redis = ["dep:base64", "dep:bytes", "dep:futures-util", "dep:redis", "dep:serde", "dep:serde_json", "dep:tokio"]
-rabbitmq = ["dep:base64", "dep:bytes", "dep:chrono", "dep:futures-util", "dep:lapin", "dep:serde", "dep:serde_json", "dep:tokio"]
-kafka = ["dep:base64", "dep:bytes", "dep:krafka", "dep:serde", "dep:serde_json", "dep:tokio"]
+redis = ["dep:bytes", "dep:futures-util", "dep:redis", "dep:serde", "dep:serde_json", "dep:tokio"]
+rabbitmq = ["dep:bytes", "dep:chrono", "dep:futures-util", "dep:lapin", "dep:serde", "dep:serde_json", "dep:tokio"]
+kafka = ["dep:bytes", "dep:krafka", "dep:serde", "dep:serde_json", "dep:tokio"]
 sql = ["dep:sqlx", "dep:tokio"]

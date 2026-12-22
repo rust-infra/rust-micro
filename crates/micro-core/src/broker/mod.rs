@@ -13,6 +13,7 @@ use crate::errors::Result;
 
 pub mod http;
 pub mod memory;
+pub mod wire;
 
 /// One published message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
