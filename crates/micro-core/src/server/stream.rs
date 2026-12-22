@@ -6,11 +6,10 @@ use crate::{
     codec,
     context::Context,
     errors::{Error, Result},
-    transport::{Message as Frame, Socket},
+    transport::{Message as Frame, Socket, headers},
 };
 
 use super::EOS;
-use super::serve::set_response_header;
 
 /// A bidirectional server stream.
 pub struct Stream {
@@ -166,28 +165,15 @@ impl Stream {
     }
 
     fn response_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
-        let mut frame = Frame::default();
-        let metadata = self.context.response_metadata();
-        for (key, value) in metadata.iter() {
-            let lower = key.to_ascii_lowercase();
-            if lower == "content-type" || lower.starts_with("micro-") {
-                continue;
-            }
-            frame.header_set(key, value);
-        }
-        set_response_header(&mut frame, "Micro-Id", &self.id);
-        set_response_header(&mut frame, "Micro-Service", &self.service);
-        set_response_header(&mut frame, "Micro-Endpoint", &self.endpoint);
-        set_response_header(&mut frame, "Micro-Method", &self.endpoint);
-        set_response_header(&mut frame, "Micro-Stream", &self.id);
-        if !body.is_empty() {
-            frame.header_set("Content-Type", &self.content_type);
-        }
-        if let Some(error) = error {
-            frame.header_set("Micro-Error", error);
-        }
-        frame.body = body;
-        frame
+        headers::stream_response(
+            &self.context.response_metadata(),
+            &self.service,
+            &self.endpoint,
+            &self.id,
+            &self.content_type,
+            body,
+            error,
+        )
     }
 
     pub(super) async fn finish(&mut self, error: Option<Error>) -> Result<()> {

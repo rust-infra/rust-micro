@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -8,7 +8,7 @@ use crate::{
     errors::{Error, Result},
     metadata::Metadata,
     trace::TraceStore,
-    transport::Message as Frame,
+    transport::headers,
 };
 
 use super::retry::RetryPolicy;
@@ -52,7 +52,7 @@ impl Client {
     ) -> Result<Bytes> {
         let node = self.select_node_with(service, settings).await?;
         let id = self.next_id();
-        let mut frame = unary_frame(
+        let mut frame = headers::unary_request(
             ctx,
             service,
             endpoint,
@@ -159,84 +159,6 @@ impl CallHandler for TracedCall {
         self.store.record(trace.finish(result.as_ref().err()));
         result
     }
-}
-fn apply_request_headers(
-    frame: &mut Frame,
-    context: &Context,
-    content_type: &str,
-    timeout: Option<Duration>,
-    include_stream: bool,
-) {
-    for (key, value) in context.metadata().iter() {
-        // Go drops the pub/sub topic for unary calls only; all other metadata,
-        // including Micro-Stream, is copied. Stream opens copy everything.
-        if !include_stream && key.eq_ignore_ascii_case("Micro-Topic") {
-            continue;
-        }
-        frame.header_set(key, value);
-    }
-    #[cfg(feature = "otel")]
-    if frame.header_get("traceparent").is_none()
-        && let (Some(trace), Some(span)) = (
-            context.value("Micro-Trace-Id"),
-            context.value("Micro-Span-Id"),
-        )
-        && let Some(traceparent) = crate::otel::traceparent(trace, span, true)
-    {
-        frame.header_set("traceparent", traceparent);
-    }
-    frame.header_set("Content-Type", content_type);
-    frame.header_set("Accept", content_type);
-    if let Some(timeout) = timeout {
-        frame.header_set(
-            "Timeout",
-            timeout.as_nanos().min(u128::from(u64::MAX)).to_string(),
-        );
-    }
-}
-
-pub(super) fn unary_frame(
-    context: &Context,
-    service: &str,
-    endpoint: &str,
-    id: &str,
-    content_type: &str,
-    body: Bytes,
-    timeout: Duration,
-) -> Frame {
-    let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, Some(timeout), false);
-    frame.header_set("Micro-Service", service);
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Id", id);
-    frame.body = body;
-    frame
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn request_frame_for(
-    context: &Context,
-    service: &str,
-    endpoint: &str,
-    id: &str,
-    content_type: &str,
-    body: Bytes,
-    error: Option<&str>,
-    timeout: Option<Duration>,
-) -> Frame {
-    let mut frame = Frame::default();
-    apply_request_headers(&mut frame, context, content_type, timeout, true);
-    frame.header_set("Micro-Service", service);
-    frame.header_set("Micro-Endpoint", endpoint);
-    frame.header_set("Micro-Method", endpoint);
-    frame.header_set("Micro-Id", id);
-    frame.header_set("Micro-Stream", id);
-    if let Some(error) = error {
-        frame.header_set("Micro-Error", error);
-    }
-    frame.body = body;
-    frame
 }
 /// Whether Go's proxy environment is configured for this call.
 pub(super) fn env_proxy_configured(

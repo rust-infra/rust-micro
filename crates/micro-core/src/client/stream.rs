@@ -8,10 +8,10 @@ use crate::{
     codec,
     context::Context,
     errors::{Error, Result},
-    transport::Message as Frame,
+    transport::{Message as Frame, headers},
 };
 
-use super::request::{env_proxy_configured, request_frame_for};
+use super::request::env_proxy_configured;
 use super::retry::RetryPolicy;
 use super::{CallSettings, Client};
 
@@ -51,7 +51,7 @@ impl Client {
                 let id = self.next_id();
                 let node = self.select_node_with(service, settings).await?;
                 let mut socket = self.dial_socket(&node.address, settings).await?;
-                let initial = request_frame_for(
+                let initial = headers::stream_request(
                     ctx,
                     service,
                     endpoint,
@@ -210,7 +210,7 @@ impl Stream {
     }
 
     fn request_frame(&self, body: Bytes, error: Option<&str>) -> Frame {
-        request_frame_for(
+        headers::stream_request(
             &self.context,
             &self.service,
             &self.endpoint,

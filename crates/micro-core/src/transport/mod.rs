@@ -14,6 +14,8 @@ use crate::errors::Result;
 
 pub mod memory;
 
+pub(crate) mod headers;
+
 #[cfg(feature = "tls")]
 pub mod tls;
 

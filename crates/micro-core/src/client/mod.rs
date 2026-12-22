@@ -614,7 +614,7 @@ mod tests {
         },
     };
 
-    use super::request::{env_proxy_configured, request_frame_for, unary_frame};
+    use super::request::env_proxy_configured;
 
     struct EchoStream;
 
@@ -1280,63 +1280,6 @@ mod tests {
         assert!(env_proxy_configured(Some("go.micro.proxy"), None, None));
         assert!(env_proxy_configured(None, Some("go.micro.network"), None));
         assert!(env_proxy_configured(None, None, Some("127.0.0.1:9000")));
-    }
-
-    #[test]
-    fn request_frames_follow_go_header_rules() {
-        let mut context = Context::new("42");
-        context.set_value("Micro-Topic", "orders");
-        context.set_value("Micro-Service", "spoofed");
-        context.set_value("Micro-Stream", "stream-1");
-        context.set_value("Content-Type", "text/plain");
-        context.set_value("X-Custom", "yes");
-
-        let unary = unary_frame(
-            &context,
-            "echo",
-            "Echo.Call",
-            "42",
-            CONTENT_TYPE_JSON,
-            Bytes::new(),
-            Duration::from_secs(5),
-        );
-        assert_eq!(unary.header_get("Micro-Service"), Some("echo"));
-        assert_eq!(unary.header_get("Micro-Endpoint"), Some("Echo.Call"));
-        assert_eq!(unary.header_get("Micro-Method"), Some("Echo.Call"));
-        assert_eq!(unary.header_get("Micro-Id"), Some("42"));
-        assert_eq!(unary.header_get("Content-Type"), Some(CONTENT_TYPE_JSON));
-        assert_eq!(unary.header_get("Accept"), Some(CONTENT_TYPE_JSON));
-        assert_eq!(unary.header_get("Timeout"), Some("5000000000"));
-        assert_eq!(unary.header_get("Micro-Topic"), None);
-        assert_eq!(unary.header_get("Micro-Stream"), Some("stream-1"));
-        assert_eq!(unary.header_get("X-Custom"), Some("yes"));
-
-        let stream = request_frame_for(
-            &context,
-            "echo",
-            "Echo.Stream",
-            "42",
-            CONTENT_TYPE_JSON,
-            Bytes::new(),
-            None,
-            None,
-        );
-        assert_eq!(stream.header_get("Micro-Stream"), Some("42"));
-        assert_eq!(stream.header_get("Micro-Topic"), Some("orders"));
-        assert_eq!(stream.header_get("Accept"), Some(CONTENT_TYPE_JSON));
-        assert_eq!(stream.header_get("Timeout"), None);
-
-        let timed = request_frame_for(
-            &context,
-            "echo",
-            "Echo.Stream",
-            "42",
-            CONTENT_TYPE_JSON,
-            Bytes::new(),
-            None,
-            Some(Duration::from_secs(5)),
-        );
-        assert_eq!(timed.header_get("Timeout"), Some("5000000000"));
     }
 
     #[tokio::test]
