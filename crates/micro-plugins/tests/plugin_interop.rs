@@ -235,11 +235,15 @@ async fn etcd_registry_roundtrip() {
 }
 
 #[cfg(feature = "redis")]
+static REDIS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn redis_broker_roundtrip() {
     if !enabled() {
         return;
     }
+    let _guard = REDIS_TEST_LOCK.lock().await;
     use micro_core::broker::{Broker, Message, handler};
     use micro_plugins::redis::RedisBroker;
 
@@ -269,6 +273,146 @@ async fn redis_broker_roundtrip() {
         .await
         .expect("publish");
     assert_eq!(receive(&mut rx).await.body, "redis");
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_subscription_reconnects_after_disconnect() {
+    if !enabled() {
+        return;
+    }
+    let _guard = REDIS_TEST_LOCK.lock().await;
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::redis::RedisBroker;
+
+    let url = env_or("MICRO_REDIS_URL", "redis://127.0.0.1:6379");
+    let broker = RedisBroker::new(url.clone());
+    broker.connect().await.expect("connect");
+    let topic = unique("plugin-redis-reconnect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscription = broker
+        .subscribe(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"before"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish before");
+    assert_eq!(receive(&mut rx).await.body, "before");
+
+    let client = redis::Client::open(url.as_str()).expect("redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("admin connection");
+    let killed: i64 = redis::cmd("CLIENT")
+        .arg("KILL")
+        .arg("TYPE")
+        .arg("pubsub")
+        .query_async(&mut connection)
+        .await
+        .expect("kill pubsub clients");
+    assert!(killed >= 1, "expected to kill the subscriber connection");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from_static(b"after"),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish after");
+        if let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+        {
+            assert_eq!(message.body, "after");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "redis subscription did not reconnect"
+        );
+    }
+    subscription.unsubscribe().await.expect("unsubscribe");
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_publish_reconnects_after_disconnect() {
+    if !enabled() {
+        return;
+    }
+    let _guard = REDIS_TEST_LOCK.lock().await;
+    use micro_core::broker::{Broker, Message};
+    use micro_plugins::redis::RedisBroker;
+
+    let url = env_or("MICRO_REDIS_URL", "redis://127.0.0.1:6379");
+    let broker = RedisBroker::new(url.clone());
+    broker.connect().await.expect("connect");
+    let topic = unique("plugin-redis-publish-reconnect");
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"before"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish before");
+
+    let client = redis::Client::open(url.as_str()).expect("redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("admin connection");
+    let killed: i64 = redis::cmd("CLIENT")
+        .arg("KILL")
+        .arg("TYPE")
+        .arg("normal")
+        .arg("SKIPME")
+        .arg("yes")
+        .query_async(&mut connection)
+        .await
+        .expect("kill normal clients");
+    assert!(killed >= 1, "expected to kill the publish connection");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from_static(b"after"),
+                    ..Message::default()
+                },
+            )
+            .await
+        {
+            Ok(()) => break,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("redis publish did not reconnect: {err}"),
+        }
+    }
 }
 
 #[cfg(feature = "nats")]

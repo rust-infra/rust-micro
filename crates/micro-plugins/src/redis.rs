@@ -1,6 +1,6 @@
 //! Redis pub/sub broker driver.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
@@ -8,13 +8,19 @@ use micro_core::{
     broker::{Broker, Event, Handler, Message, Subscriber},
     errors::{Error, Result},
 };
-use redis::AsyncCommands as _;
-use tokio::{sync::Mutex, task::JoinHandle};
+use redis::{AsyncCommands as _, aio::ConnectionManager};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
+
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// Redis broker.
 pub struct RedisBroker {
     url: String,
-    connection: Mutex<Option<redis::aio::MultiplexedConnection>>,
+    connection: Mutex<Option<ConnectionManager>>,
+    closed: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for RedisBroker {
@@ -30,6 +36,7 @@ impl RedisBroker {
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         let url = url.into();
+        let (closed, _) = watch::channel(false);
         Self {
             url: if url.is_empty() {
                 "redis://127.0.0.1:6379".to_owned()
@@ -37,10 +44,11 @@ impl RedisBroker {
                 url
             },
             connection: Mutex::new(None),
+            closed,
         }
     }
 
-    async fn connection(&self) -> Result<redis::aio::MultiplexedConnection> {
+    async fn connection(&self) -> Result<ConnectionManager> {
         let mut connection = self.connection.lock().await;
         if let Some(connection) = connection.as_ref() {
             return Ok(connection.clone());
@@ -48,11 +56,95 @@ impl RedisBroker {
         let client = redis::Client::open(self.url.as_str())
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
         let connected = client
-            .get_multiplexed_async_connection()
+            .get_connection_manager()
             .await
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
         *connection = Some(connected.clone());
         Ok(connected)
+    }
+}
+
+async fn open_subscription(
+    client: &redis::Client,
+    topic: &str,
+) -> Result<redis::aio::PubSubStream> {
+    let mut pubsub = client
+        .get_async_pubsub()
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+    pubsub
+        .subscribe(topic)
+        .await
+        .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
+    Ok(pubsub.into_on_message())
+}
+
+async fn run_subscription(
+    mut stream: redis::aio::PubSubStream,
+    client: redis::Client,
+    topic: String,
+    handler: Handler,
+    mut closed: watch::Receiver<bool>,
+) {
+    loop {
+        if *closed.borrow() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() {
+                        return;
+                    }
+                }
+                message = stream.next() => {
+                    let Some(message) = message else {
+                        break;
+                    };
+                    match message_event(&message) {
+                        Ok(event) => handler(event).await,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "redis broker envelope decode failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        if *closed.borrow() {
+            return;
+        }
+        tracing::warn!(micro.topic = %topic, "redis subscription closed; reconnecting");
+        loop {
+            tokio::select! {
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(RECONNECT_DELAY) => {}
+            }
+            if *closed.borrow() {
+                return;
+            }
+            match open_subscription(&client, &topic).await {
+                Ok(reconnected) => {
+                    if *closed.borrow() {
+                        return;
+                    }
+                    tracing::info!(micro.topic = %topic, "redis subscription reconnected");
+                    stream = reconnected;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        micro.topic = %topic,
+                        error = %err.detail,
+                        "redis subscription reconnect failed; retrying"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -87,12 +179,14 @@ impl Subscriber for RedisSubscriber {
 impl Broker for RedisBroker {
     #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "redis"), err)]
     async fn connect(&self) -> Result<()> {
+        let _ = self.closed.send_replace(false);
         let _ = self.connection().await?;
         Ok(())
     }
 
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "redis"), err)]
     async fn disconnect(&self) -> Result<()> {
+        let _ = self.closed.send_replace(true);
         *self.connection.lock().await = None;
         Ok(())
     }
@@ -122,26 +216,11 @@ impl Broker for RedisBroker {
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
         let client = redis::Client::open(self.url.as_str())
             .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
-        let mut pubsub = client
-            .get_async_pubsub()
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
-        pubsub
-            .subscribe(topic)
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.redis", err.to_string()))?;
-        let mut stream = pubsub.into_on_message();
+        let stream = open_subscription(&client, topic).await?;
+        let topic_owned = topic.to_owned();
+        let closed = self.closed.subscribe();
         let task = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                while let Some(message) = stream.next().await {
-                    match message_event(&message) {
-                        Ok(event) => handler(event).await,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "redis broker envelope decode failed");
-                        }
-                    }
-                }
-            },
+            run_subscription(stream, client, topic_owned, handler, closed),
             tracing::Span::current(),
         ));
         Ok(Box::new(RedisSubscriber {
