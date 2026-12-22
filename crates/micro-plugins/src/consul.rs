@@ -15,7 +15,9 @@ use flate2::{Compression, write::ZlibEncoder};
 use micro_core::{
     errors::{Error, Result},
     registry::{
-        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions,
+        Watcher,
+        merge::{self, MergePolicy},
     },
     util::{unique_id, unix_seconds},
 };
@@ -866,36 +868,37 @@ fn group_versions(
     requested_name: &str,
     entries: impl IntoIterator<Item = ConsulService>,
 ) -> BTreeMap<String, Service> {
-    let mut services: BTreeMap<String, Service> = BTreeMap::new();
-    for entry in entries {
+    let records = entries.into_iter().map(|entry| {
         let (version, _) = decode_version(&entry.tags);
-        let name = if entry.name.is_empty() {
-            requested_name.to_owned()
-        } else {
-            entry.name
-        };
+        let endpoints = decode_endpoints(&entry.tags);
         let metadata = decode_metadata(&entry.tags);
         let metadata = if metadata.is_empty() {
             entry.meta
         } else {
             metadata
         };
-        services
-            .entry(version.clone())
-            .or_insert_with(|| Service {
-                name,
-                version,
-                endpoints: decode_endpoints(&entry.tags),
-                ..Service::default()
-            })
-            .nodes
-            .push(Node {
+        let name = if entry.name.is_empty() {
+            requested_name.to_owned()
+        } else {
+            entry.name
+        };
+        Service {
+            name,
+            version,
+            endpoints,
+            nodes: vec![Node {
                 id: entry.id,
                 address: format!("{}:{}", entry.address, entry.port),
                 metadata,
-            });
-    }
-    services
+            }],
+            ..Service::default()
+        }
+    });
+    merge::group_records(
+        records,
+        |service| service.version.clone(),
+        MergePolicy::APPEND_NODES,
+    )
 }
 
 fn encode(value: &[u8]) -> String {

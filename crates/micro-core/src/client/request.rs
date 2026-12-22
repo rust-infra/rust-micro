@@ -209,28 +209,14 @@ pub(super) fn merge_services(
     name: &str,
     services: Vec<crate::registry::Service>,
 ) -> crate::registry::Service {
+    use crate::registry::merge::MergePolicy;
+
     let mut merged = crate::registry::Service {
         name: name.to_owned(),
         ..Default::default()
     };
     for service in services {
-        for node in service.nodes {
-            if !merged
-                .nodes
-                .iter()
-                .any(|known| known.id == node.id && known.address == node.address)
-            {
-                merged.nodes.push(node);
-            }
-        }
-        for endpoint in service.endpoints {
-            if merged.endpoint(&endpoint.name).is_none() {
-                merged.endpoints.push(endpoint);
-            }
-        }
-        for (key, value) in service.metadata {
-            merged.metadata.entry(key).or_insert(value);
-        }
+        merged.merge_from(service, MergePolicy::CROSS_VERSION);
     }
     merged
 }

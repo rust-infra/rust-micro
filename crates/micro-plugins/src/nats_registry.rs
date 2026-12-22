@@ -15,7 +15,8 @@ use futures_util::StreamExt as _;
 use micro_core::{
     errors::{Error, Result},
     registry::{
-        Endpoint, Event, EventType, Node, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+        Event, EventType, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+        merge::{self, MergePolicy, MetadataConflict},
     },
     util::{unique_id, unix_seconds},
 };
@@ -28,6 +29,10 @@ const DEFAULT_WATCH_TOPIC: &str = "micro.registry.nats.watch";
 const DEFAULT_REGISTER_ACTION: &str = "create";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const QUERY_POLICY: MergePolicy = MergePolicy {
+    metadata: MetadataConflict::Keep,
+    ..MergePolicy::REPLACE_EXISTING
+};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct RegistryResult {
@@ -263,7 +268,7 @@ impl NatsRegistry {
             .map_err(|err| registry_error("flush query", err))?;
 
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let mut services = BTreeMap::<(String, String), Service>::new();
+        let mut services = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -276,15 +281,16 @@ impl NatsRegistry {
             let Ok(service) = serde_json::from_slice::<Service>(&message.payload) else {
                 continue;
             };
-            let key = (service.name.clone(), service.version.clone());
-            if let Some(existing) = services.get_mut(&key) {
-                merge_query_service(existing, service);
-            } else {
-                services.insert(key, service);
-            }
+            services.push(service);
         }
         let _ = subscriber.unsubscribe().await;
-        Ok(services.into_values().collect())
+        Ok(merge::group_records(
+            services,
+            |service| (service.name.clone(), service.version.clone()),
+            QUERY_POLICY,
+        )
+        .into_values()
+        .collect())
     }
 
     async fn publish_event(&self, action: &str, service: Service) -> Result<()> {
@@ -333,7 +339,9 @@ impl Registry for NatsRegistry {
             let mut state = self.state.lock().await;
             let versions = state.services.entry(service.name.clone()).or_default();
             match versions.get_mut(&service.version) {
-                Some(existing) => merge_registration(existing, service.clone()),
+                Some(existing) => {
+                    existing.merge_from(service.clone(), MergePolicy::REPLACE_EXISTING)
+                }
                 None => {
                     versions.insert(service.version.clone(), service.clone());
                 }
@@ -576,45 +584,6 @@ async fn synchronize(client: &Client) -> Result<()> {
             "go.micro.registry.nats",
             "NATS server handshake timed out",
         )),
-    }
-}
-
-fn merge_registration(existing: &mut Service, incoming: Service) {
-    for (key, value) in incoming.metadata {
-        existing.metadata.insert(key, value);
-    }
-    merge_endpoints(&mut existing.endpoints, incoming.endpoints);
-    merge_nodes(&mut existing.nodes, incoming.nodes);
-}
-
-fn merge_query_service(existing: &mut Service, incoming: Service) {
-    for (key, value) in incoming.metadata {
-        existing.metadata.entry(key).or_insert(value);
-    }
-    merge_endpoints(&mut existing.endpoints, incoming.endpoints);
-    merge_nodes(&mut existing.nodes, incoming.nodes);
-}
-
-fn merge_endpoints(existing: &mut Vec<Endpoint>, incoming: Vec<Endpoint>) {
-    for endpoint in incoming {
-        if let Some(current) = existing
-            .iter_mut()
-            .find(|current| current.name == endpoint.name)
-        {
-            *current = endpoint;
-        } else {
-            existing.push(endpoint);
-        }
-    }
-}
-
-fn merge_nodes(existing: &mut Vec<Node>, incoming: Vec<Node>) {
-    for node in incoming {
-        if let Some(current) = existing.iter_mut().find(|current| current.id == node.id) {
-            *current = node;
-        } else {
-            existing.push(node);
-        }
     }
 }
 

@@ -16,11 +16,18 @@ use etcd_client::{
 };
 use micro_core::{
     errors::{Error, Result},
-    registry::{Event, EventType, RegisterOptions, Registry, Service, WatchOptions, Watcher},
+    registry::{
+        Event, EventType, RegisterOptions, Registry, Service, WatchOptions, Watcher,
+        merge::{self, MergePolicy, MetadataConflict},
+    },
 };
 use tokio::sync::Mutex;
 
 const PREFIX: &str = "/micro/registry/";
+const MERGE_POLICY: MergePolicy = MergePolicy {
+    metadata: MetadataConflict::Replace,
+    ..MergePolicy::KEEP_EXISTING
+};
 
 /// etcd registry.
 pub struct EtcdRegistry {
@@ -149,39 +156,6 @@ fn node_path(service: &str, id: &str) -> String {
 
 fn service_path(service: &str) -> String {
     format!("{PREFIX}{}/", service.replace('/', "-"))
-}
-
-fn merge_service(target: &mut Service, mut incoming: Service) {
-    target.metadata.append(&mut incoming.metadata);
-    for endpoint in incoming.endpoints {
-        if !target
-            .endpoints
-            .iter()
-            .any(|known| known.name == endpoint.name)
-        {
-            target.endpoints.push(endpoint);
-        }
-    }
-    for node in incoming.nodes {
-        if !target.nodes.iter().any(|known| known.id == node.id) {
-            target.nodes.push(node);
-        }
-    }
-}
-
-fn group_by_version(values: impl IntoIterator<Item = Service>) -> BTreeMap<String, Service> {
-    let mut services: BTreeMap<String, Service> = BTreeMap::new();
-    for service in values {
-        let entry = services
-            .entry(service.version.clone())
-            .or_insert_with(|| Service {
-                name: service.name.clone(),
-                version: service.version.clone(),
-                ..Service::default()
-            });
-        merge_service(entry, service);
-    }
-    services
 }
 
 fn node_key(service: &str, node: &str) -> String {
@@ -340,11 +314,13 @@ impl Registry for EtcdRegistry {
             .get(service_path(name), Some(GetOptions::new().with_prefix()))
             .await
             .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
-        let services = group_by_version(
+        let services = merge::group_records(
             response
                 .kvs()
                 .iter()
                 .filter_map(|value| serde_json::from_slice::<Service>(value.value()).ok()),
+            |service| service.version.clone(),
+            MERGE_POLICY,
         );
         if services.is_empty() {
             return Err(Error::not_found(
@@ -362,18 +338,14 @@ impl Registry for EtcdRegistry {
             .get(PREFIX, Some(GetOptions::new().with_prefix()))
             .await
             .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
-        let mut services: BTreeMap<String, Service> = BTreeMap::new();
-        for value in response.kvs() {
-            if let Ok(service) = serde_json::from_slice::<Service>(value.value()) {
-                let key = format!("{}@{}", service.name, service.version);
-                let entry = services.entry(key).or_insert_with(|| Service {
-                    name: service.name.clone(),
-                    version: service.version.clone(),
-                    ..Service::default()
-                });
-                merge_service(entry, service);
-            }
-        }
+        let services = merge::group_records(
+            response
+                .kvs()
+                .iter()
+                .filter_map(|value| serde_json::from_slice::<Service>(value.value()).ok()),
+            |service| format!("{}@{}", service.name, service.version),
+            MERGE_POLICY,
+        );
         Ok(services.into_values().collect())
     }
 
@@ -590,67 +562,6 @@ mod tests {
             .await
             .expect_err("empty deregister");
         assert_eq!(error.code, 400);
-    }
-
-    #[test]
-    fn merging_repeated_records_deduplicates_nodes_and_keeps_all_nodes() {
-        let node = Node {
-            id: "node-1".to_owned(),
-            address: "127.0.0.1:1001".to_owned(),
-            ..Node::default()
-        };
-        let mut service = Service {
-            name: "greeter".to_owned(),
-            version: "v1".to_owned(),
-            nodes: vec![node.clone()],
-            ..Service::default()
-        };
-        merge_service(
-            &mut service,
-            Service {
-                name: "greeter".to_owned(),
-                version: "v1".to_owned(),
-                nodes: vec![
-                    node,
-                    Node {
-                        id: "node-2".to_owned(),
-                        address: "127.0.0.1:1002".to_owned(),
-                        ..Node::default()
-                    },
-                ],
-                ..Service::default()
-            },
-        );
-        assert_eq!(service.nodes.len(), 2);
-    }
-
-    #[test]
-    fn groups_multiple_versions_without_mixing_nodes() {
-        let services = group_by_version([
-            Service {
-                name: "greeter".to_owned(),
-                version: "v1".to_owned(),
-                nodes: vec![Node {
-                    id: "v1-node".to_owned(),
-                    address: "127.0.0.1:1001".to_owned(),
-                    ..Node::default()
-                }],
-                ..Service::default()
-            },
-            Service {
-                name: "greeter".to_owned(),
-                version: "v2".to_owned(),
-                nodes: vec![Node {
-                    id: "v2-node".to_owned(),
-                    address: "127.0.0.1:1002".to_owned(),
-                    ..Node::default()
-                }],
-                ..Service::default()
-            },
-        ]);
-        assert_eq!(services.len(), 2);
-        assert_eq!(services["v1"].nodes[0].address, "127.0.0.1:1001");
-        assert_eq!(services["v2"].nodes[0].address, "127.0.0.1:1002");
     }
 
     #[test]

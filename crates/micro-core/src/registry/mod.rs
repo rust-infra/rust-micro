@@ -22,6 +22,7 @@ where
 }
 
 pub mod memory;
+pub mod merge;
 mod schema;
 
 #[cfg(feature = "mdns")]
