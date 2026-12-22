@@ -35,6 +35,24 @@ pub fn canonical_key(key: &str) -> String {
     out
 }
 
+/// Reads a value from an optional canonicalised header map.
+pub(crate) fn get_header<'a>(
+    headers: Option<&'a BTreeMap<String, String>>,
+    key: &str,
+) -> Option<&'a str> {
+    let canonical = canonical_key(key);
+    headers.and_then(|headers| headers.get(&canonical).map(String::as_str))
+}
+
+/// Inserts a value into a canonicalised header map.
+pub(crate) fn set_header(
+    headers: &mut BTreeMap<String, String>,
+    key: impl AsRef<str>,
+    value: impl Into<String>,
+) {
+    headers.insert(canonical_key(key.as_ref()), value.into());
+}
+
 /// Case-canonical, ordered string map.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -146,6 +164,17 @@ mod tests {
         md.set("micro-id", "abc");
         assert_eq!(md.get("Micro-Id"), Some("abc"));
         assert_eq!(md.get("MICRO-ID"), Some("abc"));
+    }
+
+    #[test]
+    fn header_helpers_canonicalise_like_metadata() {
+        let mut headers = BTreeMap::new();
+        set_header(&mut headers, "micro-id", "abc");
+        assert_eq!(get_header(Some(&headers), "MICRO-ID"), Some("abc"));
+        assert_eq!(get_header(None, "Micro-Id"), None);
+
+        set_header(&mut headers, "MICRO-ID", "def");
+        assert_eq!(get_header(Some(&headers), "micro-id"), Some("def"));
     }
 
     #[test]

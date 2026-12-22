@@ -69,18 +69,12 @@ impl Message {
     /// Reads a header value.
     #[must_use]
     pub fn header_get(&self, key: &str) -> Option<&str> {
-        let canonical = crate::metadata::canonical_key(key);
-        self.header
-            .as_ref()
-            .and_then(|headers| headers.get(&canonical).map(String::as_str))
+        crate::metadata::get_header(self.header.as_ref(), key)
     }
 
     /// Inserts a header value.
     pub fn header_set(&mut self, key: impl AsRef<str>, value: impl Into<String>) {
-        let canonical = crate::metadata::canonical_key(key.as_ref());
-        self.header
-            .get_or_insert_with(BTreeMap::new)
-            .insert(canonical, value.into());
+        crate::metadata::set_header(self.header.get_or_insert_with(BTreeMap::new), key, value);
     }
 
     /// Merges metadata into the header map.
