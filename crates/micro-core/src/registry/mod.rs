@@ -23,6 +23,7 @@ where
 
 pub mod memory;
 pub mod merge;
+pub(crate) mod registrar;
 mod schema;
 
 #[cfg(feature = "mdns")]

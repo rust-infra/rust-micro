@@ -67,6 +67,7 @@ pub mod registry;
 pub mod selector;
 pub mod server;
 pub mod service;
+pub(crate) mod shutdown;
 pub mod store;
 pub mod trace;
 pub mod transport;

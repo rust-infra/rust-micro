@@ -1,16 +1,13 @@
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::debug_log::DebugLogStore;
-use crate::errors::Result;
 use crate::registry::Registry;
 use crate::trace::TraceStore;
 use crate::transport::Transport;
 
 use super::HandlerWrapper;
 
-/// Health check run before each re-registration, matching Go's `RegisterCheck`.
-pub type RegisterCheck =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+pub use crate::registry::registrar::RegisterCheck;
 
 /// Server configuration.
 #[derive(Clone)]

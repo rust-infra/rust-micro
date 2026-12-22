@@ -26,6 +26,7 @@ use crate::{
     debug_log::DebugLogStore,
     errors::{Error, Result},
     registry,
+    registry::registrar::Registrar,
     trace::TraceStore,
     transport::Listener,
 };
@@ -59,10 +60,9 @@ pub struct Server {
     listener: Mutex<Option<Box<dyn Listener>>>,
     bound: Arc<RwLock<Option<String>>>,
     running: AtomicBool,
-    registered: Arc<AtomicBool>,
     cancel: Mutex<CancellationToken>,
-    renewal: Mutex<Option<JoinHandle<()>>>,
     accept: Mutex<Option<JoinHandle<()>>>,
+    registrar: Registrar,
     trace: Arc<dyn TraceStore>,
     debug_log: Arc<dyn DebugLogStore>,
     started: SystemTime,
@@ -88,21 +88,32 @@ impl Server {
         if options.id.is_empty() {
             options.id = crate::util::unique_id("");
         }
+        let options = Arc::new(options);
+        let handlers = Arc::new(RwLock::new(BTreeMap::new()));
+        let stream_handlers = Arc::new(RwLock::new(BTreeMap::new()));
+        let subscriber_endpoints = Arc::new(RwLock::new(BTreeMap::new()));
+        let bound = Arc::new(RwLock::new(None));
+        let registrar = registration::registrar(
+            &options,
+            &bound,
+            &handlers,
+            &stream_handlers,
+            &subscriber_endpoints,
+        );
         let trace = Arc::clone(&options.trace);
         let debug_log = Arc::clone(&options.debug_log);
         Self {
-            options: Arc::new(options),
+            options,
             router: None,
-            handlers: Arc::new(RwLock::new(BTreeMap::new())),
-            stream_handlers: Arc::new(RwLock::new(BTreeMap::new())),
-            subscriber_endpoints: Arc::new(RwLock::new(BTreeMap::new())),
+            handlers,
+            stream_handlers,
+            subscriber_endpoints,
             listener: Mutex::new(None),
-            bound: Arc::new(RwLock::new(None)),
+            bound,
             running: AtomicBool::new(false),
-            registered: Arc::new(AtomicBool::new(false)),
             cancel: Mutex::new(CancellationToken::new()),
-            renewal: Mutex::new(None),
             accept: Mutex::new(None),
+            registrar,
             trace,
             debug_log,
             started: SystemTime::now(),
@@ -177,7 +188,7 @@ impl Server {
     /// Whether this node is currently registered.
     #[must_use]
     pub fn is_registered(&self) -> bool {
-        self.registered.load(Ordering::Relaxed)
+        self.registrar.is_registered()
     }
 
     /// Adds a handler.
@@ -292,7 +303,7 @@ impl Server {
             return Ok(());
         }
         // A stopped server carries a cancelled token; replace it so a restarted
-        // server's accept and renewal loops run again.
+        // server's accept loop runs again.
         {
             let mut cancel = self.cancel.lock();
             if cancel.is_cancelled() {
@@ -390,9 +401,7 @@ impl Server {
     pub async fn stop(&self) -> Result<()> {
         self.running.store(false, Ordering::SeqCst);
         self.cancel.lock().cancel();
-        if let Some(handle) = self.renewal.lock().take() {
-            handle.abort();
-        }
+        self.registrar.stop().await;
         let accept = self.accept.lock().take();
         if let Some(handle) = accept
             && let Err(err) = handle.await

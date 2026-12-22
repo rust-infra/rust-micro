@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     errors::{Error, Result},
-    registry::{self, Registry},
+    registry::{self, Registry, registrar::Registrar},
 };
 
 /// An HTTP service backed by an axum router.
@@ -35,10 +35,11 @@ pub struct Service {
     advertise: String,
     metadata: BTreeMap<String, String>,
     shutdown_timeout: Duration,
-    bound: RwLock<Option<SocketAddr>>,
+    bound: Arc<RwLock<Option<SocketAddr>>>,
     running: AtomicBool,
     cancel: Mutex<CancellationToken>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    serve: Mutex<Option<JoinHandle<()>>>,
+    registrar: Mutex<Option<Registrar>>,
 }
 
 impl std::fmt::Debug for Service {
@@ -66,10 +67,11 @@ impl Service {
             advertise: String::new(),
             metadata: BTreeMap::new(),
             shutdown_timeout: Duration::from_secs(10),
-            bound: RwLock::new(None),
+            bound: Arc::new(RwLock::new(None)),
             running: AtomicBool::new(false),
             cancel: Mutex::new(CancellationToken::new()),
-            tasks: Mutex::new(Vec::new()),
+            serve: Mutex::new(None),
+            registrar: Mutex::new(None),
         }
     }
 
@@ -160,7 +162,8 @@ impl Service {
 
         let cancel = CancellationToken::new();
         *self.cancel.lock() = cancel.clone();
-        self.register().await?;
+        let registrar = self.registrar();
+        registrar.register().await?;
 
         let serve_cancel = cancel.clone();
         let router = self.router.clone();
@@ -179,31 +182,8 @@ impl Service {
             tracing::Span::current(),
         ));
 
-        let registry = Arc::clone(&self.registry);
-        let record = self.service_record();
-        let renew_cancel = cancel.clone();
-        let renew = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(10));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        _ = renew_cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            if let Err(err) = registry
-                                .register(record.clone(), registry::RegisterOptions { ttl: 30, ..Default::default() })
-                                .await
-                            {
-                                tracing::warn!(error = %err, "web registry renewal failed");
-                            }
-                        }
-                    }
-                }
-            },
-            tracing::Span::current(),
-        ));
-
-        *self.tasks.lock() = vec![serve, renew];
+        *self.serve.lock() = Some(serve);
+        *self.registrar.lock() = Some(registrar);
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -215,14 +195,12 @@ impl Service {
     pub async fn stop(&self) -> Result<()> {
         self.running.store(false, Ordering::SeqCst);
         self.cancel.lock().cancel();
-        // `start` stores [serve, renew]; cancel the renewal loop immediately,
-        // then let axum's graceful shutdown finish in-flight requests.
-        let mut tasks = std::mem::take(&mut *self.tasks.lock());
-        if let Some(renew) = tasks.pop() {
-            renew.abort();
-            let _ = renew.await;
+        let registrar = self.registrar.lock().take();
+        if let Some(registrar) = &registrar {
+            registrar.stop().await;
         }
-        if let Some(mut serve) = tasks.pop() {
+        let serve = self.serve.lock().take();
+        if let Some(mut serve) = serve {
             match tokio::time::timeout(self.shutdown_timeout, &mut serve).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => tracing::warn!(error = %err, "web server task failed"),
@@ -236,81 +214,92 @@ impl Service {
                 }
             }
         }
-        let record = self.service_record();
+        let result = match &registrar {
+            Some(registrar) => registrar.deregister().await,
+            None => self.registry.deregister(self.service_record()).await,
+        };
         *self.bound.write() = None;
-        self.registry.deregister(record).await
+        result
     }
 
-    /// Runs until `SIGINT`/`SIGTERM`.
+    /// Runs until a termination signal arrives.
     ///
     /// # Errors
     /// Propagates startup failures.
     pub async fn run(&self) -> Result<()> {
         self.start().await?;
-        wait_for_shutdown().await;
+        crate::shutdown::wait_for_shutdown().await;
         self.stop().await
     }
 
     /// Registry record for this service.
     #[must_use]
     pub fn service_record(&self) -> registry::Service {
-        let address = if self.advertise.is_empty() {
-            self.address().unwrap_or_default()
-        } else {
-            self.advertise.clone()
-        };
-        let mut metadata = self.metadata.clone();
-        metadata.insert("server".to_owned(), "web".to_owned());
-        metadata.insert("transport".to_owned(), "http".to_owned());
-        registry::Service {
-            name: self.name.clone(),
-            version: self.version.clone(),
-            metadata,
-            endpoints: vec![registry::Endpoint {
-                name: "web".to_owned(),
-                ..registry::Endpoint::default()
-            }],
-            nodes: vec![registry::Node {
-                id: self.id.clone(),
-                address,
-                metadata: BTreeMap::from([("protocol".to_owned(), "http".to_owned())]),
-            }],
-        }
+        build_service_record(
+            &self.name,
+            &self.version,
+            &self.id,
+            &self.advertise,
+            &self.metadata,
+            self.bound.read().as_ref(),
+        )
     }
 
-    async fn register(&self) -> Result<()> {
-        self.registry
-            .register(
-                self.service_record(),
-                registry::RegisterOptions {
-                    ttl: 30,
-                    ..Default::default()
-                },
-            )
-            .await
+    fn registrar(&self) -> Registrar {
+        let name = self.name.clone();
+        let version = self.version.clone();
+        let id = self.id.clone();
+        let advertise = self.advertise.clone();
+        let metadata = self.metadata.clone();
+        let bound = Arc::clone(&self.bound);
+        Registrar::new(
+            Arc::clone(&self.registry),
+            Arc::new(move || {
+                build_service_record(
+                    &name,
+                    &version,
+                    &id,
+                    &advertise,
+                    &metadata,
+                    bound.read().as_ref(),
+                )
+            }),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            None,
+        )
     }
 }
 
-async fn wait_for_shutdown() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(err) => {
-                tracing::warn!(error = %err, "cannot listen for SIGTERM");
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+fn build_service_record(
+    name: &str,
+    version: &str,
+    id: &str,
+    advertise: &str,
+    metadata: &BTreeMap<String, String>,
+    bound: Option<&SocketAddr>,
+) -> registry::Service {
+    let address = if advertise.is_empty() {
+        bound.map(ToString::to_string).unwrap_or_default()
+    } else {
+        advertise.to_owned()
+    };
+    let mut metadata = metadata.clone();
+    metadata.insert("server".to_owned(), "web".to_owned());
+    metadata.insert("transport".to_owned(), "http".to_owned());
+    registry::Service {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        metadata,
+        endpoints: vec![registry::Endpoint {
+            name: "web".to_owned(),
+            ..registry::Endpoint::default()
+        }],
+        nodes: vec![registry::Node {
+            id: id.to_owned(),
+            address,
+            metadata: BTreeMap::from([("protocol".to_owned(), "http".to_owned())]),
+        }],
     }
 }
 

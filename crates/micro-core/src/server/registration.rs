@@ -1,13 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeMap, sync::Arc};
+
+use parking_lot::RwLock;
 
 use crate::{
-    errors::{Error, Result},
-    registry,
+    errors::Result,
+    registry::{self, registrar::Registrar},
 };
-use parking_lot::RwLock;
 
 use super::{Handler, Options, Server, StreamHandler};
 
@@ -35,30 +33,7 @@ impl Server {
             micro.node = %record.nodes.first().map(|n| n.address.clone()).unwrap_or_default(),
             "registering service"
         );
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match self
-                .options
-                .registry
-                .register(record.clone(), self.register_options())
-                .await
-            {
-                Ok(()) => {
-                    self.registered.store(true, Ordering::Relaxed);
-                    self.start_renewal();
-                    return Ok(());
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                    if attempt + 1 < 3 {
-                        tokio::time::sleep(crate::util::go_backoff(attempt + 1)).await;
-                    }
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            Error::service_unavailable("go.micro.server", "registration failed")
-        }))
+        self.registrar.register_with_retries(3).await
     }
 
     /// Deregisters this server's node.
@@ -66,18 +41,7 @@ impl Server {
     /// # Errors
     /// Propagates registry failures.
     pub async fn deregister(&self) -> Result<()> {
-        if let Some(handle) = self.renewal.lock().take() {
-            handle.abort();
-        }
-        let result = self
-            .options
-            .registry
-            .deregister(self.service_record())
-            .await;
-        if result.is_ok() {
-            self.registered.store(false, Ordering::Relaxed);
-        }
-        result
+        self.registrar.deregister().await
     }
 
     /// Runs the configured pre-registration health check.
@@ -85,87 +49,45 @@ impl Server {
     /// # Errors
     /// Propagates the check's error.
     pub(crate) async fn check_registration(&self) -> Result<()> {
-        match &self.options.register_check {
-            Some(check) => check().await,
-            None => Ok(()),
-        }
-    }
-
-    fn register_options(&self) -> registry::RegisterOptions {
-        registry::RegisterOptions {
-            ttl: self.options.register_ttl.as_secs(),
-            ..Default::default()
-        }
+        self.registrar.check().await
     }
 
     pub(crate) fn start_renewal(&self) {
-        let interval = self.options.register_interval;
-        if interval.is_zero() {
-            return;
-        }
-        let token = self.cancel.lock().clone();
-        let mut renewal = self.renewal.lock();
-        if renewal.is_some() {
-            return;
-        }
-        let options = Arc::clone(&self.options);
-        let handlers = Arc::clone(&self.handlers);
-        let stream_handlers = Arc::clone(&self.stream_handlers);
-        let subscribers = Arc::clone(&self.subscriber_endpoints);
-        let bound = Arc::clone(&self.bound);
-        let registered = Arc::clone(&self.registered);
-        *renewal = Some(tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = token.cancelled() => break,
-                        _ = ticker.tick() => {
-                            if let Some(check) = &options.register_check
-                                && let Err(err) = check().await
-                            {
-                                tracing::warn!(error = %err, "register check failed");
-                                if !registered.load(Ordering::Relaxed) {
-                                    continue;
-                                }
-                                let record = build_service_record(
-                                    &options,
-                                    bound.read().clone(),
-                                    &handlers,
-                                    &stream_handlers,
-                                    &subscribers,
-                                );
-                                match options.registry.deregister(record).await {
-                                    Ok(()) => registered.store(false, Ordering::Relaxed),
-                                    Err(err) => tracing::warn!(error = %err, "deregister after failed register check failed"),
-                                }
-                                // Go's registrar falls through and registers
-                                // again on the same tick after deregistering.
-                            }
-                            let record = build_service_record(
-                                &options,
-                                bound.read().clone(),
-                                &handlers,
-                                &stream_handlers,
-                                &subscribers,
-                            );
-                            let renew = registry::RegisterOptions {
-                                ttl: options.register_ttl.as_secs(),
-                                ..Default::default()
-                            };
-                            match options.registry.register(record, renew).await {
-                                Ok(()) => registered.store(true, Ordering::Relaxed),
-                                Err(err) => tracing::warn!(error = %err, "registry renewal failed"),
-                            }
-                        }
-                    }
-                }
-            },
-            tracing::Span::current(),
-        )));
+        self.registrar.start_renewal();
     }
+}
+
+pub(super) fn registrar(
+    options: &Arc<Options>,
+    bound: &Arc<RwLock<Option<String>>>,
+    handlers: &Arc<RwLock<BTreeMap<String, Arc<dyn Handler>>>>,
+    stream_handlers: &Arc<RwLock<BTreeMap<String, Arc<dyn StreamHandler>>>>,
+    subscribers: &Arc<RwLock<BTreeMap<String, registry::Endpoint>>>,
+) -> Registrar {
+    let registry = Arc::clone(&options.registry);
+    let ttl = options.register_ttl;
+    let interval = options.register_interval;
+    let check = options.register_check.clone();
+    let options = Arc::clone(options);
+    let bound = Arc::clone(bound);
+    let handlers = Arc::clone(handlers);
+    let stream_handlers = Arc::clone(stream_handlers);
+    let subscribers = Arc::clone(subscribers);
+    Registrar::new(
+        registry,
+        Arc::new(move || {
+            build_service_record(
+                &options,
+                bound.read().clone(),
+                &handlers,
+                &stream_handlers,
+                &subscribers,
+            )
+        }),
+        ttl,
+        interval,
+        check,
+    )
 }
 
 fn build_service_record(
