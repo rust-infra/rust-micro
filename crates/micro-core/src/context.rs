@@ -283,6 +283,22 @@ impl Context {
     }
 }
 
+/// Builds a context from HTTP headers, using `Micro-Id` or generating one.
+pub(crate) fn from_headers(headers: &http::HeaderMap) -> Context {
+    let id = headers
+        .get("Micro-Id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
+    let mut ctx = Context::new(id);
+    for (name, value) in headers {
+        if let Ok(value) = value.to_str() {
+            ctx.set_value(name.as_str(), value);
+        }
+    }
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +308,29 @@ mod tests {
         let mut context = Context::new("1");
         context.set_deadline(Duration::MAX);
         assert!(context.remaining().is_none());
+    }
+
+    #[test]
+    fn builds_context_from_http_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Micro-Id", http::HeaderValue::from_static("req-1"));
+        headers.insert("X-Trace-Id", http::HeaderValue::from_static("trace-1"));
+
+        let context = from_headers(&headers);
+        assert_eq!(context.id(), "req-1");
+        assert_eq!(context.value("Micro-Id"), Some("req-1"));
+        assert_eq!(context.value("X-Trace-Id"), Some("trace-1"));
+    }
+
+    #[test]
+    fn missing_micro_id_generates_a_request_id() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("X-Test", http::HeaderValue::from_static("yes"));
+
+        let context = from_headers(&headers);
+        assert!(!context.id().is_empty());
+        assert_eq!(context.value("X-Test"), Some("yes"));
+        assert_eq!(context.value("Micro-Id"), None);
     }
 
     #[test]

@@ -67,7 +67,7 @@ impl Service<Request<Bytes>> for HandlerService {
     fn call(&mut self, request: Request<Bytes>) -> Self::Future {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let ctx = context_from_headers(request.headers());
+            let ctx = crate::context::from_headers(request.headers());
             let body = request.into_body();
             let response = handler.handle(ctx, body).await?;
             Ok(Response::new(response))
@@ -209,7 +209,7 @@ where
     fn call(&mut self, request: Request<Bytes>) -> Self::Future {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let ctx = context_from_headers(request.headers());
+            let ctx = crate::context::from_headers(request.headers());
             let body = request.into_body();
             let response = handler.handle(ctx, body).await?;
             Ok(Response::new(response))
@@ -240,21 +240,6 @@ where
         let response = inner.call(request_from_context(&ctx, request)?).await?;
         Ok(response.into_body())
     }
-}
-
-fn context_from_headers(headers: &http::HeaderMap) -> Context {
-    let id = headers
-        .get("Micro-Id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
-    let mut ctx = Context::new(id);
-    for (name, value) in headers {
-        if let Ok(value) = value.to_str() {
-            ctx.set_value(name.as_str(), value);
-        }
-    }
-    ctx
 }
 
 fn request_from_context(ctx: &Context, body: Bytes) -> Result<Request<Bytes>> {

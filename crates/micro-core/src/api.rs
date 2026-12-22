@@ -28,7 +28,6 @@ use crate::{
     broker::{Broker, Message},
     client::Client,
     codec::CONTENT_TYPE_JSON,
-    context::Context,
     errors::Error,
     registry::Registry,
 };
@@ -110,7 +109,7 @@ async fn api(
             &Error::bad_request("go.micro.api", "request body must be JSON"),
         );
     }
-    let ctx = context_from_headers(&headers);
+    let ctx = crate::context::from_headers(&headers);
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -143,7 +142,7 @@ async fn forward_rpc(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ctx = context_from_headers(headers);
+    let ctx = crate::context::from_headers(headers);
     let content_type = headers
         .get("Content-Type")
         .and_then(|value| value.to_str().ok())
@@ -263,21 +262,6 @@ async fn proxy(
             error_response(&Error::service_unavailable("go.micro.api", err.to_string()))
         }
     }
-}
-
-fn context_from_headers(headers: &HeaderMap) -> Context {
-    let id = headers
-        .get("Micro-Id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| crate::util::unique_id(""), ToOwned::to_owned);
-    let mut ctx = Context::new(id);
-    for (name, value) in headers {
-        if let Ok(value) = value.to_str() {
-            ctx.set_value(name.as_str(), value);
-        }
-    }
-    ctx
 }
 
 fn response(status: StatusCode, body: Bytes) -> Response {
