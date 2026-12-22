@@ -32,76 +32,93 @@ pub type StoreFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Store>> + Send + S
 /// Factory for a named cache driver.
 pub type CacheFactory = Arc<dyn Fn(&Config) -> Result<Arc<dyn Cache>> + Send + Sync>;
 
-fn registry_factories() -> &'static RwLock<BTreeMap<String, RegistryFactory>> {
-    static FACTORIES: OnceLock<RwLock<BTreeMap<String, RegistryFactory>>> = OnceLock::new();
-    FACTORIES.get_or_init(RwLock::default)
+/// Process-wide driver factories keyed by driver name.
+struct FactoryRegistry<F> {
+    factories: OnceLock<RwLock<BTreeMap<String, F>>>,
 }
 
-fn broker_factories() -> &'static RwLock<BTreeMap<String, BrokerFactory>> {
-    static FACTORIES: OnceLock<RwLock<BTreeMap<String, BrokerFactory>>> = OnceLock::new();
-    FACTORIES.get_or_init(RwLock::default)
+impl<F> FactoryRegistry<F> {
+    const fn new() -> Self {
+        Self {
+            factories: OnceLock::new(),
+        }
+    }
+
+    fn insert(&self, name: &str, factory: F) {
+        self.factories
+            .get_or_init(RwLock::default)
+            .write()
+            .insert(name.to_owned(), factory);
+    }
+
+    fn get(&self, name: &str) -> Option<F>
+    where
+        F: Clone,
+    {
+        self.factories
+            .get_or_init(RwLock::default)
+            .read()
+            .get(name)
+            .cloned()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.factories
+            .get_or_init(RwLock::default)
+            .read()
+            .keys()
+            .cloned()
+            .collect()
+    }
 }
 
-fn transport_factories() -> &'static RwLock<BTreeMap<String, TransportFactory>> {
-    static FACTORIES: OnceLock<RwLock<BTreeMap<String, TransportFactory>>> = OnceLock::new();
-    FACTORIES.get_or_init(RwLock::default)
-}
-
-fn store_factories() -> &'static RwLock<BTreeMap<String, StoreFactory>> {
-    static FACTORIES: OnceLock<RwLock<BTreeMap<String, StoreFactory>>> = OnceLock::new();
-    FACTORIES.get_or_init(RwLock::default)
-}
-
-fn cache_factories() -> &'static RwLock<BTreeMap<String, CacheFactory>> {
-    static FACTORIES: OnceLock<RwLock<BTreeMap<String, CacheFactory>>> = OnceLock::new();
-    FACTORIES.get_or_init(RwLock::default)
-}
+static REGISTRY_FACTORIES: FactoryRegistry<RegistryFactory> = FactoryRegistry::new();
+static BROKER_FACTORIES: FactoryRegistry<BrokerFactory> = FactoryRegistry::new();
+static TRANSPORT_FACTORIES: FactoryRegistry<TransportFactory> = FactoryRegistry::new();
+static STORE_FACTORIES: FactoryRegistry<StoreFactory> = FactoryRegistry::new();
+static CACHE_FACTORIES: FactoryRegistry<CacheFactory> = FactoryRegistry::new();
 
 /// Registers an external registry driver, used by `micro-plugins`.
 pub fn register_registry(name: &str, factory: RegistryFactory) {
-    registry_factories()
-        .write()
-        .insert(name.to_owned(), factory);
+    REGISTRY_FACTORIES.insert(name, factory);
 }
 
 /// Registers an external broker driver.
 pub fn register_broker(name: &str, factory: BrokerFactory) {
-    broker_factories().write().insert(name.to_owned(), factory);
+    BROKER_FACTORIES.insert(name, factory);
 }
 
 /// Registers an external transport driver.
 pub fn register_transport(name: &str, factory: TransportFactory) {
-    transport_factories()
-        .write()
-        .insert(name.to_owned(), factory);
+    TRANSPORT_FACTORIES.insert(name, factory);
 }
 
 /// Registers an external store driver.
 pub fn register_store(name: &str, factory: StoreFactory) {
-    store_factories().write().insert(name.to_owned(), factory);
+    STORE_FACTORIES.insert(name, factory);
 }
 
 /// Registers an external cache driver.
 pub fn register_cache(name: &str, factory: CacheFactory) {
-    cache_factories().write().insert(name.to_owned(), factory);
+    CACHE_FACTORIES.insert(name, factory);
 }
 
 /// Names of every registered driver, for `micro` CLI help output.
 #[must_use]
 pub fn registered_registries() -> Vec<String> {
-    registry_factories().read().keys().cloned().collect()
+    REGISTRY_FACTORIES.names()
 }
 
 /// Names of every registered store driver.
 #[must_use]
 pub fn registered_stores() -> Vec<String> {
-    store_factories().read().keys().cloned().collect()
+    STORE_FACTORIES.names()
 }
 
 /// Names of every registered cache driver.
 #[must_use]
 pub fn registered_caches() -> Vec<String> {
-    cache_factories().read().keys().cloned().collect()
+    CACHE_FACTORIES.names()
 }
 
 /// Resolved configuration.
@@ -460,7 +477,7 @@ impl Config {
     /// # Errors
     /// Fails for an unknown driver name.
     pub fn build_registry(&self) -> Result<Arc<dyn Registry>> {
-        if let Some(factory) = registry_factories().read().get(&self.registry).cloned() {
+        if let Some(factory) = REGISTRY_FACTORIES.get(&self.registry) {
             return factory(self);
         }
         match self.registry.as_str() {
@@ -495,7 +512,7 @@ impl Config {
         &self,
         registry: Arc<dyn Registry>,
     ) -> Result<Arc<dyn Broker>> {
-        if let Some(factory) = broker_factories().read().get(&self.broker).cloned() {
+        if let Some(factory) = BROKER_FACTORIES.get(&self.broker) {
             return factory(self);
         }
         match self.broker.as_str() {
@@ -516,7 +533,7 @@ impl Config {
     /// # Errors
     /// Fails for an unknown driver name or invalid TLS configuration.
     pub fn build_transport(&self) -> Result<Arc<dyn Transport>> {
-        if let Some(factory) = transport_factories().read().get(&self.transport).cloned() {
+        if let Some(factory) = TRANSPORT_FACTORIES.get(&self.transport) {
             return factory(self);
         }
         match self.transport.as_str() {
@@ -593,7 +610,7 @@ impl Config {
     /// # Errors
     /// Fails for an unknown driver name.
     pub fn build_store(&self) -> Result<Arc<dyn Store>> {
-        if let Some(factory) = store_factories().read().get(&self.store).cloned() {
+        if let Some(factory) = STORE_FACTORIES.get(&self.store) {
             return factory(self);
         }
         match self.store.as_str() {
@@ -616,7 +633,7 @@ impl Config {
     /// # Errors
     /// Fails for an unknown driver name.
     pub fn build_cache(&self) -> Result<Arc<dyn Cache>> {
-        if let Some(factory) = cache_factories().read().get(&self.cache).cloned() {
+        if let Some(factory) = CACHE_FACTORIES.get(&self.cache) {
             return factory(self);
         }
         match self.cache.as_str() {
@@ -641,6 +658,17 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn factory_registry_keeps_sorted_names_and_replaces_entries() {
+        let factories = FactoryRegistry::<u32>::new();
+        assert!(factories.get("missing").is_none());
+        factories.insert("z", 1);
+        factories.insert("a", 2);
+        factories.insert("z", 3);
+        assert_eq!(factories.get("z"), Some(3));
+        assert_eq!(factories.names(), ["a", "z"]);
     }
 
     #[test]
