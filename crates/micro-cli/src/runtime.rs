@@ -120,7 +120,7 @@ pub async fn health(config: &Config, service: &str) -> Result<Bytes> {
             &ctx,
             service,
             "Debug.Health",
-            bytes_from(b"{}"),
+            Bytes::copy_from_slice(b"{}"),
             CONTENT_TYPE_JSON,
         )
         .await
@@ -155,10 +155,6 @@ fn validate_json(body: &str) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(body)
         .map(|_| ())
         .map_err(|err| Error::bad_request("go.micro.cli", format!("invalid JSON: {err}")))
-}
-
-fn bytes_from(bytes: &[u8]) -> Bytes {
-    Bytes::copy_from_slice(bytes)
 }
 
 #[cfg(test)]

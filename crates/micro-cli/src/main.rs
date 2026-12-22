@@ -162,7 +162,9 @@ async fn stream_command(arguments: &[String]) -> Result<()> {
                     Ok(Some(line)) if !line.trim().is_empty() => {
                         serde_json::from_str::<serde_json::Value>(&line)
                             .map_err(|err| Error::bad_request("go.micro.cli", format!("invalid JSON: {err}")))?;
-                        stream.send_raw(bytes_from(line.as_bytes())).await?;
+                        stream
+                            .send_raw(bytes::Bytes::copy_from_slice(line.as_bytes()))
+                            .await?;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
@@ -249,8 +251,4 @@ fn render_response(response: &[u8]) {
         }
         Err(_) => println!("{}", String::from_utf8_lossy(response)),
     }
-}
-
-fn bytes_from(bytes: &[u8]) -> bytes::Bytes {
-    bytes::Bytes::copy_from_slice(bytes)
 }
