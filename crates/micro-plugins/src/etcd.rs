@@ -362,15 +362,71 @@ impl Registry for EtcdRegistry {
         } else {
             service_path(&opts.service)
         };
-        let mut stream = client
-            .watch(
-                key,
-                Some(EtcdWatchOptions::new().with_prefix().with_prev_key()),
-            )
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.registry.etcd", err.to_string()))?;
-        let mut pending = VecDeque::new();
-        let watch_id = tokio::time::timeout(Duration::from_secs(10), async {
+        let options = EtcdWatchOptions::new().with_prefix().with_prev_key();
+        let opened = match open_watch(&mut client, &key, options.clone()).await? {
+            WatchStart::Ready(opened) => opened,
+            WatchStart::Compacted(revision) => {
+                return Err(Error::service_unavailable(
+                    "go.micro.registry.etcd",
+                    format!("etcd watch compacted at revision {revision}"),
+                ));
+            }
+        };
+        Ok(Box::new(EtcdWatcher {
+            client,
+            key,
+            options,
+            stream: Mutex::new(Some(opened.stream)),
+            watch_id: Mutex::new(Some(opened.watch_id)),
+            last_revision: Mutex::new(opened.revision),
+            pending: Mutex::new(opened.pending),
+        }))
+    }
+
+    fn string(&self) -> String {
+        "etcd".to_owned()
+    }
+}
+
+struct EtcdWatcher {
+    client: Client,
+    key: String,
+    options: EtcdWatchOptions,
+    stream: Mutex<Option<WatchStream>>,
+    watch_id: Mutex<Option<i64>>,
+    last_revision: Mutex<i64>,
+    pending: Mutex<VecDeque<Event>>,
+}
+
+struct OpenedWatch {
+    stream: WatchStream,
+    watch_id: i64,
+    revision: i64,
+    pending: VecDeque<Event>,
+}
+
+enum WatchStart {
+    Ready(Box<OpenedWatch>),
+    Compacted(i64),
+}
+
+enum WatchCreated {
+    Created(i64),
+    Compacted(i64),
+}
+
+async fn open_watch(
+    client: &mut Client,
+    key: &str,
+    options: EtcdWatchOptions,
+) -> Result<WatchStart> {
+    let (stream, pending, revision, created) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = client.watch(key, Some(options)).await.map_err(|err| {
+                Error::service_unavailable("go.micro.registry.etcd", err.to_string())
+            })?;
+            let mut pending = VecDeque::new();
+            let mut revision = 0;
             loop {
                 let Some(response) = stream.message().await.map_err(|err| {
                     Error::service_unavailable("go.micro.registry.etcd", err.to_string())
@@ -381,7 +437,19 @@ impl Registry for EtcdRegistry {
                         "watch stream closed before creation",
                     ));
                 };
+                if let Some(header) = response.header() {
+                    revision = revision.max(header.revision());
+                }
                 if response.canceled() {
+                    let compact_revision = response.compact_revision();
+                    if compact_revision > 0 {
+                        return Ok((
+                            stream,
+                            pending,
+                            revision,
+                            WatchCreated::Compacted(compact_revision),
+                        ));
+                    }
                     return Err(Error::service_unavailable(
                         "go.micro.registry.etcd",
                         response.cancel_reason().to_owned(),
@@ -389,7 +457,12 @@ impl Registry for EtcdRegistry {
                 }
                 push_events(&response, &mut pending);
                 if response.created() {
-                    return Ok(response.watch_id());
+                    return Ok((
+                        stream,
+                        pending,
+                        revision,
+                        WatchCreated::Created(response.watch_id()),
+                    ));
                 }
             }
         })
@@ -397,24 +470,62 @@ impl Registry for EtcdRegistry {
         .map_err(|_| {
             Error::service_unavailable("go.micro.registry.etcd", "timed out creating etcd watch")
         })??;
-        Ok(Box::new(EtcdWatcher {
-            _client: client,
-            stream: Mutex::new(stream),
-            watch_id: Mutex::new(Some(watch_id)),
-            pending: Mutex::new(pending),
-        }))
-    }
-
-    fn string(&self) -> String {
-        "etcd".to_owned()
+    match created {
+        WatchCreated::Created(watch_id) => Ok(WatchStart::Ready(Box::new(OpenedWatch {
+            stream,
+            watch_id,
+            revision,
+            pending,
+        }))),
+        WatchCreated::Compacted(compact_revision) => Ok(WatchStart::Compacted(compact_revision)),
     }
 }
 
-struct EtcdWatcher {
-    _client: Client,
-    stream: Mutex<WatchStream>,
-    watch_id: Mutex<Option<i64>>,
-    pending: Mutex<VecDeque<Event>>,
+impl EtcdWatcher {
+    async fn reconnect(&self) -> Result<()> {
+        let mut delay = Duration::from_millis(200);
+        loop {
+            tokio::time::sleep(delay).await;
+            let last_revision = *self.last_revision.lock().await;
+            let options = self
+                .options
+                .clone()
+                .with_start_revision(if last_revision > 0 {
+                    last_revision.saturating_add(1)
+                } else {
+                    0
+                });
+            let mut client = self.client.clone();
+            match open_watch(&mut client, &self.key, options).await {
+                Ok(WatchStart::Ready(opened)) => {
+                    *self.stream.lock().await = Some(opened.stream);
+                    *self.watch_id.lock().await = Some(opened.watch_id);
+                    if opened.revision > 0 {
+                        *self.last_revision.lock().await = opened.revision;
+                    }
+                    self.pending.lock().await.extend(opened.pending);
+                    tracing::info!(micro.registry = "etcd", "etcd watch reconnected");
+                    return Ok(());
+                }
+                Ok(WatchStart::Compacted(revision)) => {
+                    tracing::warn!(
+                        micro.registry = "etcd",
+                        compact_revision = revision,
+                        "etcd watch history compacted; restarting watch from current revision"
+                    );
+                    *self.last_revision.lock().await = 0;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        micro.registry = "etcd",
+                        error = %err.detail,
+                        "etcd watch reconnect failed; retrying"
+                    );
+                }
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
 }
 
 fn push_events(response: &WatchResponse, pending: &mut VecDeque<Event>) {
@@ -457,41 +568,75 @@ impl Watcher for EtcdWatcher {
             if let Some(event) = self.pending.lock().await.pop_front() {
                 return Ok(Some(event));
             }
-            let response = self.stream.lock().await.message().await.map_err(|err| {
-                Error::service_unavailable("go.micro.registry.etcd", err.to_string())
-            })?;
-            let Some(response) = response else {
-                return Ok(None);
+            let response = {
+                let mut stream = self.stream.lock().await;
+                let Some(stream) = stream.as_mut() else {
+                    return Ok(None);
+                };
+                stream.message().await
             };
-            if response.canceled() {
-                return Err(Error::service_unavailable(
-                    "go.micro.registry.etcd",
-                    response.cancel_reason().to_owned(),
-                ));
-            }
-            if response.created() {
-                *self.watch_id.lock().await = Some(response.watch_id());
-            }
-            let mut pending = self.pending.lock().await;
-            push_events(&response, &mut pending);
-            if let Some(event) = pending.pop_front() {
-                return Ok(Some(event));
+            match response {
+                Ok(Some(response)) => {
+                    if let Some(header) = response.header() {
+                        *self.last_revision.lock().await = header.revision();
+                    }
+                    if response.canceled() {
+                        let compact_revision = response.compact_revision();
+                        if compact_revision > 0 {
+                            tracing::warn!(
+                                micro.registry = "etcd",
+                                compact_revision,
+                                "etcd watch history compacted; restarting watch from current revision"
+                            );
+                            *self.last_revision.lock().await = 0;
+                        } else {
+                            tracing::warn!(
+                                micro.registry = "etcd",
+                                reason = %response.cancel_reason(),
+                                "etcd watch canceled; reconnecting"
+                            );
+                        }
+                        self.reconnect().await?;
+                        continue;
+                    }
+                    if response.created() {
+                        *self.watch_id.lock().await = Some(response.watch_id());
+                    }
+                    let mut pending = self.pending.lock().await;
+                    push_events(&response, &mut pending);
+                    if let Some(event) = pending.pop_front() {
+                        return Ok(Some(event));
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        micro.registry = "etcd",
+                        "etcd watch stream closed; reconnecting"
+                    );
+                    self.reconnect().await?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        micro.registry = "etcd",
+                        error = %err,
+                        "etcd watch stream failed; reconnecting"
+                    );
+                    self.reconnect().await?;
+                }
             }
         }
     }
 
     async fn stop(&mut self) -> Result<()> {
-        let watch_id = *self.watch_id.lock().await;
+        let mut stream = self.stream.lock().await;
+        let Some(mut current) = stream.take() else {
+            return Ok(());
+        };
+        let watch_id = self.watch_id.lock().await.take();
         if let Some(watch_id) = watch_id {
-            self.stream
-                .lock()
-                .await
-                .cancel(watch_id)
-                .await
-                .map_err(|err| {
-                    Error::service_unavailable("go.micro.registry.etcd", err.to_string())
-                })?;
-            *self.watch_id.lock().await = None;
+            current.cancel(watch_id).await.map_err(|err| {
+                Error::service_unavailable("go.micro.registry.etcd", err.to_string())
+            })?;
         }
         Ok(())
     }

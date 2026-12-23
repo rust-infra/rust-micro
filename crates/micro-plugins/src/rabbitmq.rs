@@ -73,8 +73,15 @@ impl RabbitBroker {
 
     async fn channel(&self) -> Result<Channel> {
         let mut channel = self.channel.lock().await;
-        if let Some(channel) = channel.as_ref() {
-            return Ok(channel.clone());
+        if let Some(cached) = channel.as_ref()
+            && cached.status().connected()
+        {
+            return Ok(cached.clone());
+        }
+        if channel.is_some() {
+            tracing::warn!("rabbitmq channel closed; reconnecting");
+            *channel = None;
+            *self.connection.lock().await = None;
         }
         let connection = if let Some(tls) = &self.tls {
             if tls.insecure_skip_verify {
@@ -150,6 +157,17 @@ impl RabbitBroker {
     async fn reset(&self) {
         *self.channel.lock().await = None;
         *self.connection.lock().await = None;
+    }
+
+    async fn reset_if_disconnected(&self) {
+        let mut channel = self.channel.lock().await;
+        if channel
+            .as_ref()
+            .is_some_and(|cached| !cached.status().connected())
+        {
+            *channel = None;
+            *self.connection.lock().await = None;
+        }
     }
 }
 
@@ -382,7 +400,7 @@ impl Broker for RabbitBroker {
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let channel = self.channel().await?;
-        channel
+        let result = channel
             .basic_publish(
                 EXCHANGE.into(),
                 topic.into(),
@@ -390,11 +408,17 @@ impl Broker for RabbitBroker {
                 &message.body,
                 BasicProperties::default().with_headers(headers_from_message(&message)),
             )
-            .await
-            .map_err(|err| {
-                Error::service_unavailable("go.micro.broker.rabbitmq", err.to_string())
-            })?;
-        Ok(())
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.reset_if_disconnected().await;
+                Err(Error::service_unavailable(
+                    "go.micro.broker.rabbitmq",
+                    err.to_string(),
+                ))
+            }
+        }
     }
 
     #[tracing::instrument(

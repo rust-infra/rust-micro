@@ -45,6 +45,108 @@ async fn receive<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T
         .expect("subscription closed")
 }
 
+#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+struct TcpProxy {
+    addr: std::net::SocketAddr,
+    disconnect: tokio::sync::watch::Sender<u64>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+impl TcpProxy {
+    async fn start(target: String) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let (disconnect, _) = tokio::sync::watch::channel(0_u64);
+        let sender = disconnect.clone();
+        let listener_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
+                    continue;
+                };
+                let mut generation = sender.subscribe();
+                let current = *generation.borrow();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = wait_generation(&mut generation, current) => {}
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            disconnect,
+            listener: listener_task,
+        }
+    }
+
+    fn disconnect_all(&self) {
+        self.disconnect.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+}
+
+#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+impl Drop for TcpProxy {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+async fn wait_generation(generation: &mut tokio::sync::watch::Receiver<u64>, current: u64) {
+    loop {
+        if *generation.borrow() != current {
+            return;
+        }
+        if generation.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+fn tcp_target(url: &str, default_port: u16) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_port.contains(':') {
+        host_port.to_owned()
+    } else {
+        format!("{host_port}:{default_port}")
+    }
+}
+
+#[cfg(feature = "rabbitmq")]
+fn amqp_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
+    let (scheme, rest) = url.split_once("://").expect("amqp scheme");
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
+    let mut proxied = format!("{scheme}://");
+    if let Some(userinfo) = userinfo {
+        proxied.push_str(userinfo);
+        proxied.push('@');
+    }
+    proxied.push_str(&addr.to_string());
+    if let Some(path) = path {
+        proxied.push('/');
+        proxied.push_str(path);
+    }
+    proxied
+}
+
 #[cfg(feature = "consul")]
 #[tokio::test]
 async fn consul_registry_roundtrip() {
@@ -232,6 +334,92 @@ async fn etcd_registry_roundtrip() {
     let found = registry.get_service("plugin-etcd").await.expect("get");
     assert_eq!(found.nodes[0].address, "127.0.0.1:19002");
     registry.deregister(service).await.expect("deregister");
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+async fn etcd_watcher_reconnects_and_resumes_after_disconnect() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::{EventType, Node, RegisterOptions, Registry, Service, WatchOptions};
+    use micro_plugins::etcd::EtcdRegistry;
+
+    let url = env_or("MICRO_ETCD_URL", "http://127.0.0.1:2379");
+    let proxy = TcpProxy::start(tcp_target(&url, 2379)).await;
+    let registry = EtcdRegistry::new(&[proxy.addr.to_string()]);
+    let name = unique("etcd-watch-reconnect");
+    let mut service = Service {
+        name: name.clone(),
+        version: "v1".to_owned(),
+        nodes: vec![Node {
+            id: format!("{name}-node"),
+            address: "127.0.0.1:19010".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    registry
+        .register(service.clone(), RegisterOptions::default())
+        .await
+        .expect("register");
+    let mut watcher = registry
+        .watch(WatchOptions {
+            service: name.clone(),
+            ..WatchOptions::default()
+        })
+        .await
+        .expect("watch");
+
+    service.nodes[0].address = "127.0.0.1:19011".to_owned();
+    registry
+        .register(service.clone(), RegisterOptions::default())
+        .await
+        .expect("update before disconnect");
+    let event = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .expect("watch event before disconnect")
+        .expect("watch before disconnect")
+        .expect("event before disconnect");
+    assert_eq!(event.kind, EventType::Update);
+
+    proxy.disconnect_all();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    service.nodes[0].address = "127.0.0.1:19012".to_owned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match registry
+            .register(service.clone(), RegisterOptions::default())
+            .await
+        {
+            Ok(()) => break,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("register during disconnect failed: {err}"),
+        }
+    }
+
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), watcher.next()).await {
+            Ok(Ok(Some(event))) if event.kind == EventType::Update => {
+                assert_eq!(
+                    event.service.expect("event service").nodes[0].address,
+                    "127.0.0.1:19012"
+                );
+                break;
+            }
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => panic!("etcd watch stopped instead of reconnecting"),
+            Ok(Err(err)) => panic!("etcd watch failed instead of reconnecting: {err}"),
+            Err(_) if tokio::time::Instant::now() < deadline => {}
+            Err(_) => panic!("timed out waiting for etcd watch reconnect"),
+        }
+    }
+
+    registry.deregister(service).await.expect("deregister");
+    watcher.stop().await.expect("stop");
 }
 
 #[cfg(feature = "redis")]
@@ -717,6 +905,94 @@ async fn rabbitmq_broker_roundtrip() {
         .await
         .expect("publish");
     assert_eq!(receive(&mut rx).await.body, "rabbit");
+}
+
+#[cfg(feature = "rabbitmq")]
+#[tokio::test]
+async fn rabbitmq_broker_recovers_after_disconnect() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message, handler};
+    use micro_plugins::rabbitmq::RabbitBroker;
+
+    let url = env_or("MICRO_RABBIT_URL", "amqp://guest:guest@127.0.0.1:5672/%2f");
+    let proxy = TcpProxy::start(tcp_target(&url, 5672)).await;
+    let broker = RabbitBroker::new(amqp_url_via_proxy(&url, proxy.addr));
+    broker.connect().await.expect("connect");
+    let topic = unique("rabbit-reconnect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscription = broker
+        .subscribe(
+            &topic,
+            handler(move |event| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(event.message);
+                }
+            }),
+        )
+        .await
+        .expect("subscribe");
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"before"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish before");
+    assert_eq!(receive(&mut rx).await.body, "before");
+
+    proxy.disconnect_all();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            broker.publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from_static(b"after"),
+                    ..Message::default()
+                },
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => break,
+            Ok(Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(Err(err)) => panic!("rabbitmq publish did not reconnect: {err}"),
+            Err(_) => panic!("rabbitmq publish timed out while reconnecting"),
+        }
+    }
+
+    loop {
+        let _ = broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from_static(b"after"),
+                    ..Message::default()
+                },
+            )
+            .await;
+        if let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            assert_eq!(message.body, "after");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rabbitmq subscription did not reconnect"
+        );
+    }
+    subscription.unsubscribe().await.expect("unsubscribe");
 }
 
 #[cfg(feature = "rabbitmq")]
