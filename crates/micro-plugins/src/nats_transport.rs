@@ -18,9 +18,10 @@ use micro_core::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-use crate::nats_connection::{ClientReuse, NatsConnection, NatsDriver};
+use crate::nats_connection::{CONNECT_TIMEOUT, ClientReuse, NatsConnection, NatsDriver};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const RECONNECT_DELAY: Duration = Duration::from_millis(200);
 
 /// NATS transport using request/reply subjects and per-client inboxes.
 #[derive(Clone, Debug)]
@@ -115,6 +116,35 @@ fn validate_subject(action: &str, subject: &str) -> Result<()> {
     Ok(())
 }
 
+async fn subscribe_with_flush(
+    connection: &NatsConnection,
+    subject: &str,
+) -> Result<(Subscriber, u64)> {
+    let (client, generation) = connection.client_with_generation().await?;
+    let subscribe = async {
+        let subscriber = client
+            .subscribe(subject.to_owned())
+            .await
+            .map_err(|err| transport_error("subscribe", err))?;
+        client
+            .flush()
+            .await
+            .map_err(|err| transport_error("flush subscription", err))?;
+        Ok(subscriber)
+    };
+    let result: Result<Subscriber> = match tokio::time::timeout(CONNECT_TIMEOUT, subscribe).await {
+        Ok(result) => result,
+        Err(_) => Err(timeout_error()),
+    };
+    match result {
+        Ok(subscriber) => Ok((subscriber, generation)),
+        Err(err) => {
+            connection.invalidate(generation).await;
+            Err(err)
+        }
+    }
+}
+
 #[async_trait]
 impl Transport for NatsTransport {
     async fn init(&self) -> Result<()> {
@@ -129,21 +159,16 @@ impl Transport for NatsTransport {
     )]
     async fn dial(&self, address: &str) -> Result<Box<dyn Socket>> {
         validate_subject("dial", address)?;
-        let client = self.connection.client().await?;
+        let connection = self.connection.session();
+        let client = connection.client().await?;
         let inbox = client.new_inbox();
-        let subscriber = client
-            .subscribe(inbox.clone())
-            .await
-            .map_err(|err| transport_error("subscribe inbox", err))?;
-        client
-            .flush()
-            .await
-            .map_err(|err| transport_error("flush inbox subscription", err))?;
+        let (subscriber, generation) = subscribe_with_flush(&connection, &inbox).await?;
         Ok(Box::new(NatsClientSocket {
-            client,
+            connection,
             subject: address.to_owned(),
-            inbox: inbox.clone(),
+            inbox,
             subscriber: Mutex::new(Some(subscriber)),
+            generation,
             timeout: self.timeout,
             closed: false,
         }))
@@ -156,20 +181,15 @@ impl Transport for NatsTransport {
         err
     )]
     async fn listen(&self, address: &str) -> Result<Box<dyn Listener>> {
-        let client = self.connection.client().await?;
+        let connection = self.connection.session();
+        let client = connection.client().await?;
         let subject = resolve_listen_subject(&client, address)?;
-        let subscriber = client
-            .subscribe(subject.clone())
-            .await
-            .map_err(|err| Error::bad_request("go.micro.transport.nats", err.to_string()))?;
-        client
-            .flush()
-            .await
-            .map_err(|err| transport_error("flush listener subscription", err))?;
+        let (subscriber, generation) = subscribe_with_flush(&connection, &subject).await?;
         Ok(Box::new(NatsListener {
-            client,
+            connection,
             subject,
             subscriber: Mutex::new(Some(subscriber)),
+            generation,
             sockets: Arc::new(Mutex::new(HashMap::new())),
             timeout: self.timeout,
         }))
@@ -183,26 +203,71 @@ impl Transport for NatsTransport {
 type SocketSenders = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<NatsMessage>>>>;
 
 struct NatsListener {
-    client: Client,
+    connection: NatsConnection,
     subject: String,
     subscriber: Mutex<Option<Subscriber>>,
+    generation: u64,
     sockets: SocketSenders,
     timeout: Duration,
+}
+
+impl NatsListener {
+    async fn resubscribe(&mut self) -> Result<()> {
+        self.connection.invalidate(self.generation).await;
+        let mut delay = RECONNECT_DELAY;
+        loop {
+            match subscribe_with_flush(&self.connection, &self.subject).await {
+                Ok((subscriber, generation)) => {
+                    *self.subscriber.lock().await = Some(subscriber);
+                    self.generation = generation;
+                    tracing::info!(
+                        subject = %self.subject,
+                        "nats transport listener resubscribed"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        subject = %self.subject,
+                        error = %err.detail,
+                        "nats transport listener resubscribe failed; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl Listener for NatsListener {
     async fn accept(&mut self) -> Result<Box<dyn Socket>> {
         loop {
+            if self.subscriber.lock().await.is_none() {
+                return Err(transport_error("accept", "listener closed"));
+            }
+            if self.connection.cached_generation().await != Some(self.generation) {
+                tracing::warn!(
+                    subject = %self.subject,
+                    "nats transport listener client changed; resubscribing"
+                );
+                self.resubscribe().await?;
+            }
             let message = {
                 let mut subscriber = self.subscriber.lock().await;
                 let Some(subscriber) = subscriber.as_mut() else {
                     return Err(transport_error("accept", "listener closed"));
                 };
-                subscriber
-                    .next()
-                    .await
-                    .ok_or_else(|| transport_error("accept", "subscription closed"))?
+                subscriber.next().await
+            };
+            let Some(message) = message else {
+                tracing::warn!(
+                    subject = %self.subject,
+                    "nats transport listener subscription stream ended; resubscribing"
+                );
+                self.resubscribe().await?;
+                continue;
             };
 
             let Some(reply) = message.reply.as_ref() else {
@@ -228,7 +293,7 @@ impl Listener for NatsListener {
             sockets.insert(remote.clone(), sender);
             drop(sockets);
             return Ok(Box::new(NatsServerSocket {
-                client: self.client.clone(),
+                connection: self.connection.clone(),
                 subject: self.subject.clone(),
                 remote,
                 incoming: Mutex::new(receiver),
@@ -254,17 +319,72 @@ impl Listener for NatsListener {
     async fn close(&mut self) -> Result<()> {
         self.subscriber.lock().await.take();
         self.sockets.lock().await.clear();
+        self.connection.disconnect().await;
         Ok(())
     }
 }
 
 struct NatsClientSocket {
-    client: Client,
+    connection: NatsConnection,
     subject: String,
     inbox: String,
     subscriber: Mutex<Option<Subscriber>>,
+    generation: u64,
     timeout: Duration,
     closed: bool,
+}
+
+impl NatsClientSocket {
+    async fn resubscribe(&mut self) -> Result<()> {
+        self.connection.invalidate(self.generation).await;
+        let mut delay = RECONNECT_DELAY;
+        loop {
+            match subscribe_with_flush(&self.connection, &self.inbox).await {
+                Ok((subscriber, generation)) => {
+                    *self.subscriber.lock().await = Some(subscriber);
+                    self.generation = generation;
+                    tracing::info!(inbox = %self.inbox, "nats transport inbox resubscribed");
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        inbox = %self.inbox,
+                        error = %err.detail,
+                        "nats transport inbox resubscribe failed; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    async fn recv_inner(&mut self) -> Result<Message> {
+        loop {
+            if self.subscriber.lock().await.is_none() {
+                return Err(transport_error("receive", "socket closed"));
+            }
+            if self.connection.cached_generation().await != Some(self.generation) {
+                self.resubscribe().await?;
+            }
+            let message = {
+                let mut subscriber = self.subscriber.lock().await;
+                let Some(subscriber) = subscriber.as_mut() else {
+                    return Err(transport_error("receive", "socket closed"));
+                };
+                subscriber.next().await
+            };
+            let Some(message) = message else {
+                tracing::warn!(
+                    inbox = %self.inbox,
+                    "nats transport inbox subscription stream ended; resubscribing"
+                );
+                self.resubscribe().await?;
+                continue;
+            };
+            return decode(&message.payload);
+        }
+    }
 }
 
 #[async_trait]
@@ -274,7 +394,7 @@ impl Socket for NatsClientSocket {
             return Err(transport_error("send", "socket closed"));
         }
         let payload = encode(message)?;
-        let client = self.client.clone();
+        let (client, generation) = self.connection.client_with_generation().await?;
         let subject = self.subject.clone();
         let inbox = self.inbox.clone();
         let publish = async move {
@@ -287,12 +407,20 @@ impl Socket for NatsClientSocket {
                 .await
                 .map_err(|err| transport_error("flush publish", err))
         };
-        if self.timeout.is_zero() {
+        let result: Result<()> = if self.timeout.is_zero() {
             publish.await
         } else {
-            tokio::time::timeout(self.timeout, publish)
-                .await
-                .map_err(|_| timeout_error())?
+            match tokio::time::timeout(self.timeout, publish).await {
+                Ok(result) => result,
+                Err(_) => Err(timeout_error()),
+            }
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.connection.invalidate(generation).await;
+                Err(err)
+            }
         }
     }
 
@@ -300,24 +428,20 @@ impl Socket for NatsClientSocket {
         if self.closed {
             return Err(transport_error("receive", "socket closed"));
         }
-        let mut subscriber = self.subscriber.lock().await;
-        let subscriber = subscriber
-            .as_mut()
-            .ok_or_else(|| transport_error("receive", "socket closed"))?;
-        let message = if self.timeout.is_zero() {
-            subscriber.next().await
+        if self.timeout.is_zero() {
+            self.recv_inner().await
         } else {
-            tokio::time::timeout(self.timeout, subscriber.next())
-                .await
-                .map_err(|_| timeout_error())?
+            match tokio::time::timeout(self.timeout, self.recv_inner()).await {
+                Ok(result) => result,
+                Err(_) => Err(timeout_error()),
+            }
         }
-        .ok_or_else(|| transport_error("receive", "subscription closed"))?;
-        decode(&message.payload)
     }
 
     async fn close(&mut self) -> Result<()> {
         self.closed = true;
         self.subscriber.lock().await.take();
+        self.connection.disconnect().await;
         Ok(())
     }
 
@@ -331,7 +455,7 @@ impl Socket for NatsClientSocket {
 }
 
 struct NatsServerSocket {
-    client: Client,
+    connection: NatsConnection,
     subject: String,
     remote: String,
     incoming: Mutex<mpsc::UnboundedReceiver<NatsMessage>>,
@@ -347,7 +471,7 @@ impl Socket for NatsServerSocket {
             return Err(transport_error("send", "socket closed"));
         }
         let payload = encode(message)?;
-        let client = self.client.clone();
+        let (client, generation) = self.connection.client_with_generation().await?;
         let remote = self.remote.clone();
         let publish = async move {
             client
@@ -359,12 +483,20 @@ impl Socket for NatsServerSocket {
                 .await
                 .map_err(|err| transport_error("flush publish", err))
         };
-        if self.timeout.is_zero() {
+        let result: Result<()> = if self.timeout.is_zero() {
             publish.await
         } else {
-            tokio::time::timeout(self.timeout, publish)
-                .await
-                .map_err(|_| timeout_error())?
+            match tokio::time::timeout(self.timeout, publish).await {
+                Ok(result) => result,
+                Err(_) => Err(timeout_error()),
+            }
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.connection.invalidate(generation).await;
+                Err(err)
+            }
         }
     }
 
@@ -418,5 +550,153 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
         assert_eq!(json["Header"]["X-Test"], "value");
         assert_eq!(json["Body"], "aGVsbG8=");
+    }
+
+    fn test_nats_url() -> Option<String> {
+        if std::env::var("MICRO_PLUGIN_INTEROP").is_err() {
+            return None;
+        }
+        Some(std::env::var("MICRO_NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_owned()))
+    }
+
+    #[tokio::test]
+    async fn listener_resubscribes_after_stream_ends() {
+        let Some(url) = test_nats_url() else {
+            return;
+        };
+        let base = NatsConnection::new(
+            NatsDriver::Transport,
+            ClientReuse::PerOperation,
+            [url.clone()],
+        );
+        let server_connection = base.session();
+        let subject = micro_core::util::unique_id("unit-nats-listener");
+        let client = server_connection.client().await.expect("client");
+        let (subscriber, generation) = subscribe_with_flush(&server_connection, &subject)
+            .await
+            .expect("subscribe");
+        let mut listener = NatsListener {
+            connection: server_connection.clone(),
+            subject: subject.clone(),
+            subscriber: Mutex::new(Some(subscriber)),
+            generation,
+            sockets: Arc::new(Mutex::new(HashMap::new())),
+            timeout: Duration::from_secs(5),
+        };
+        let client_transport = NatsTransport::new(url);
+        let mut socket = client_transport.dial(&subject).await.expect("dial");
+        socket
+            .send(Message {
+                body: Bytes::from_static(b"before"),
+                ..Message::default()
+            })
+            .await
+            .expect("send before");
+        let mut server = listener.accept().await.expect("accept before");
+        let received = server.recv().await.expect("recv before");
+        assert_eq!(received.body, "before");
+        server.close().await.expect("close server");
+
+        client.drain().await.expect("drain");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let sender = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let _ = socket
+                    .send(Message {
+                        body: Bytes::from_static(b"after"),
+                        ..Message::default()
+                    })
+                    .await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let mut recovered = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("listener did not resubscribe")
+            .expect("accept after");
+        let received = recovered.recv().await.expect("recv after");
+        assert_eq!(received.body, "after");
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn socket_resubscribes_after_stream_ends() {
+        let Some(url) = test_nats_url() else {
+            return;
+        };
+        let base = NatsConnection::new(
+            NatsDriver::Transport,
+            ClientReuse::PerOperation,
+            [url.clone()],
+        );
+        let client_connection = base.session();
+        let subject = micro_core::util::unique_id("unit-nats-socket");
+        let server_transport = NatsTransport::new(url);
+        let mut listener = server_transport.listen(&subject).await.expect("listen");
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok(mut server) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if let Ok(message) = server.recv().await {
+                        let _ = server.send(message).await;
+                    }
+                });
+            }
+        });
+        let client = client_connection.client().await.expect("client");
+        let inbox = client.new_inbox();
+        let (subscriber, generation) = subscribe_with_flush(&client_connection, &inbox)
+            .await
+            .expect("subscribe");
+        let mut socket = NatsClientSocket {
+            connection: client_connection.clone(),
+            subject,
+            inbox,
+            subscriber: Mutex::new(Some(subscriber)),
+            generation,
+            timeout: Duration::from_secs(1),
+            closed: false,
+        };
+        socket
+            .send(Message {
+                body: Bytes::from_static(b"before"),
+                ..Message::default()
+            })
+            .await
+            .expect("send before");
+        let before = tokio::time::timeout(Duration::from_secs(5), socket.recv())
+            .await
+            .expect("recv before timeout")
+            .expect("recv before");
+        assert_eq!(before.body, "before");
+
+        client.drain().await.expect("drain");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut recovered = false;
+        while tokio::time::Instant::now() < deadline {
+            let _ = socket
+                .send(Message {
+                    body: Bytes::from_static(b"after"),
+                    ..Message::default()
+                })
+                .await;
+            if let Ok(message) = socket.recv().await
+                && message.body == "after"
+            {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "nats transport socket did not recover");
+        server_task.abort();
     }
 }

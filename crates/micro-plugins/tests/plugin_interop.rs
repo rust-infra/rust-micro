@@ -45,15 +45,26 @@ async fn receive<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T
         .expect("subscription closed")
 }
 
-#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 struct TcpProxy {
     addr: std::net::SocketAddr,
     disconnect: tokio::sync::watch::Sender<u64>,
     paused: tokio::sync::watch::Sender<bool>,
+    _paused_rx: tokio::sync::watch::Receiver<bool>,
     listener: tokio::task::JoinHandle<()>,
 }
 
-#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 impl TcpProxy {
     async fn start(target: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -61,7 +72,7 @@ impl TcpProxy {
             .expect("bind proxy");
         let addr = listener.local_addr().expect("proxy address");
         let (disconnect, _) = tokio::sync::watch::channel(0_u64);
-        let (paused, _) = tokio::sync::watch::channel(false);
+        let (paused, paused_rx) = tokio::sync::watch::channel(false);
         let sender = disconnect.clone();
         let paused_flag = paused.clone();
         let listener_task = tokio::spawn(async move {
@@ -90,6 +101,7 @@ impl TcpProxy {
             addr,
             disconnect,
             paused,
+            _paused_rx: paused_rx,
             listener: listener_task,
         }
     }
@@ -106,14 +118,24 @@ impl TcpProxy {
     }
 }
 
-#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 impl Drop for TcpProxy {
     fn drop(&mut self) {
         self.listener.abort();
     }
 }
 
-#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 async fn wait_generation(generation: &mut tokio::sync::watch::Receiver<u64>, current: u64) {
     loop {
         if *generation.borrow() != current {
@@ -125,7 +147,12 @@ async fn wait_generation(generation: &mut tokio::sync::watch::Receiver<u64>, cur
     }
 }
 
-#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(
+    feature = "consul",
+    feature = "etcd",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 fn tcp_target(url: &str, default_port: u16) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split('/').next().unwrap_or(rest);
@@ -756,6 +783,126 @@ async fn redis_publish_reconnects_after_disconnect() {
             Err(err) => panic!("redis publish did not reconnect: {err}"),
         }
     }
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_watch_skips_malformed_payloads() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::registry::{EventType, Registry, WatchOptions};
+    use micro_plugins::nats::NatsRegistry;
+
+    let url = env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222");
+    let registry = NatsRegistry::new(&[url.clone()]).with_timeout(Duration::from_secs(1));
+    let name = unique("nats-watch-malformed");
+    let mut watcher = registry
+        .watch(WatchOptions {
+            service: name.clone(),
+            ..WatchOptions::default()
+        })
+        .await
+        .expect("watch");
+    let direct = async_nats::connect(url).await.expect("direct");
+    direct
+        .publish(
+            "micro.registry.nats.watch",
+            bytes::Bytes::from_static(b"not-json"),
+        )
+        .await
+        .expect("publish malformed");
+    let event = serde_json::json!({
+        "Service": {"name": name, "version": "v1"},
+        "Action": "update"
+    });
+    direct
+        .publish(
+            "micro.registry.nats.watch",
+            bytes::Bytes::from(serde_json::to_vec(&event).expect("json")),
+        )
+        .await
+        .expect("publish event");
+    direct.flush().await.expect("flush events");
+    let received = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .expect("watch timeout")
+        .expect("watch event")
+        .expect("watch result");
+    assert_eq!(received.kind, EventType::Update);
+    assert_eq!(
+        received
+            .service
+            .as_ref()
+            .map(|service| service.name.as_str()),
+        Some(name.as_str())
+    );
+    watcher.stop().await.expect("stop watcher");
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_broker_subscribe_after_disconnect_is_rejected() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, handler};
+    use micro_plugins::nats::NatsBroker;
+
+    let broker = NatsBroker::new(env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222"));
+    broker.connect().await.expect("connect");
+    broker.disconnect().await.expect("disconnect");
+    let error = broker
+        .subscribe("plugin-nats-disconnected", handler(|_event| async {}))
+        .await
+        .err()
+        .expect("subscribe after disconnect should fail");
+    assert_eq!(error.id, "go.micro.broker.nats");
+    assert_eq!(error.code, 503);
+}
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+async fn nats_broker_publish_times_out_while_disconnected() {
+    if !enabled() {
+        return;
+    }
+    use micro_core::broker::{Broker, Message};
+    use micro_plugins::nats::NatsBroker;
+
+    let url = env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222");
+    let proxy = TcpProxy::start(tcp_target(&url, 4222)).await;
+    let broker = NatsBroker::new(format!("nats://{}", proxy.addr));
+    broker.connect().await.expect("connect");
+    let topic = unique("nats-publish-timeout");
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"before"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish before");
+    proxy.pause();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        broker.publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"blocked"),
+                ..Message::default()
+            },
+        ),
+    )
+    .await
+    .expect("publish should time out instead of hanging");
+    let error = result
+        .err()
+        .expect("publish while disconnected should fail");
+    assert_eq!(error.code, 408);
 }
 
 #[cfg(feature = "nats")]

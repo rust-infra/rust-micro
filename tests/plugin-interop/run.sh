@@ -41,6 +41,7 @@ export MICRO_POSTGRES_URL="${MICRO_POSTGRES_URL:-postgres://micro:micro@127.0.0.
 export MICRO_MYSQL_URL="${MICRO_MYSQL_URL:-mysql://micro:micro@127.0.0.1:${MICRO_MYSQL_PORT:-3306}/micro}"
 
 cargo test -p micro-plugins --all-features --test plugin_interop -- --nocapture
+cargo test -p micro-plugins --all-features --lib
 
 cargo build --manifest-path "$root/tests/plugin-interop/helper/Cargo.toml"
 export RUST_PLUGIN_HELPER="$CARGO_TARGET_DIR/debug/plugin-interop"

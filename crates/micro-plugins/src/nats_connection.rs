@@ -1,6 +1,13 @@
 //! Shared NATS connection setup for the broker, registry, and transport drivers.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use async_nats::{Client, ConnectOptions};
 use micro_core::{
@@ -54,7 +61,8 @@ pub(crate) struct NatsConnection {
     tls: Option<Arc<TlsOptions>>,
     driver: NatsDriver,
     reuse: ClientReuse,
-    client: Arc<Mutex<Option<Client>>>,
+    client: Arc<Mutex<Option<(u64, Client)>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for NatsConnection {
@@ -80,6 +88,7 @@ impl NatsConnection {
             driver,
             reuse,
             client: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -100,16 +109,66 @@ impl NatsConnection {
 
     /// Returns a client according to the configured reuse policy.
     pub(crate) async fn client(&self) -> Result<Client> {
+        Ok(self.client_with_generation().await?.0)
+    }
+
+    /// Returns a client and its cache generation.
+    ///
+    /// Per-operation connections always report generation `0`; a cached
+    /// connection receives a fresh non-zero generation whenever it is created.
+    pub(crate) async fn client_with_generation(&self) -> Result<(Client, u64)> {
         if self.reuse == ClientReuse::PerOperation {
-            return self.connect().await;
+            return Ok((self.connect().await?, 0));
         }
         let mut client = self.client.lock().await;
-        if let Some(client) = client.as_ref() {
-            return Ok(client.clone());
+        if let Some((generation, client)) = client.as_ref() {
+            return Ok((client.clone(), *generation));
         }
         let connected = self.connect().await?;
-        *client = Some(connected.clone());
-        Ok(connected)
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        *client = Some((generation, connected.clone()));
+        Ok((connected, generation))
+    }
+
+    /// Builds an independent cached connection with the same configuration.
+    ///
+    /// Transport sockets and listeners use separate sessions so one stream can
+    /// reconnect without disturbing the others.
+    pub(crate) fn session(&self) -> Self {
+        Self {
+            addresses: self.addresses.clone(),
+            tls: self.tls.clone(),
+            driver: self.driver,
+            reuse: ClientReuse::Cached,
+            client: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns the generation of the currently cached client, if any.
+    pub(crate) async fn cached_generation(&self) -> Option<u64> {
+        if self.reuse == ClientReuse::PerOperation {
+            return None;
+        }
+        self.client
+            .lock()
+            .await
+            .as_ref()
+            .map(|(generation, _)| *generation)
+    }
+
+    /// Clears the cached client when it is still the given generation.
+    pub(crate) async fn invalidate(&self, generation: u64) {
+        if self.reuse == ClientReuse::PerOperation {
+            return;
+        }
+        let mut client = self.client.lock().await;
+        if client
+            .as_ref()
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            *client = None;
+        }
     }
 
     /// Clears the cached client, if this connection reuses one.
@@ -184,6 +243,21 @@ mod tests {
             connection.addresses(),
             [DEFAULT_NATS_URL.to_owned()].as_slice()
         );
+    }
+
+    #[test]
+    fn session_shares_configuration_without_sharing_cache() {
+        let transport = NatsConnection::new(
+            NatsDriver::Transport,
+            ClientReuse::PerOperation,
+            ["nats://127.0.0.1:4222"],
+        );
+        let session = transport.session();
+        assert_eq!(session.addresses(), transport.addresses());
+        assert_eq!(session.driver, NatsDriver::Transport);
+        assert_eq!(session.reuse, ClientReuse::Cached);
+        assert!(!Arc::ptr_eq(&session.client, &transport.client));
+        assert!(!Arc::ptr_eq(&session.generation, &transport.generation));
     }
 
     #[test]

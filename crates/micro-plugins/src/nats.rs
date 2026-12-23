@@ -11,7 +11,7 @@ use micro_core::{
     broker::{Broker, Event, Handler, Message, SubscribeOptions, Subscriber},
     errors::{Error, Result},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::nats_connection::{ClientReuse, NatsConnection, NatsDriver};
 
@@ -19,10 +19,13 @@ pub use crate::nats_registry::NatsRegistry;
 pub use crate::nats_transport::NatsTransport;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
+const RECONNECT_DELAY: Duration = Duration::from_millis(200);
 
 /// NATS broker.
 pub struct NatsBroker {
     connection: NatsConnection,
+    closed: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for NatsBroker {
@@ -38,8 +41,10 @@ impl NatsBroker {
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         let url = url.into();
+        let (closed, _) = watch::channel(false);
         Self {
             connection: NatsConnection::new(NatsDriver::Broker, ClientReuse::Cached, [url]),
+            closed,
         }
     }
 
@@ -61,32 +66,143 @@ fn message_event(message: &async_nats::Message) -> std::result::Result<Event, St
 }
 
 async fn synchronize(client: &async_nats::Client) -> Result<()> {
-    let inbox = client.new_inbox();
-    let mut subscriber = client
-        .subscribe(inbox.clone())
-        .await
-        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-    client
-        .publish(inbox, bytes::Bytes::new())
-        .await
-        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-    client
-        .flush()
-        .await
-        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, subscriber.next()).await {
-        Ok(Some(_)) => {
-            let _ = subscriber.unsubscribe().await;
-            Ok(())
+    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let inbox = client.new_inbox();
+        let mut subscriber = client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        client
+            .publish(inbox, bytes::Bytes::new())
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        match subscriber.next().await {
+            Some(_) => {
+                let _ = subscriber.unsubscribe().await;
+                Ok(())
+            }
+            None => Err(Error::service_unavailable(
+                "go.micro.broker.nats",
+                "handshake subscription closed",
+            )),
         }
-        Ok(None) => Err(Error::service_unavailable(
-            "go.micro.broker.nats",
-            "handshake subscription closed",
-        )),
+    })
+    .await;
+    match result {
+        Ok(inner) => inner,
         Err(_) => Err(Error::timeout(
             "go.micro.broker.nats",
             "NATS handshake timed out",
         )),
+    }
+}
+
+async fn open_subscription(
+    connection: &NatsConnection,
+    topic: &str,
+    options: &SubscribeOptions,
+) -> Result<(async_nats::Subscriber, u64)> {
+    let (client, generation) = connection.client_with_generation().await?;
+    let result: Result<async_nats::Subscriber> = async {
+        let subscriber = match options.queue.as_ref().filter(|queue| !queue.is_empty()) {
+            Some(queue) => {
+                client
+                    .queue_subscribe(topic.to_owned(), queue.clone())
+                    .await
+            }
+            None => client.subscribe(topic.to_owned()).await,
+        }
+        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
+        synchronize(&client).await?;
+        Ok(subscriber)
+    }
+    .await;
+    match result {
+        Ok(subscriber) => Ok((subscriber, generation)),
+        Err(err) => {
+            connection.invalidate(generation).await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_subscription(
+    connection: NatsConnection,
+    topic: String,
+    options: SubscribeOptions,
+    mut subscriber: async_nats::Subscriber,
+    mut generation: u64,
+    handler: Handler,
+    mut closed: watch::Receiver<bool>,
+) {
+    loop {
+        if *closed.borrow() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() {
+                        return;
+                    }
+                }
+                message = subscriber.next() => {
+                    let Some(message) = message else {
+                        break;
+                    };
+                    match message_event(&message) {
+                        Ok(event) => handler(event).await,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "nats broker envelope decode failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        if *closed.borrow() {
+            return;
+        }
+        tracing::warn!(micro.topic = %topic, "nats subscription stream ended; resubscribing");
+        connection.invalidate(generation).await;
+        let mut delay = RECONNECT_DELAY;
+        loop {
+            tokio::select! {
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
+            if *closed.borrow() {
+                return;
+            }
+            match open_subscription(&connection, &topic, &options).await {
+                Ok((reconnected, new_generation)) => {
+                    if *closed.borrow() {
+                        connection.invalidate(new_generation).await;
+                        return;
+                    }
+                    generation = new_generation;
+                    tracing::info!(micro.topic = %topic, "nats subscription resubscribed");
+                    subscriber = reconnected;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        micro.topic = %topic,
+                        error = %err.detail,
+                        "nats subscription resubscribe failed; retrying"
+                    );
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
     }
 }
 
@@ -111,12 +227,14 @@ impl Subscriber for NatsSubscriber {
 impl Broker for NatsBroker {
     #[tracing::instrument(name = "broker.connect", skip(self), fields(micro.broker = "nats"), err)]
     async fn connect(&self) -> Result<()> {
+        let _ = self.closed.send_replace(false);
         let _ = self.connection.client().await?;
         Ok(())
     }
 
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "nats"), err)]
     async fn disconnect(&self) -> Result<()> {
+        let _ = self.closed.send_replace(true);
         self.connection.disconnect().await;
         Ok(())
     }
@@ -129,15 +247,30 @@ impl Broker for NatsBroker {
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
         let payload = micro_core::broker::wire::encode(&message)?;
-        let client = self.connection.client().await?;
-        client
-            .publish(topic.to_owned(), bytes::Bytes::from(payload))
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-        client
-            .flush()
-            .await
-            .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
+        let (client, generation) = self.connection.client_with_generation().await?;
+        let publish = async {
+            client
+                .publish(topic.to_owned(), bytes::Bytes::from(payload))
+                .await
+                .map_err(|err| {
+                    Error::service_unavailable("go.micro.broker.nats", err.to_string())
+                })?;
+            client
+                .flush()
+                .await
+                .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))
+        };
+        match tokio::time::timeout(PUBLISH_TIMEOUT, publish).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.connection.invalidate(generation).await;
+                Err(err)
+            }
+            Err(_) => {
+                self.connection.invalidate(generation).await;
+                Err(Error::timeout("go.micro.broker.nats", "publish timed out"))
+            }
+        }
     }
 
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
@@ -157,24 +290,33 @@ impl Broker for NatsBroker {
         handler: Handler,
         options: SubscribeOptions,
     ) -> Result<Box<dyn Subscriber>> {
-        let client = self.connection.client().await?;
-        let mut subscriber = match options.queue.filter(|queue| !queue.is_empty()) {
-            Some(queue) => client.queue_subscribe(topic.to_owned(), queue).await,
-            None => client.subscribe(topic.to_owned()).await,
+        if *self.closed.borrow() {
+            return Err(Error::service_unavailable(
+                "go.micro.broker.nats",
+                "broker is disconnected",
+            ));
         }
-        .map_err(|err| Error::service_unavailable("go.micro.broker.nats", err.to_string()))?;
-        synchronize(&client).await?;
+        let (subscriber, generation) = open_subscription(&self.connection, topic, &options).await?;
+        if *self.closed.borrow() {
+            self.connection.invalidate(generation).await;
+            return Err(Error::service_unavailable(
+                "go.micro.broker.nats",
+                "broker is disconnected",
+            ));
+        }
+        let connection = self.connection.clone();
+        let topic_owned = topic.to_owned();
+        let closed = self.closed.subscribe();
         let task = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                while let Some(message) = subscriber.next().await {
-                    match message_event(&message) {
-                        Ok(event) => handler(event).await,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "nats broker envelope decode failed");
-                        }
-                    }
-                }
-            },
+            run_subscription(
+                connection,
+                topic_owned,
+                options,
+                subscriber,
+                generation,
+                handler,
+                closed,
+            ),
             tracing::Span::current(),
         ));
         Ok(Box::new(NatsSubscriber {
@@ -310,5 +452,125 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    fn test_nats_url() -> Option<String> {
+        if std::env::var("MICRO_PLUGIN_INTEROP").is_err() {
+            return None;
+        }
+        Some(std::env::var("MICRO_NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_owned()))
+    }
+
+    #[tokio::test]
+    async fn subscription_resubscribes_after_stream_ends() {
+        let Some(url) = test_nats_url() else {
+            return;
+        };
+        let broker = NatsBroker::new(url);
+        broker.connect().await.expect("connect");
+        let topic = micro_core::util::unique_id("unit-nats-sub");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscription = broker
+            .subscribe(
+                &topic,
+                micro_core::broker::handler(move |event| {
+                    let tx = tx.clone();
+                    async move {
+                        let _ = tx.send(event.message);
+                    }
+                }),
+            )
+            .await
+            .expect("subscribe");
+        broker
+            .publish(
+                &topic,
+                Message {
+                    body: bytes::Bytes::from_static(b"before"),
+                    ..Message::default()
+                },
+            )
+            .await
+            .expect("publish before");
+        let before = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("before timeout")
+            .expect("subscription closed");
+        assert_eq!(before.body, "before");
+
+        let old = broker.connection.client().await.expect("client");
+        old.drain().await.expect("drain");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let _ = broker
+                .publish(
+                    &topic,
+                    Message {
+                        body: bytes::Bytes::from_static(b"after"),
+                        ..Message::default()
+                    },
+                )
+                .await;
+            if let Ok(Some(message)) =
+                tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            {
+                assert_eq!(message.body, "after");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nats subscription did not resubscribe"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        subscription.unsubscribe().await.expect("unsubscribe");
+        broker.disconnect().await.expect("disconnect");
+    }
+
+    #[tokio::test]
+    async fn publish_recovers_after_cached_client_is_drained() {
+        use futures_util::StreamExt as _;
+
+        let Some(url) = test_nats_url() else {
+            return;
+        };
+        let broker = NatsBroker::new(url.clone());
+        broker.connect().await.expect("connect");
+        let old = broker.connection.client().await.expect("client");
+        old.drain().await.expect("drain");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let direct = async_nats::connect(url).await.expect("direct");
+        let topic = micro_core::util::unique_id("unit-nats-publish");
+        let mut listener = direct.subscribe(topic.clone()).await.expect("subscribe");
+        direct.flush().await.expect("flush");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if broker
+                .publish(
+                    &topic,
+                    Message {
+                        body: bytes::Bytes::from_static(b"after"),
+                        ..Message::default()
+                    },
+                )
+                .await
+                .is_ok()
+                && let Ok(Some(message)) =
+                    tokio::time::timeout(Duration::from_millis(300), listener.next()).await
+                && micro_core::broker::wire::decode(&message.payload)
+                    .expect("decode")
+                    .body
+                    == "after"
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nats publish did not recover"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        broker.disconnect().await.expect("disconnect");
     }
 }

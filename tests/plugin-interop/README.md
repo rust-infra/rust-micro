@@ -28,6 +28,11 @@ Redis subscriptions reconnect and resubscribe after their connection is
 killed, and the publish connection recovers after a disconnect.
 RabbitMQ publish recovery and etcd watch resume are covered by Rust integration
 tests that drop proxied broker connections.
+NATS broker subscriptions, registry watchers/responders, and transport
+listener/client subscriptions resubscribe after their subscription streams end,
+malformed watch payloads are skipped, and publish/query paths clear stale
+cached clients; the Rust NATS unit tests cover these recovery paths against a
+live server.
 Kafka topic recreation is covered after an externally deleted topic.
 Consul service and watch-all watchers are covered across transient connection
 failures.
