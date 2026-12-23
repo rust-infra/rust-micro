@@ -1189,6 +1189,85 @@ async fn rabbitmq_durable_queue_keeps_messages_across_subscriptions() {
 
 #[cfg(feature = "kafka")]
 #[tokio::test]
+async fn kafka_topic_cache_recovers_after_topic_deleted() {
+    if !enabled() {
+        return;
+    }
+    use krafka::{
+        Kafka,
+        admin::{DeleteTopicsOptions, DescribeTopicsOptions},
+    };
+    use micro_core::broker::{Broker, Message};
+    use micro_plugins::kafka::KafkaBroker;
+
+    let address = env_or("MICRO_KAFKA_URL", "127.0.0.1:9092");
+    let broker = KafkaBroker::new(std::slice::from_ref(&address));
+    broker.connect().await.expect("connect");
+    let topic = unique("kafka-topic-recreate");
+    broker
+        .publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"before"),
+                ..Message::default()
+            },
+        )
+        .await
+        .expect("publish before");
+
+    let kafka = Kafka::builder(address).connect().await.expect("admin");
+    let deleted = kafka
+        .admin()
+        .delete_topics([topic.as_str()], DeleteTopicsOptions::default())
+        .await
+        .expect("delete topic");
+    assert!(
+        deleted.get(&topic).is_some_and(|result| result.is_ok()),
+        "delete topic: {deleted:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let described = kafka
+            .admin()
+            .describe_topics([topic.as_str()], DescribeTopicsOptions::default())
+            .await
+            .expect("describe deleted topic");
+        if described.get(&topic).is_some_and(|result| result.is_err()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "topic deletion did not propagate"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        broker.publish(
+            &topic,
+            Message {
+                body: bytes::Bytes::from_static(b"after"),
+                ..Message::default()
+            },
+        ),
+    )
+    .await
+    .expect("publish after topic deletion timed out")
+    .expect("publish after topic deletion");
+    let described = kafka
+        .admin()
+        .describe_topics([topic.as_str()], DescribeTopicsOptions::default())
+        .await
+        .expect("describe recreated topic");
+    assert!(
+        described.get(&topic).is_some_and(|result| result.is_ok()),
+        "topic was not recreated: {described:?}"
+    );
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
 async fn kafka_broker_roundtrip() {
     if !enabled() {
         return;

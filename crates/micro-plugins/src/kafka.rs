@@ -25,6 +25,19 @@ fn kafka_error(err: impl std::fmt::Display) -> Error {
     Error::service_unavailable("go.micro.broker.kafka", err.to_string())
 }
 
+fn is_unknown_topic_error(err: &krafka::KrafkaError) -> bool {
+    match err {
+        krafka::KrafkaError::UnknownTopic { .. } => true,
+        krafka::KrafkaError::Broker { code, .. } => {
+            matches!(code, krafka::error::ErrorCode::UnknownTopicOrPartition)
+        }
+        krafka::KrafkaError::DeliveryTimeout { message, .. } => {
+            message.contains("UnknownTopicOrPartition") || message.contains("unknown topic")
+        }
+        _ => false,
+    }
+}
+
 /// Kafka broker.
 pub struct KafkaBroker {
     brokers: Vec<String>,
@@ -64,6 +77,7 @@ impl KafkaBroker {
         }
         let connected = Kafka::builder(self.brokers.join(","))
             .client_id("rust-micro")
+            .allow_auto_create_topics(true)
             .connect()
             .await
             .map_err(kafka_error)?;
@@ -119,6 +133,23 @@ impl KafkaBroker {
             "go.micro.broker.kafka",
             format!("topic {topic} is not ready"),
         ))
+    }
+
+    async fn invalidate_client(&self) {
+        let producer = {
+            let mut producer = self.producer.lock().await;
+            let taken = producer.take();
+            self.kafka.lock().await.take();
+            self.topics.lock().await.clear();
+            taken
+        };
+        if let Some(producer) = producer
+            && let Err(err) = producer
+                .close_with(krafka::CloseOptions::new().timeout(Duration::from_secs(1)))
+                .await
+        {
+            tracing::warn!(error = %err, "kafka producer close failed");
+        }
     }
 }
 
@@ -187,14 +218,41 @@ impl Broker for KafkaBroker {
         err
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
-        self.ensure_topic(topic).await?;
         let payload = micro_core::broker::wire::encode(&message)?;
-        let producer = self.producer().await?;
-        let _ = producer
-            .send(Record::new(topic, bytes::Bytes::from(payload)))
-            .await
-            .map_err(kafka_error)?;
-        Ok(())
+        let mut retried = false;
+        loop {
+            self.ensure_topic(topic).await?;
+            let producer = self.producer().await?;
+            match producer
+                .send(Record::new(topic, bytes::Bytes::from(payload.clone())))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    if err.is_fatal() {
+                        tracing::warn!(
+                            error = %err,
+                            micro.topic = %topic,
+                            "kafka producer hit a fatal error; rebuilding"
+                        );
+                        self.invalidate_client().await;
+                        return Err(kafka_error(err));
+                    }
+                    if is_unknown_topic_error(&err) && !retried {
+                        tracing::warn!(
+                            error = %err,
+                            micro.topic = %topic,
+                            "kafka topic cache stale; recreating topic"
+                        );
+                        self.invalidate_client().await;
+                        retried = true;
+                        continue;
+                    }
+                    self.topics.lock().await.remove(topic);
+                    return Err(kafka_error(err));
+                }
+            }
+        }
     }
 
     async fn subscribe(&self, topic: &str, handler: Handler) -> Result<Box<dyn Subscriber>> {
@@ -438,5 +496,31 @@ mod tests {
     #[test]
     fn malformed_record_is_not_delivered() {
         assert!(record_message(&record(Some(b"not-json"), &[])).is_err());
+    }
+
+    #[test]
+    fn unknown_topic_errors_are_recognized() {
+        use krafka::error::ErrorCode;
+
+        assert!(is_unknown_topic_error(&krafka::KrafkaError::unknown_topic(
+            "orders"
+        )));
+        assert!(is_unknown_topic_error(&krafka::KrafkaError::broker(
+            ErrorCode::UnknownTopicOrPartition,
+            "missing"
+        )));
+        assert!(is_unknown_topic_error(
+            &krafka::KrafkaError::delivery_timeout(
+                false,
+                "last error: broker error: UnknownTopicOrPartition - missing"
+            )
+        ));
+        assert!(!is_unknown_topic_error(&krafka::KrafkaError::broker(
+            ErrorCode::NotLeaderForPartition,
+            "leader changed"
+        )));
+        assert!(!is_unknown_topic_error(
+            &krafka::KrafkaError::delivery_timeout(true, "timed out")
+        ));
     }
 }
