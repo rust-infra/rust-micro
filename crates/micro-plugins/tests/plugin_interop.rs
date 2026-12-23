@@ -45,14 +45,15 @@ async fn receive<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T
         .expect("subscription closed")
 }
 
-#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
 struct TcpProxy {
     addr: std::net::SocketAddr,
     disconnect: tokio::sync::watch::Sender<u64>,
+    paused: tokio::sync::watch::Sender<bool>,
     listener: tokio::task::JoinHandle<()>,
 }
 
-#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
 impl TcpProxy {
     async fn start(target: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -60,12 +61,18 @@ impl TcpProxy {
             .expect("bind proxy");
         let addr = listener.local_addr().expect("proxy address");
         let (disconnect, _) = tokio::sync::watch::channel(0_u64);
+        let (paused, _) = tokio::sync::watch::channel(false);
         let sender = disconnect.clone();
+        let paused_flag = paused.clone();
         let listener_task = tokio::spawn(async move {
             loop {
                 let Ok((mut inbound, _)) = listener.accept().await else {
                     break;
                 };
+                if *paused_flag.borrow() {
+                    drop(inbound);
+                    continue;
+                }
                 let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
                     continue;
                 };
@@ -82,8 +89,14 @@ impl TcpProxy {
         Self {
             addr,
             disconnect,
+            paused,
             listener: listener_task,
         }
+    }
+
+    fn pause(&self) {
+        let _ = self.paused.send(true);
+        self.disconnect_all();
     }
 
     fn disconnect_all(&self) {
@@ -93,14 +106,14 @@ impl TcpProxy {
     }
 }
 
-#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
 impl Drop for TcpProxy {
     fn drop(&mut self) {
         self.listener.abort();
     }
 }
 
-#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
 async fn wait_generation(generation: &mut tokio::sync::watch::Receiver<u64>, current: u64) {
     loop {
         if *generation.borrow() != current {
@@ -112,7 +125,7 @@ async fn wait_generation(generation: &mut tokio::sync::watch::Receiver<u64>, cur
     }
 }
 
-#[cfg(any(feature = "etcd", feature = "rabbitmq"))]
+#[cfg(any(feature = "consul", feature = "etcd", feature = "rabbitmq"))]
 fn tcp_target(url: &str, default_port: u16) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split('/').next().unwrap_or(rest);
@@ -124,6 +137,16 @@ fn tcp_target(url: &str, default_port: u16) -> String {
     } else {
         format!("{host_port}:{default_port}")
     }
+}
+
+#[cfg(feature = "consul")]
+fn http_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
+    let (scheme, rest) = url.split_once("://").expect("http scheme");
+    let path = rest
+        .split_once('/')
+        .map(|(_, path)| format!("/{path}"))
+        .unwrap_or_default();
+    format!("{scheme}://{addr}{path}")
 }
 
 #[cfg(feature = "rabbitmq")]
@@ -305,6 +328,138 @@ async fn consul_empty_service_address_uses_node_address() {
         .expect("deregister")
         .error_for_status()
         .expect("deregister status");
+}
+
+#[cfg(feature = "consul")]
+#[tokio::test]
+async fn consul_service_watcher_retries_transient_errors() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::Arc;
+
+    use micro_core::registry::{Node, RegisterOptions, Registry, Service, WatchOptions};
+    use micro_plugins::consul::ConsulRegistry;
+
+    let url = env_or("MICRO_CONSUL_URL", "http://127.0.0.1:8500");
+    let proxy = TcpProxy::start(tcp_target(&url, 8500)).await;
+    let registry = Arc::new(ConsulRegistry::new(&[http_url_via_proxy(&url, proxy.addr)]));
+    let name = unique("consul-watch-retry");
+    let service = Service {
+        name: name.clone(),
+        version: "v1".to_owned(),
+        nodes: vec![Node {
+            id: format!("{name}-node"),
+            address: "127.0.0.1:19020".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    registry
+        .register(service.clone(), RegisterOptions::default())
+        .await
+        .expect("register");
+    let mut watcher = registry
+        .watch(WatchOptions {
+            service: name.clone(),
+            ..WatchOptions::default()
+        })
+        .await
+        .expect("watch");
+
+    proxy.pause();
+    let paused = proxy.paused.clone();
+    let update_registry = Arc::clone(&registry);
+    let mut updated = service.clone();
+    updated.nodes[0].address = "127.0.0.1:19021".to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = paused.send(false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = update_registry
+            .register(updated, RegisterOptions::default())
+            .await;
+    });
+
+    let event = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+        .await
+        .expect("timed out waiting for consul watch retry")
+        .expect("consul watch returned transient error")
+        .expect("consul watch event");
+    let event_service = event.service.expect("event service");
+    assert_eq!(event_service.name, name);
+    assert_eq!(event_service.nodes[0].address, "127.0.0.1:19021");
+
+    registry.deregister(service).await.expect("deregister");
+    watcher.stop().await.expect("stop");
+}
+
+#[cfg(feature = "consul")]
+#[tokio::test]
+async fn consul_watch_all_retries_without_surfacing_errors() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::Arc;
+
+    use micro_core::registry::{EventType, Node, RegisterOptions, Registry, Service, WatchOptions};
+    use micro_plugins::consul::ConsulRegistry;
+
+    let url = env_or("MICRO_CONSUL_URL", "http://127.0.0.1:8500");
+    let proxy = TcpProxy::start(tcp_target(&url, 8500)).await;
+    let registry = Arc::new(ConsulRegistry::new(&[http_url_via_proxy(&url, proxy.addr)]));
+    let mut watcher = registry
+        .watch(WatchOptions::default())
+        .await
+        .expect("watch");
+    let name = unique("consul-watch-all-retry");
+    let service = Service {
+        name: name.clone(),
+        version: "v1".to_owned(),
+        nodes: vec![Node {
+            id: format!("{name}-node"),
+            address: "127.0.0.1:19022".to_owned(),
+            ..Node::default()
+        }],
+        ..Service::default()
+    };
+    let cleanup = service.clone();
+
+    proxy.pause();
+    let paused = proxy.paused.clone();
+    let update_registry = Arc::clone(&registry);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = paused.send(false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = update_registry
+            .register(service, RegisterOptions::default())
+            .await;
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+            .await
+            .expect("timed out waiting for consul watch-all")
+            .expect("consul watch-all returned transient error")
+            .expect("consul watch-all event");
+        if event
+            .service
+            .as_ref()
+            .is_some_and(|service| service.name == name)
+        {
+            assert_eq!(event.kind, EventType::Create);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "did not observe the new service"
+        );
+    }
+
+    registry.deregister(cleanup).await.expect("deregister");
+    watcher.stop().await.expect("stop");
 }
 
 #[cfg(feature = "etcd")]

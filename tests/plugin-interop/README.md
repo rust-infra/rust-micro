@@ -29,6 +29,8 @@ killed, and the publish connection recovers after a disconnect.
 RabbitMQ publish recovery and etcd watch resume are covered by Rust integration
 tests that drop proxied broker connections.
 Kafka topic recreation is covered after an externally deleted topic.
+Consul service and watch-all watchers are covered across transient connection
+failures.
 Registry tests exercise both directions and assert node metadata and endpoint
 names. The NATS registry case keeps a live Rust responder because go-micro
 broadcasts queries and each registry instance answers only for its local

@@ -188,6 +188,12 @@ impl ConsulRegistry {
             .map_err(|err| {
                 Error::service_unavailable("go.micro.registry.consul", err.to_string())
             })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(Error::not_found(
+                "go.micro.registry.consul",
+                format!("service {name} not found"),
+            ));
+        }
         if !response.status().is_success() {
             return Err(Error::service_unavailable(
                 "go.micro.registry.consul",
@@ -566,7 +572,6 @@ enum WatchAllUpdate {
         generation: u64,
         services: Vec<Service>,
     },
-    Error(Error),
 }
 
 #[derive(Default)]
@@ -619,7 +624,6 @@ impl ConsulWatchAllState {
                 self.last.insert(name, snapshot);
                 events
             }
-            WatchAllUpdate::Error(_) => Vec::new(),
         }
     }
 }
@@ -692,9 +696,8 @@ async fn run_consul_watch_all(
                 }
             }
             Err(error) => {
-                if updates.send(WatchAllUpdate::Error(error)).is_err()
-                    || retry_or_closed(&updates).await
-                {
+                tracing::warn!(error = %error, "consul catalog watch failed; retrying");
+                if retry_or_closed(&updates).await {
                     break;
                 }
             }
@@ -731,9 +734,12 @@ async fn run_consul_service_watch(
             ),
             Err(error) if error.code == 404 => (Vec::new(), index.unwrap_or_default(), true),
             Err(error) => {
-                if updates.send(WatchAllUpdate::Error(error)).is_err()
-                    || retry_or_cancelled(&updates, &mut cancellation).await
-                {
+                tracing::warn!(
+                    error = %error,
+                    micro.service = %name,
+                    "consul service watch failed; retrying"
+                );
+                if retry_or_cancelled(&updates, &mut cancellation).await {
                     break;
                 }
                 continue;
@@ -801,7 +807,6 @@ impl Watcher for ConsulWatcher {
                     None => return Ok(None),
                 };
                 match update {
-                    Some(WatchAllUpdate::Error(error)) => return Err(error),
                     Some(update) => {
                         self.pending
                             .lock()
@@ -813,13 +818,22 @@ impl Watcher for ConsulWatcher {
                 continue;
             }
             let index = *self.index.lock().await;
-            let (entries, next_index) = match self
+            let (entries, next_index, retry) = match self
                 .registry
                 .get_health_with_index(&self.service, index)
                 .await
             {
-                Ok(result) => result,
-                Err(err) if err.code == 404 => (Vec::new(), index.unwrap_or_default()),
+                Ok((entries, next_index)) => (entries, next_index, false),
+                Err(err) if err.code == 404 => (Vec::new(), index.unwrap_or_default(), true),
+                Err(err) if err.code == 408 || err.code == 503 => {
+                    tracing::warn!(
+                        error = %err,
+                        micro.service = %self.service,
+                        "consul service watch failed; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             *self.index.lock().await = Some(next_index);
@@ -840,6 +854,9 @@ impl Watcher for ConsulWatcher {
             pending.extend(events);
             if let Some(event) = pending.pop_front() {
                 return Ok(Some(event));
+            }
+            if retry {
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     }
