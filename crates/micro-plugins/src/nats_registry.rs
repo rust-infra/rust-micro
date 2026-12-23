@@ -766,7 +766,8 @@ mod tests {
         let Some(url) = test_nats_url() else {
             return;
         };
-        let registry = NatsRegistry::new(&[url.clone()]).with_timeout(Duration::from_secs(1));
+        let registry =
+            NatsRegistry::new(std::slice::from_ref(&url)).with_timeout(Duration::from_secs(1));
         let name = micro_core::util::unique_id("unit-nats-watch");
         let mut watcher = registry
             .watch(WatchOptions {
@@ -811,7 +812,8 @@ mod tests {
         let Some(url) = test_nats_url() else {
             return;
         };
-        let registry = NatsRegistry::new(&[url.clone()]).with_timeout(Duration::from_secs(1));
+        let registry =
+            NatsRegistry::new(std::slice::from_ref(&url)).with_timeout(Duration::from_secs(1));
         let direct = NatsRegistry::new(&[url]).with_timeout(Duration::from_millis(300));
         let name = micro_core::util::unique_id("unit-nats-responder");
         registry
@@ -849,8 +851,9 @@ mod tests {
         let Some(url) = test_nats_url() else {
             return;
         };
-        let registry =
-            Arc::new(NatsRegistry::new(&[url.clone()]).with_timeout(Duration::from_secs(10)));
+        let registry = Arc::new(
+            NatsRegistry::new(std::slice::from_ref(&url)).with_timeout(Duration::from_secs(10)),
+        );
         let old = registry.connection.client().await.expect("client");
         let direct = async_nats::connect(url).await.expect("direct");
         let mut observer = direct
@@ -873,7 +876,7 @@ mod tests {
             .await
             .expect("query did not return")
             .expect("query task");
-        let error = result.err().expect("query should fail");
+        let error = result.expect_err("query should fail");
         assert!(
             error.detail.contains("subscription closed"),
             "unexpected query detail: {}",

@@ -795,7 +795,8 @@ async fn nats_watch_skips_malformed_payloads() {
     use micro_plugins::nats::NatsRegistry;
 
     let url = env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222");
-    let registry = NatsRegistry::new(&[url.clone()]).with_timeout(Duration::from_secs(1));
+    let registry =
+        NatsRegistry::new(std::slice::from_ref(&url)).with_timeout(Duration::from_secs(1));
     let name = unique("nats-watch-malformed");
     let mut watcher = registry
         .watch(WatchOptions {
@@ -852,11 +853,13 @@ async fn nats_broker_subscribe_after_disconnect_is_rejected() {
     let broker = NatsBroker::new(env_or("MICRO_NATS_URL", "nats://127.0.0.1:4222"));
     broker.connect().await.expect("connect");
     broker.disconnect().await.expect("disconnect");
-    let error = broker
+    let error = match broker
         .subscribe("plugin-nats-disconnected", handler(|_event| async {}))
         .await
-        .err()
-        .expect("subscribe after disconnect should fail");
+    {
+        Ok(_) => panic!("subscribe after disconnect should fail"),
+        Err(error) => error,
+    };
     assert_eq!(error.id, "go.micro.broker.nats");
     assert_eq!(error.code, 503);
 }
@@ -899,9 +902,7 @@ async fn nats_broker_publish_times_out_while_disconnected() {
     )
     .await
     .expect("publish should time out instead of hanging");
-    let error = result
-        .err()
-        .expect("publish while disconnected should fail");
+    let error = result.expect_err("publish while disconnected should fail");
     assert_eq!(error.code, 408);
 }
 
