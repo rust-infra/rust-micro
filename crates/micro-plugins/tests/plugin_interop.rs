@@ -55,7 +55,6 @@ struct TcpProxy {
     addr: std::net::SocketAddr,
     disconnect: tokio::sync::watch::Sender<u64>,
     paused: tokio::sync::watch::Sender<bool>,
-    _paused_rx: tokio::sync::watch::Receiver<bool>,
     listener: tokio::task::JoinHandle<()>,
 }
 
@@ -72,7 +71,7 @@ impl TcpProxy {
             .expect("bind proxy");
         let addr = listener.local_addr().expect("proxy address");
         let (disconnect, _) = tokio::sync::watch::channel(0_u64);
-        let (paused, paused_rx) = tokio::sync::watch::channel(false);
+        let (paused, _) = tokio::sync::watch::channel(false);
         let sender = disconnect.clone();
         let paused_flag = paused.clone();
         let listener_task = tokio::spawn(async move {
@@ -101,13 +100,12 @@ impl TcpProxy {
             addr,
             disconnect,
             paused,
-            _paused_rx: paused_rx,
             listener: listener_task,
         }
     }
 
     fn pause(&self) {
-        let _ = self.paused.send(true);
+        self.paused.send_replace(true);
         self.disconnect_all();
     }
 
@@ -159,33 +157,19 @@ fn tcp_target(url: &str, default_port: u16) -> String {
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    if host_port.contains(':') {
-        host_port.to_owned()
-    } else {
-        format!("{host_port}:{default_port}")
-    }
+    micro_core::util::socket_addr(host_port, default_port)
 }
 
-#[cfg(feature = "consul")]
-fn http_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
-    let (scheme, rest) = url.split_once("://").expect("http scheme");
-    let path = rest
-        .split_once('/')
-        .map(|(_, path)| format!("/{path}"))
-        .unwrap_or_default();
-    format!("{scheme}://{addr}{path}")
-}
-
-#[cfg(feature = "rabbitmq")]
-fn amqp_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
-    let (scheme, rest) = url.split_once("://").expect("amqp scheme");
+#[cfg(any(feature = "consul", feature = "rabbitmq"))]
+fn url_via_proxy(url: &str, addr: std::net::SocketAddr, keep_userinfo: bool) -> String {
+    let (scheme, rest) = url.split_once("://").expect("service url scheme");
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, Some(path)),
         None => (rest, None),
     };
     let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
     let mut proxied = format!("{scheme}://");
-    if let Some(userinfo) = userinfo {
+    if keep_userinfo && let Some(userinfo) = userinfo {
         proxied.push_str(userinfo);
         proxied.push('@');
     }
@@ -195,6 +179,16 @@ fn amqp_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
         proxied.push_str(path);
     }
     proxied
+}
+
+#[cfg(feature = "consul")]
+fn http_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
+    url_via_proxy(url, addr, false)
+}
+
+#[cfg(feature = "rabbitmq")]
+fn amqp_url_via_proxy(url: &str, addr: std::net::SocketAddr) -> String {
+    url_via_proxy(url, addr, true)
 }
 
 #[cfg(feature = "consul")]
@@ -401,7 +395,7 @@ async fn consul_service_watcher_retries_transient_errors() {
     updated.nodes[0].address = "127.0.0.1:19021".to_owned();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = paused.send(false);
+        let _ = paused.send_replace(false);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = update_registry
             .register(updated, RegisterOptions::default())
@@ -457,7 +451,7 @@ async fn consul_watch_all_retries_without_surfacing_errors() {
     let update_registry = Arc::clone(&registry);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = paused.send(false);
+        let _ = paused.send_replace(false);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = update_registry
             .register(service, RegisterOptions::default())

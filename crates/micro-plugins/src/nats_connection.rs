@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use async_nats::{Client, ConnectOptions};
+use async_nats::{Client, ConnectOptions, Subscriber};
+use bytes::Bytes;
+use futures_util::StreamExt as _;
 use micro_core::{
     errors::{Error, Result},
     transport::TlsOptions,
@@ -18,6 +20,7 @@ use tokio::sync::Mutex;
 
 pub(crate) const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// NATS driver that owns a connection, used for error ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,22 @@ impl NatsDriver {
         };
         Error::service_unavailable(self.id(), detail)
     }
+
+    pub(crate) fn service_error(self, action: &str, error: impl fmt::Display) -> Error {
+        let detail = match self {
+            Self::Broker => error.to_string(),
+            Self::Registry | Self::Transport => format!("{action}: {error}"),
+        };
+        Error::service_unavailable(self.id(), detail)
+    }
+
+    fn handshake_timeout_error(self) -> Error {
+        let detail = match self {
+            Self::Registry => "NATS server handshake timed out",
+            Self::Broker | Self::Transport => "NATS handshake timed out",
+        };
+        Error::timeout(self.id(), detail)
+    }
 }
 
 /// How long a connection handle keeps its `async-nats` client.
@@ -61,8 +80,14 @@ pub(crate) struct NatsConnection {
     tls: Option<Arc<TlsOptions>>,
     driver: NatsDriver,
     reuse: ClientReuse,
-    client: Arc<Mutex<Option<(u64, Client)>>>,
+    client: Arc<Mutex<ClientCache>>,
     generation: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct ClientCache {
+    next_generation: u64,
+    client: Option<(u64, Client)>,
 }
 
 impl fmt::Debug for NatsConnection {
@@ -87,7 +112,7 @@ impl NatsConnection {
             tls: None,
             driver,
             reuse,
-            client: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(ClientCache::default())),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -120,13 +145,20 @@ impl NatsConnection {
         if self.reuse == ClientReuse::PerOperation {
             return Ok((self.connect().await?, 0));
         }
-        let mut client = self.client.lock().await;
-        if let Some((generation, client)) = client.as_ref() {
+        if let Ok(cache) = self.client.try_lock()
+            && let Some((generation, client)) = cache.client.as_ref()
+        {
+            return Ok((client.clone(), *generation));
+        }
+        let mut cache = self.client.lock().await;
+        if let Some((generation, client)) = cache.client.as_ref() {
             return Ok((client.clone(), *generation));
         }
         let connected = self.connect().await?;
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        *client = Some((generation, connected.clone()));
+        let generation = cache.next_generation + 1;
+        cache.next_generation = generation;
+        cache.client = Some((generation, connected.clone()));
+        self.generation.store(generation, Ordering::Relaxed);
         Ok((connected, generation))
     }
 
@@ -140,21 +172,18 @@ impl NatsConnection {
             tls: self.tls.clone(),
             driver: self.driver,
             reuse: ClientReuse::Cached,
-            client: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(ClientCache::default())),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Returns the generation of the currently cached client, if any.
-    pub(crate) async fn cached_generation(&self) -> Option<u64> {
+    pub(crate) fn cached_generation(&self) -> Option<u64> {
         if self.reuse == ClientReuse::PerOperation {
             return None;
         }
-        self.client
-            .lock()
-            .await
-            .as_ref()
-            .map(|(generation, _)| *generation)
+        let generation = self.generation.load(Ordering::Relaxed);
+        (generation != 0).then_some(generation)
     }
 
     /// Clears the cached client when it is still the given generation.
@@ -162,18 +191,21 @@ impl NatsConnection {
         if self.reuse == ClientReuse::PerOperation {
             return;
         }
-        let mut client = self.client.lock().await;
-        if client
+        let mut cache = self.client.lock().await;
+        if cache
+            .client
             .as_ref()
             .is_some_and(|(current, _)| *current == generation)
         {
-            *client = None;
+            cache.client = None;
+            self.generation.store(0, Ordering::Relaxed);
         }
     }
 
     /// Clears the cached client, if this connection reuses one.
     pub(crate) async fn disconnect(&self) {
-        *self.client.lock().await = None;
+        self.client.lock().await.client = None;
+        self.generation.store(0, Ordering::Relaxed);
     }
 
     async fn connect(&self) -> Result<Client> {
@@ -188,6 +220,74 @@ impl NatsConnection {
             .await
             .map_err(|err| self.driver.connect_error(err))
     }
+}
+
+pub(crate) async fn synchronize(client: &Client, driver: NatsDriver) -> Result<()> {
+    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let inbox = client.new_inbox();
+        let mut subscriber = client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|err| driver.service_error("subscribe handshake", err))?;
+        client
+            .publish(inbox, Bytes::new())
+            .await
+            .map_err(|err| driver.service_error("publish handshake", err))?;
+        client
+            .flush()
+            .await
+            .map_err(|err| driver.service_error("flush handshake", err))?;
+        match subscriber.next().await {
+            Some(_) => {
+                let _ = subscriber.unsubscribe().await;
+                Ok(())
+            }
+            None => Err(driver.service_error("synchronize", "handshake subscription closed")),
+        }
+    })
+    .await;
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err(driver.handshake_timeout_error()),
+    }
+}
+
+pub(crate) async fn open_subscription(
+    connection: &NatsConnection,
+    topic: &str,
+    queue: Option<&str>,
+) -> Result<(Client, Subscriber, u64)> {
+    let driver = connection.driver;
+    let (client, generation) = connection.client_with_generation().await?;
+    let result = async {
+        let subscriber = match queue.filter(|queue| !queue.is_empty()) {
+            Some(queue) => {
+                client
+                    .queue_subscribe(topic.to_owned(), queue.to_owned())
+                    .await
+            }
+            None => client.subscribe(topic.to_owned()).await,
+        }
+        .map_err(|err| driver.service_error("subscribe", err))?;
+        synchronize(&client, driver).await?;
+        Ok(subscriber)
+    }
+    .await;
+    match result {
+        Ok(subscriber) => Ok((client, subscriber, generation)),
+        Err(err) => {
+            connection.invalidate(generation).await;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_nats_url() -> Option<String> {
+    if std::env::var("MICRO_PLUGIN_INTEROP").is_err() {
+        return None;
+    }
+    Some(std::env::var("MICRO_NATS_URL").unwrap_or_else(|_| DEFAULT_NATS_URL.to_owned()))
 }
 
 fn normalize_addresses<I, S>(addresses: I) -> Vec<String>

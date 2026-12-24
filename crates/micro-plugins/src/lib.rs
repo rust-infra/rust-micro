@@ -29,6 +29,8 @@
 
 use micro_core::cmd;
 
+#[cfg(any(feature = "etcd", feature = "nats"))]
+mod backoff;
 #[cfg(feature = "consul")]
 pub mod consul;
 #[cfg(feature = "etcd")]

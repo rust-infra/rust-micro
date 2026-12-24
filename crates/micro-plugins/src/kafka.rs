@@ -135,15 +135,15 @@ impl KafkaBroker {
         ))
     }
 
+    async fn take_client(&self) -> Option<Arc<Producer>> {
+        let producer = self.producer.lock().await.take();
+        self.kafka.lock().await.take();
+        self.topics.lock().await.clear();
+        producer
+    }
+
     async fn invalidate_client(&self) {
-        let producer = {
-            let mut producer = self.producer.lock().await;
-            let taken = producer.take();
-            self.kafka.lock().await.take();
-            self.topics.lock().await.clear();
-            taken
-        };
-        if let Some(producer) = producer
+        if let Some(producer) = self.take_client().await
             && let Err(err) = producer
                 .close_with(krafka::CloseOptions::new().timeout(Duration::from_secs(1)))
                 .await
@@ -201,13 +201,11 @@ impl Broker for KafkaBroker {
 
     #[tracing::instrument(name = "broker.disconnect", skip(self), fields(micro.broker = "kafka"), err)]
     async fn disconnect(&self) -> Result<()> {
-        if let Some(producer) = self.producer.lock().await.take()
+        if let Some(producer) = self.take_client().await
             && let Err(err) = producer.close().await
         {
             tracing::warn!(error = %err, "kafka producer close failed");
         }
-        self.kafka.lock().await.take();
-        self.topics.lock().await.clear();
         Ok(())
     }
 
@@ -218,15 +216,12 @@ impl Broker for KafkaBroker {
         err
     )]
     async fn publish(&self, topic: &str, message: Message) -> Result<()> {
-        let payload = micro_core::broker::wire::encode(&message)?;
+        let payload = bytes::Bytes::from(micro_core::broker::wire::encode(&message)?);
         let mut retried = false;
         loop {
             self.ensure_topic(topic).await?;
             let producer = self.producer().await?;
-            match producer
-                .send(Record::new(topic, bytes::Bytes::from(payload.clone())))
-                .await
-            {
+            match producer.send(Record::new(topic, payload.clone())).await {
                 Ok(_) => return Ok(()),
                 Err(err) => {
                     if err.is_fatal() {

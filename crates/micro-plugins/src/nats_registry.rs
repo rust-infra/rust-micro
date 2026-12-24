@@ -23,13 +23,17 @@ use micro_core::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, task::AbortHandle};
 
-use crate::nats_connection::{CONNECT_TIMEOUT, ClientReuse, NatsConnection, NatsDriver};
+use crate::{
+    backoff::Backoff,
+    nats_connection::{
+        CONNECT_TIMEOUT, ClientReuse, NatsConnection, NatsDriver, open_subscription, synchronize,
+    },
+};
 
 const DEFAULT_QUERY_TOPIC: &str = "micro.registry.nats.query";
 const DEFAULT_WATCH_TOPIC: &str = "micro.registry.nats.watch";
 const DEFAULT_REGISTER_ACTION: &str = "create";
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
-const RECONNECT_DELAY: Duration = Duration::from_millis(200);
 const QUERY_POLICY: MergePolicy = MergePolicy {
     metadata: MetadataConflict::Keep,
     ..MergePolicy::REPLACE_EXISTING
@@ -124,97 +128,18 @@ impl NatsRegistry {
         if self.responder_active(name) {
             return Ok(());
         }
-        let (mut watch_client, mut subscriber, mut generation) =
-            open_subscription(&self.connection, &self.query_topic).await?;
-        let connection = self.connection.clone();
-        let query_topic = self.query_topic.clone();
-        let state = Arc::clone(&self.state);
-        let service_name = name.to_owned();
+        let (watch_client, subscriber, generation) =
+            open_subscription(&self.connection, &self.query_topic, None).await?;
         let task = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                loop {
-                    while let Some(message) = subscriber.next().await {
-                        let Ok(request) =
-                            serde_json::from_slice::<RegistryResult>(&message.payload)
-                        else {
-                            continue;
-                        };
-                        let Some(reply) = message.reply else {
-                            continue;
-                        };
-                        let requested_name = request
-                            .service
-                            .as_ref()
-                            .map(|service| service.name.as_str());
-                        let matches = match request.action.as_str() {
-                            "get" => requested_name == Some(service_name.as_str()),
-                            "list" => true,
-                            _ => false,
-                        };
-                        if !matches {
-                            continue;
-                        }
-                        let services = {
-                            let state = state.lock().await;
-                            state
-                                .services
-                                .get(&service_name)
-                                .map(|versions| versions.values().cloned().collect::<Vec<_>>())
-                                .unwrap_or_default()
-                        };
-                        for service in services {
-                            let Ok(payload) = serde_json::to_vec(&service) else {
-                                continue;
-                            };
-                            if let Err(err) = watch_client
-                                .publish(reply.clone(), bytes::Bytes::from(payload))
-                                .await
-                            {
-                                tracing::warn!(
-                                    micro.registry = "nats",
-                                    error = %err,
-                                    "nats registry responder publish failed"
-                                );
-                                break;
-                            }
-                        }
-                        let _ = watch_client.flush().await;
-                    }
-
-                    tracing::warn!(
-                        micro.registry = "nats",
-                        micro.topic = %query_topic,
-                        "nats registry responder stream ended; resubscribing"
-                    );
-                    connection.invalidate(generation).await;
-                    let mut delay = RECONNECT_DELAY;
-                    loop {
-                        match open_subscription(&connection, &query_topic).await {
-                            Ok((client, reconnected, new_generation)) => {
-                                watch_client = client;
-                                subscriber = reconnected;
-                                generation = new_generation;
-                                tracing::info!(
-                                    micro.registry = "nats",
-                                    micro.topic = %query_topic,
-                                    "nats registry responder resubscribed"
-                                );
-                                break;
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    micro.registry = "nats",
-                                    micro.topic = %query_topic,
-                                    error = %err.detail,
-                                    "nats registry responder resubscribe failed; retrying"
-                                );
-                                tokio::time::sleep(delay).await;
-                                delay = (delay * 2).min(Duration::from_secs(30));
-                            }
-                        }
-                    }
-                }
-            },
+            run_responder(
+                self.connection.clone(),
+                self.query_topic.clone(),
+                name.to_owned(),
+                Arc::clone(&self.state),
+                watch_client,
+                subscriber,
+                generation,
+            ),
             tracing::Span::current(),
         ));
         let abort = task.abort_handle();
@@ -261,7 +186,7 @@ impl NatsRegistry {
                 return Err(registry_error("subscribe inbox", err));
             }
         };
-        if let Err(err) = synchronize(&client).await {
+        if let Err(err) = synchronize(&client, NatsDriver::Registry).await {
             self.connection.invalidate(generation).await;
             return Err(err);
         }
@@ -346,7 +271,7 @@ impl NatsRegistry {
                 .publish(self.watch_topic.clone(), bytes::Bytes::from(payload))
                 .await
                 .map_err(|err| registry_error("publish watch event", err))?;
-            synchronize(&client).await
+            synchronize(&client, NatsDriver::Registry).await
         }
         .await;
         match result {
@@ -354,6 +279,96 @@ impl NatsRegistry {
             Err(err) => {
                 self.connection.invalidate(generation).await;
                 Err(err)
+            }
+        }
+    }
+}
+
+async fn run_responder(
+    connection: NatsConnection,
+    query_topic: String,
+    service_name: String,
+    state: Arc<Mutex<RegistryState>>,
+    mut watch_client: Client,
+    mut subscriber: Subscriber,
+    mut generation: u64,
+) {
+    loop {
+        while let Some(message) = subscriber.next().await {
+            let Ok(request) = serde_json::from_slice::<RegistryResult>(&message.payload) else {
+                continue;
+            };
+            let Some(reply) = message.reply else {
+                continue;
+            };
+            let requested_name = request
+                .service
+                .as_ref()
+                .map(|service| service.name.as_str());
+            let matches = match request.action.as_str() {
+                "get" => requested_name == Some(service_name.as_str()),
+                "list" => true,
+                _ => false,
+            };
+            if !matches {
+                continue;
+            }
+            let services = {
+                let state = state.lock().await;
+                state
+                    .services
+                    .get(&service_name)
+                    .map(|versions| versions.values().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            for service in services {
+                let Ok(payload) = serde_json::to_vec(&service) else {
+                    continue;
+                };
+                if let Err(err) = watch_client
+                    .publish(reply.clone(), bytes::Bytes::from(payload))
+                    .await
+                {
+                    tracing::warn!(
+                        micro.registry = "nats",
+                        error = %err,
+                        "nats registry responder publish failed"
+                    );
+                    break;
+                }
+            }
+            let _ = watch_client.flush().await;
+        }
+
+        tracing::warn!(
+            micro.registry = "nats",
+            micro.topic = %query_topic,
+            "nats registry responder stream ended; resubscribing"
+        );
+        connection.invalidate(generation).await;
+        let mut backoff = Backoff::new();
+        loop {
+            match open_subscription(&connection, &query_topic, None).await {
+                Ok((client, reconnected, new_generation)) => {
+                    watch_client = client;
+                    subscriber = reconnected;
+                    generation = new_generation;
+                    tracing::info!(
+                        micro.registry = "nats",
+                        micro.topic = %query_topic,
+                        "nats registry responder resubscribed"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        micro.registry = "nats",
+                        micro.topic = %query_topic,
+                        error = %err.detail,
+                        "nats registry responder resubscribe failed; retrying"
+                    );
+                    tokio::time::sleep(backoff.next_delay()).await;
+                }
             }
         }
     }
@@ -386,49 +401,18 @@ impl Registry for NatsRegistry {
     )]
     async fn register(&self, service: Service, opts: RegisterOptions) -> Result<()> {
         let _ = opts;
-        let name = service.name.clone();
-        let version = service.version.clone();
-        let previous = {
+        self.ensure_responder(&service.name).await?;
+        {
             let mut state = self.state.lock().await;
-            let previous = state
-                .services
-                .get(&name)
-                .and_then(|versions| versions.get(&version))
-                .cloned();
-            let versions = state.services.entry(name.clone()).or_default();
-            match versions.get_mut(&version) {
+            let versions = state.services.entry(service.name.clone()).or_default();
+            match versions.get_mut(&service.version) {
                 Some(existing) => {
-                    existing.merge_from(service.clone(), MergePolicy::REPLACE_EXISTING)
+                    existing.merge_from(service.clone(), MergePolicy::REPLACE_EXISTING);
                 }
                 None => {
-                    versions.insert(version.clone(), service.clone());
+                    versions.insert(service.version.clone(), service.clone());
                 }
             }
-            previous
-        };
-        if let Err(err) = self.ensure_responder(&name).await {
-            let mut state = self.state.lock().await;
-            match previous {
-                Some(previous) => {
-                    state
-                        .services
-                        .entry(name)
-                        .or_default()
-                        .insert(version, previous);
-                }
-                None => {
-                    let empty = if let Some(versions) = state.services.get_mut(&name) {
-                        versions.remove(&version);
-                        versions.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        state.services.remove(&name);
-                    }
-                }
-            }
-            return Err(err);
         }
         self.publish_event(&self.register_action, service).await
     }
@@ -526,7 +510,7 @@ impl Registry for NatsRegistry {
     )]
     async fn watch(&self, opts: WatchOptions) -> Result<Box<dyn Watcher>> {
         let (_, subscriber, generation) =
-            open_subscription(&self.connection, &self.watch_topic).await?;
+            open_subscription(&self.connection, &self.watch_topic, None).await?;
         Ok(Box::new(NatsWatcher {
             connection: self.connection.clone(),
             watch_topic: self.watch_topic.clone(),
@@ -554,12 +538,12 @@ struct NatsWatcher {
 impl NatsWatcher {
     async fn resubscribe(&mut self) -> Result<()> {
         self.connection.invalidate(self.generation).await;
-        let mut delay = RECONNECT_DELAY;
+        let mut backoff = Backoff::new();
         loop {
             if self.stopped {
                 return Ok(());
             }
-            match open_subscription(&self.connection, &self.watch_topic).await {
+            match open_subscription(&self.connection, &self.watch_topic, None).await {
                 Ok((_, subscriber, generation)) => {
                     *self.subscriber.lock().await = Some(subscriber);
                     self.generation = generation;
@@ -577,8 +561,7 @@ impl NatsWatcher {
                         error = %err.detail,
                         "nats watch resubscribe failed; retrying"
                     );
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
+                    tokio::time::sleep(backoff.next_delay()).await;
                 }
             }
         }
@@ -672,65 +655,6 @@ fn registry_error(action: &str, error: impl std::fmt::Display) -> Error {
     Error::service_unavailable("go.micro.registry.nats", format!("{action}: {error}"))
 }
 
-async fn open_subscription(
-    connection: &NatsConnection,
-    topic: &str,
-) -> Result<(Client, Subscriber, u64)> {
-    let (client, generation) = connection.client_with_generation().await?;
-    let result: Result<Subscriber> = async {
-        let subscriber = client
-            .subscribe(topic.to_owned())
-            .await
-            .map_err(|err| registry_error("subscribe", err))?;
-        synchronize(&client).await?;
-        Ok(subscriber)
-    }
-    .await;
-    match result {
-        Ok(subscriber) => Ok((client, subscriber, generation)),
-        Err(err) => {
-            connection.invalidate(generation).await;
-            Err(err)
-        }
-    }
-}
-
-async fn synchronize(client: &Client) -> Result<()> {
-    let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let inbox = client.new_inbox();
-        let mut subscriber = client
-            .subscribe(inbox.clone())
-            .await
-            .map_err(|err| registry_error("subscribe handshake", err))?;
-        client
-            .publish(inbox, bytes::Bytes::new())
-            .await
-            .map_err(|err| registry_error("publish handshake", err))?;
-        client
-            .flush()
-            .await
-            .map_err(|err| registry_error("flush handshake", err))?;
-        match subscriber.next().await {
-            Some(_) => {
-                let _ = subscriber.unsubscribe().await;
-                Ok(())
-            }
-            None => Err(registry_error(
-                "synchronize",
-                "handshake subscription closed",
-            )),
-        }
-    })
-    .await;
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err(Error::timeout(
-            "go.micro.registry.nats",
-            "NATS server handshake timed out",
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,7 +666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_rolls_back_state_when_responder_cannot_start() {
+    async fn register_does_not_mutate_state_when_responder_cannot_start() {
         let registry = NatsRegistry::new(&["nats://127.0.0.1:1".to_owned()]);
         let service = Service {
             name: "rollback".to_owned(),
@@ -755,10 +679,7 @@ mod tests {
     }
 
     fn test_nats_url() -> Option<String> {
-        if std::env::var("MICRO_PLUGIN_INTEROP").is_err() {
-            return None;
-        }
-        Some(std::env::var("MICRO_NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_owned()))
+        crate::nats_connection::test_nats_url()
     }
 
     #[tokio::test]

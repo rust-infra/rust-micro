@@ -27,6 +27,8 @@ use tokio::{
     time::Instant,
 };
 
+const WATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -776,7 +778,7 @@ async fn service_cancelled(cancellation: &mut watch::Receiver<bool>) {
 async fn retry_or_closed(updates: &mpsc::UnboundedSender<WatchAllUpdate>) -> bool {
     tokio::select! {
         _ = updates.closed() => true,
-        _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+        _ = tokio::time::sleep(WATCH_RETRY_DELAY) => false,
     }
 }
 
@@ -787,7 +789,7 @@ async fn retry_or_cancelled(
     tokio::select! {
         _ = updates.closed() => true,
         _ = service_cancelled(cancellation) => true,
-        _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+        _ = tokio::time::sleep(WATCH_RETRY_DELAY) => false,
     }
 }
 
@@ -831,7 +833,7 @@ impl Watcher for ConsulWatcher {
                         micro.service = %self.service,
                         "consul service watch failed; retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(WATCH_RETRY_DELAY).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -856,7 +858,7 @@ impl Watcher for ConsulWatcher {
                 return Ok(Some(event));
             }
             if retry {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(WATCH_RETRY_DELAY).await;
             }
         }
     }

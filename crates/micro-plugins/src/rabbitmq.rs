@@ -80,8 +80,7 @@ impl RabbitBroker {
         }
         if channel.is_some() {
             tracing::warn!("rabbitmq channel closed; reconnecting");
-            *channel = None;
-            *self.connection.lock().await = None;
+            self.reset_locked(&mut channel).await;
         }
         let connection = if let Some(tls) = &self.tls {
             if tls.insecure_skip_verify {
@@ -154,9 +153,14 @@ impl RabbitBroker {
         Ok(connected)
     }
 
-    async fn reset(&self) {
-        *self.channel.lock().await = None;
+    async fn reset_locked(&self, channel: &mut Option<Channel>) {
+        *channel = None;
         *self.connection.lock().await = None;
+    }
+
+    async fn reset(&self) {
+        let mut channel = self.channel.lock().await;
+        self.reset_locked(&mut channel).await;
     }
 
     async fn reset_if_disconnected(&self) {
@@ -165,8 +169,7 @@ impl RabbitBroker {
             .as_ref()
             .is_some_and(|cached| !cached.status().connected())
         {
-            *channel = None;
-            *self.connection.lock().await = None;
+            self.reset_locked(&mut channel).await;
         }
     }
 }
