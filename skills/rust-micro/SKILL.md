@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
 
 ## Generate a service from `.proto`
 
-Use `micro-build` when the contract is protobuf-first or must match an existing Go `protoc-gen-micro` service. The generator emits prost message types, a server trait, typed client stubs, and an optional JSON descriptor that lists services, endpoints, types, and streaming flags.
+Use `micro-build` when the contract is protobuf-first or must match an existing Go `protoc-gen-micro` service. The generator emits prost message types, a server trait, typed client stubs, and an optional JSON descriptor that lists services, endpoints, types, and streaming flags. Generated handlers and clients accept both protobuf and JSON: `Content-Type` selects the codec, JSON uses the canonical proto3 mapping from the embedded descriptors, and generated clients use the client's configured content type (JSON by default).
 
 `proto/greeter.proto`:
 

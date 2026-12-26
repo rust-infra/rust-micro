@@ -36,6 +36,10 @@
 - `application/json` -> `json`
 - `application/octet-stream` -> `bytes`
 - `application/grpc`, `application/grpc+proto`, `application/grpc+json` -> gRPC transport
+- Generated `.proto` handlers and clients select between protobuf and the
+  canonical proto3 JSON mapping (go-micro's `protojson` path) from the request
+  `Content-Type`; `micro-build` embeds `rust_micro_descriptor.bin` for the
+  conversion. Missing `Content-Type` on a handler defaults to protobuf.
 - Go `net/rpc` `application/json-rpc` / `application/proto-rpc` codecs are intentionally out of
   scope.
 

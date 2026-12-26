@@ -28,8 +28,12 @@
 //! include!(concat!(env!("OUT_DIR"), "/rust_micro.rs"));
 //! ```
 //!
-//! Generated unary methods use `application/protobuf`; streaming methods return
-//! the framework's typed `client::Stream` so callers can use `send_proto` and
+//! Generated handlers accept both protobuf (`application/protobuf`, the
+//! default) and JSON (`application/json`), selecting the codec from the
+//! request `Content-Type` and using the embedded descriptor set for canonical
+//! proto3 JSON. Generated clients use the client's configured content type
+//! (JSON by default, matching go-micro). Streaming methods return the
+//! framework's typed `client::Stream` so callers can use `send_proto` and
 //! `recv_proto`.
 #![cfg_attr(
     test,
@@ -451,6 +455,20 @@ fn generate(set: &FileDescriptorSet, relative_includes: bool) -> Result<String> 
     } else {
         source.push_str("include!(concat!(env!(\"OUT_DIR\"), \"/_prost.rs\"));\n");
     }
+    source.push_str(
+        "\n/// Embedded protobuf descriptors used for canonical proto3 JSON codecs.\n\
+         #[doc(hidden)]\n\
+         pub fn proto_json_schema() -> ::rust_micro::Result<&'static ::rust_micro::codec::ProtoJson> {\n\
+         \tstatic SCHEMA: ::std::sync::OnceLock<::std::result::Result<::rust_micro::codec::ProtoJson, ::std::string::String>> = ::std::sync::OnceLock::new();\n\
+         \tSCHEMA\n\
+         \t\t.get_or_init(|| {\n\
+         \t\t\t::rust_micro::codec::ProtoJson::decode(include_bytes!(\"rust_micro_descriptor.bin\"))\n\
+         \t\t\t\t.map_err(|err| err.to_string())\n\
+         \t\t})\n\
+         \t\t.as_ref()\n\
+         \t\t.map_err(|err| ::rust_micro::Error::internal_server_error(\"go.micro.codec.json\", err.clone()))\n\
+         }\n",
+    );
     source.push_str("\n#[allow(dead_code)]\npub mod services {\n\tuse ::std::sync::Arc;\n");
     let packages: Vec<String> = set
         .file
@@ -619,6 +637,10 @@ fn emit_handler(
             out,
             "\t\tasync fn handle(&self, stream: &mut ::rust_micro::server::Stream) -> ::rust_micro::Result<()> {",
         )?;
+        write_line(
+            out,
+            "\t\t\tstream.set_proto_json_schema(super::proto_json_schema()?);",
+        )?;
         write_line(out, "\t\t\tlet ctx = stream.context().clone();")?;
         match (method.client_streaming(), method.server_streaming()) {
             (false, true) => {
@@ -663,9 +685,16 @@ fn emit_handler(
             out,
             "\t\tasync fn handle(&self, ctx: ::rust_micro::Context, body: ::rust_micro::bytes::Bytes) -> ::rust_micro::Result<::rust_micro::bytes::Bytes> {",
         )?;
+        write_line(out, "\t\t\tlet schema = super::proto_json_schema()?;")?;
         write_line(
             out,
-            format!("\t\t\tlet request: {request} = ::rust_micro::codec::proto::decode(&body)?;"),
+            "\t\t\tlet content_type = ::rust_micro::codec::request_content_type(&ctx).to_owned();",
+        )?;
+        write_line(
+            out,
+            format!(
+                "\t\t\tlet request: {request} = schema.decode_request(&content_type, &body, \"{endpoint}\")?;"
+            ),
         )?;
         write_line(
             out,
@@ -673,7 +702,9 @@ fn emit_handler(
         )?;
         write_line(
             out,
-            "\t\t\t::rust_micro::codec::proto::encode(&response)\n\t\t}\n\t}\n",
+            format!(
+                "\t\t\tschema.encode_response(&content_type, &response, \"{endpoint}\")\n\t\t}}\n\t}}\n"
+            ),
         )?;
     }
     Ok(())
@@ -701,9 +732,11 @@ fn emit_client_method(
         write_line(
             out,
             format!(
-                "\t\t\tlet body = ::rust_micro::codec::proto::encode(request)?;\n\
-                 \t\t\tlet response = self.client.call_raw(ctx, &self.service, \"{endpoint}\", body, ::rust_micro::codec::CONTENT_TYPE_PROTO).await?;\n\
-                 \t\t\t::rust_micro::codec::proto::decode(&response)\n\t\t}}\n"
+                "\t\t\tlet schema = super::proto_json_schema()?;\n\
+                 \t\t\tlet content_type = self.client.options().content_type.as_str();\n\
+                 \t\t\tlet body = schema.encode_request(content_type, request, \"{endpoint}\")?;\n\
+                 \t\t\tlet response = self.client.call_raw(ctx, &self.service, \"{endpoint}\", body, content_type).await?;\n\
+                 \t\t\tschema.decode_response(content_type, &response, \"{endpoint}\")\n\t\t}}\n"
             ),
         )?;
     } else {
@@ -712,22 +745,33 @@ fn emit_client_method(
         } else {
             format!(", request: &{request}")
         };
-        let body = if method.client_streaming() {
-            "::rust_micro::bytes::Bytes::new()".to_owned()
-        } else {
-            "::rust_micro::codec::proto::encode(request)?".to_owned()
-        };
         write_line(
             out,
             format!(
                 "\t\t/// Opens the `{endpoint}` stream.\n\t\tpub async fn {name}_stream(&self, ctx: &::rust_micro::Context{request_arg}) -> ::rust_micro::Result<::rust_micro::client::Stream> {{"
             ),
         )?;
+        write_line(out, "\t\t\tlet schema = super::proto_json_schema()?;")?;
+        write_line(
+            out,
+            "\t\t\tlet content_type = self.client.options().content_type.as_str();",
+        )?;
+        if method.client_streaming() {
+            write_line(out, "\t\t\tlet body = ::rust_micro::bytes::Bytes::new();")?;
+        } else {
+            write_line(
+                out,
+                format!(
+                    "\t\t\tlet body = schema.encode_request(content_type, request, \"{endpoint}\")?;"
+                ),
+            )?;
+        }
         write_line(
             out,
             format!(
-                "\t\t\tlet body = {body};\n\
-                 \t\t\tself.client.stream_raw(ctx, &self.service, \"{endpoint}\", body, ::rust_micro::codec::CONTENT_TYPE_PROTO).await\n\t\t}}\n"
+                "\t\t\tlet mut stream = self.client.stream_raw(ctx, &self.service, \"{endpoint}\", body, content_type).await?;\n\
+                 \t\t\tstream.set_proto_json_schema(schema);\n\
+                 \t\t\tOk(stream)\n\t\t}}\n"
             ),
         )?;
         let _ = response;
@@ -882,6 +926,12 @@ service Greeter {
         assert!(source.contains("pub trait GreeterService"));
         assert!(source.contains("pub struct GreeterClient"));
         assert!(source.contains("Greeter.Hello"));
+        assert!(source.contains("pub fn proto_json_schema()"));
+        assert!(source.contains("include_bytes!(\"rust_micro_descriptor.bin\")"));
+        assert!(source.contains("schema.decode_request(&content_type, &body, \"Greeter.Hello\")"));
+        assert!(source.contains("schema.encode_request(content_type, request, \"Greeter.Hello\")"));
+        assert!(!source.contains("codec::proto::decode(&body)"));
+        assert!(!source.contains("codec::proto::encode(request)"));
         assert!(!source.contains("const NAME"));
         assert!(source.contains("register_greeter"));
         assert!(out.join("demo.v1.rs").is_file());
@@ -898,6 +948,8 @@ service Greeter {
             std::fs::read_to_string(relative_out.join("rust_micro.rs")).expect("relative source");
         assert!(source.contains("include!(\"_prost.rs\")"));
         assert!(!source.contains("OUT_DIR"));
+        assert!(source.contains("include_bytes!(\"rust_micro_descriptor.bin\")"));
+        assert!(relative_out.join("rust_micro_descriptor.bin").is_file());
         let includes = std::fs::read_to_string(relative_out.join("_prost.rs")).expect("includes");
         assert!(!includes.contains("OUT_DIR"));
         assert!(includes.contains("include!(\"demo.v1.rs\")"));

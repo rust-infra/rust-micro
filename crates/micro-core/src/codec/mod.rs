@@ -18,6 +18,9 @@ use crate::errors::{Error, Result};
 pub mod framing;
 pub mod json;
 pub mod proto;
+pub mod proto_json;
+
+pub use proto_json::{ProtoJson, is_json_content_type, request_content_type};
 
 /// `application/json`.
 pub const CONTENT_TYPE_JSON: &str = "application/json";

@@ -185,6 +185,26 @@ The generated trait shape follows the proto:
 
 Generated client stubs are available as `GreeterClient::new(client, "greeter")`.
 
+## JSON and Protobuf
+
+Generated handlers and clients support both protobuf and JSON, matching
+`go-micro`:
+
+- The request `Content-Type` selects the codec: `application/json` (or any
+  `+json` type such as `application/grpc+json`) uses the canonical proto3 JSON
+  mapping; any other content type keeps protobuf, which is also the handler
+  default when the header is missing.
+- `micro-build` embeds `rust_micro_descriptor.bin` next to the generated
+  bindings and exposes `proto_json_schema()`. JSON requests are converted to
+  the generated prost messages through the method's request/response
+  descriptors (lowerCamelCase or proto field names accepted; unknown fields
+  rejected; default response fields omitted).
+- Generated clients use `Client::options().content_type` (JSON by default,
+  matching go-micro). Set `Options { content_type: CONTENT_TYPE_PROTO.into(),
+  .. }` on the client to call with protobuf.
+- Streaming handlers attach the schema to the stream, so `request_proto`,
+  `recv_proto`, and `send_proto` follow the stream's content type.
+
 ## Verify
 
 ```bash
@@ -200,6 +220,8 @@ client-streaming, server-streaming, and bidirectional RPCs.
 
 - Do not edit `OUT_DIR` files; regenerate them from the `.proto`.
 - Add `prost` as a normal dependency; generated message code references it.
+- Keep `rust_micro_descriptor.bin` next to the generated bindings; the JSON
+  codec reads it through `include_bytes!`.
 - Include every imported proto directory with `.include(...)`.
 - Keep `package` and `go_package` stable; they are part of the wire contract.
 - If a field, endpoint, or streaming shape changes, rerun the proto interop

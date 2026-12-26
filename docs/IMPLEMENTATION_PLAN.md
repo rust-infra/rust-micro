@@ -118,6 +118,7 @@ rust-micro/
   - `application/json` -> `json`
   - `application/octet-stream` -> `bytes`
   - `application/grpc` / `application/grpc+proto` / `application/grpc+json` -> gRPC transport
+  - `.proto` 生成的服务端/客户端按请求 `Content-Type` 选择 protobuf 或 proto3 JSON（等价 go-micro JSON codec 的 `protojson` 路径），描述符由 `micro-build` 生成并嵌入；服务端缺省 `Content-Type` 保持 protobuf。
   - Go `net/rpc` 的 `application/json-rpc` / `application/proto-rpc` codec 明确不在适配范围内。
 
 ### 3.2 结构化错误契约 (`errors::Error`)

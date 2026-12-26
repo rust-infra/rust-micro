@@ -69,6 +69,7 @@ impl Client {
                     endpoint: endpoint.to_owned(),
                     id,
                     content_type: content_type.to_owned(),
+                    proto_json: None,
                     stream_timeout,
                     closed: false,
                     input_closed: false,
@@ -87,6 +88,7 @@ pub struct Stream {
     endpoint: String,
     id: String,
     content_type: String,
+    proto_json: Option<&'static codec::ProtoJson>,
     stream_timeout: Option<Duration>,
     closed: bool,
     input_closed: bool,
@@ -115,6 +117,11 @@ impl Stream {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Attaches the compiled proto descriptors used for proto3 JSON streams.
+    pub fn set_proto_json_schema(&mut self, schema: &'static codec::ProtoJson) {
+        self.proto_json = Some(schema);
     }
 
     /// Receives one raw message. `Ok(None)` is a clean EOS.
@@ -149,10 +156,14 @@ impl Stream {
     /// # Errors
     /// Fails on transport, peer, or decoding errors.
     pub async fn recv_proto<T: prost::Message + Default>(&mut self) -> Result<Option<T>> {
-        self.recv_raw()
-            .await?
-            .map(|body| codec::proto::decode(&body))
-            .transpose()
+        let Some(body) = self.recv_raw().await? else {
+            return Ok(None);
+        };
+        let message = match self.proto_json {
+            Some(schema) => schema.decode_response(&self.content_type, &body, &self.endpoint)?,
+            None => codec::proto::decode(&body)?,
+        };
+        Ok(Some(message))
     }
 
     /// Sends one raw message.
@@ -180,7 +191,11 @@ impl Stream {
     /// # Errors
     /// Fails on encoding, close, or transport errors.
     pub async fn send_proto<T: prost::Message>(&mut self, message: &T) -> Result<()> {
-        self.send_raw(codec::proto::encode(message)?).await
+        let body = match self.proto_json {
+            Some(schema) => schema.encode_request(&self.content_type, message, &self.endpoint)?,
+            None => codec::proto::encode(message)?,
+        };
+        self.send_raw(body).await
     }
 
     /// Sends EOS to the peer while keeping the receive side open.

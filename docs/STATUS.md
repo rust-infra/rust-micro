@@ -79,7 +79,7 @@ still rejects loopback; CI selects a real multicast interface.
 | `metadata` | Go-compatible canonical keys (`micro-id` -> `Micro-Id`) |
 | `context` | request id, metadata, typed process-local extensions, deadline, account |
 | `logger` | `tracing-subscriber` bootstrap, `MICRO_LOG_LEVEL` / `RUST_LOG`, pretty/compact/json, runtime reload, and optional OTLP/gRPC span export (`otel` feature, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
-| `codec` | `Message`, content-type registry, JSON + protobuf helpers, and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
+| `codec` | `Message`, content-type registry, JSON (serde) + protobuf helpers, `ProtoJson` canonical proto3 JSON codec (descriptor-driven via `prost-reflect`, matching go-micro's `protojson` path), and Rust length-delimited framing; Go `net/rpc` `jsonrpc`/`protorpc` codecs are intentionally out of scope |
 | `transport` | frame traits, `memory`, and `http` with automatic HTTP/1.1 / H2C inbound detection, explicit outbound `HttpVersion` (raw go-micro H2C or length-framed H2C), hyper-backed HTTP/1.1 unary plus Rust-only HTTP/1.1 streams (one request/response with shared length-prefixed frames), TLS with provided PEM or a generated self-signed certificate (ALPN `h2`/`http/1.1`, system trust roots with a webpki fallback, client/server mTLS identities), HTTP CONNECT proxying from `HTTPS_PROXY`/`NO_PROXY` (host, port, and CIDR rules) or a fixed proxy URL, plus NATS request/reply transport using service subjects and per-client inboxes |
 | `registry` | Go JSON schema types, `memory` with Go TTL pruning, refresh-only existing nodes, id-based deregistration, and update/delete watcher events, and `mdns` with DNS query/response, a 100ms query window, direct instance `SRV`/`TXT`/`ANY` and host `A` answers, one PTR/SRV/TXT instance per registered node, per-node TXT metadata, node-level registration/deregistration, host A deduplication, SRV-target address resolution, remote-entry TTL pruning with network re-query, TTL-0 goodbye delete events, explicit IPv4 interface selection, multi-node/multi-version aggregation, names-only `ListServices` with DNS-SD wildcard enumeration, watcher events, `mdnsTxt` -> zlib -> hex TXT chunks, and Go's fixed 120s DNS TTL |
 | `selector` | random, round-robin with a randomized initial offset per service |
@@ -105,8 +105,11 @@ registry semantics, service groups, and the full Go/Rust matrix.
 * `micro-build` uses `prost-build` plus a vendored `protoc`, emits prost message
   types, a server trait, typed client stubs, streaming stubs, and an optional
   `rust_micro.json` service descriptor. CLI-generated service scaffolds include
-  a default `NAME` constant derived from the proto service. The facade includes
-  a generated fixture
+  a default `NAME` constant derived from the proto service. Generated handlers
+  accept protobuf and JSON (`Content-Type` selects the codec; JSON uses the
+  canonical proto3 mapping from the embedded `rust_micro_descriptor.bin`), and
+  generated clients use the client's configured content type (JSON by
+  default). The facade includes a generated fixture
   in its test build, so the generator is compile-tested end to end.
   `tests/proto-interop` compares its descriptor against the real Go
   `protoc-gen-micro`.

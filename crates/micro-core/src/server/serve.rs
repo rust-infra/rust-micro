@@ -132,6 +132,7 @@ async fn serve_stream(
         endpoint,
         id: stream_id,
         content_type,
+        proto_json: None,
         closed: false,
         peer_closed: false,
     };

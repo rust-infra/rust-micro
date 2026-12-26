@@ -128,7 +128,17 @@ mod generated_proto_tests {
         Context, Result, async_trait,
         generated_proto::services::{GreeterService, register_greeter},
     };
-    use crate::server::{Options, Server};
+    use std::sync::Arc;
+
+    use crate::{
+        bytes::Bytes,
+        client::{Client, Options as ClientOptions},
+        codec::{CONTENT_TYPE_JSON, CONTENT_TYPE_PROTO},
+        registry::{Registry, memory::MemoryRegistry},
+        selector::RandomSelector,
+        server::{Options, Server},
+        transport::{Transport, memory::MemoryTransport},
+    };
 
     #[derive(Default)]
     struct TestGreeter;
@@ -158,9 +168,16 @@ mod generated_proto_tests {
         async fn watch(
             &self,
             _ctx: Context,
-            _request: super::generated_proto::rust_micro::fixture::HelloRequest,
+            request: super::generated_proto::rust_micro::fixture::HelloRequest,
             stream: &mut crate::server::Stream,
         ) -> Result<()> {
+            stream
+                .send_proto(
+                    &super::generated_proto::rust_micro::fixture::HelloResponse {
+                        greeting: format!("watch {}", request.name),
+                    },
+                )
+                .await?;
             stream.close().await
         }
 
@@ -184,5 +201,133 @@ mod generated_proto_tests {
         let server = Server::new(Options::new("generated"));
         register_greeter(&server, std::sync::Arc::new(TestGreeter)).expect("register");
         assert!(server.endpoints().contains(&"Greeter.Hello".to_owned()));
+    }
+
+    fn hello_request(name: &str) -> super::generated_proto::rust_micro::fixture::HelloRequest {
+        super::generated_proto::rust_micro::fixture::HelloRequest {
+            name: name.to_owned(),
+            labels: Default::default(),
+            mood: 0,
+            nickname: None,
+            source: None,
+        }
+    }
+
+    async fn generated_server() -> (Server, Client) {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport: Arc<dyn Transport> = Arc::new(MemoryTransport::new());
+        let server = Server::new(Options {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport),
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..Options::new("greeter")
+        });
+        register_greeter(&server, Arc::new(TestGreeter)).expect("register");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+        let client = Client::new(
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport,
+        );
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn generated_handler_decodes_json_and_encodes_json() {
+        let (server, client) = generated_server().await;
+        let ctx = Context::new("json");
+        let body = br#"{"name":"rust","labels":{"lang":"rust"},"mood":"MOOD_HAPPY","nickname":"ferris","rust":"yes"}"#;
+        let response = client
+            .call_raw(
+                &ctx,
+                "greeter",
+                "Greeter.Hello",
+                Bytes::from_static(body),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("JSON call");
+        let response: serde_json::Value = serde_json::from_slice(&response).expect("JSON response");
+        assert_eq!(response["greeting"], "hello rust");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn generated_handler_keeps_protobuf_support() {
+        let (server, client) = generated_server().await;
+        let ctx = Context::new("proto");
+        let request = hello_request("rust");
+        let body = crate::codec::proto::encode(&request).expect("encode request");
+        let response = client
+            .call_raw(&ctx, "greeter", "Greeter.Hello", body, CONTENT_TYPE_PROTO)
+            .await
+            .expect("protobuf call");
+        let response: super::generated_proto::rust_micro::fixture::HelloResponse =
+            crate::codec::proto::decode(&response).expect("decode response");
+        assert_eq!(response.greeting, "hello rust");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn generated_client_uses_the_client_content_type() {
+        let (server, client) = generated_server().await;
+        let ctx = Context::new("client");
+
+        let json_client =
+            super::generated_proto::services::GreeterClient::new(client.clone(), "greeter");
+        let response = json_client
+            .hello(&ctx, &hello_request("json"))
+            .await
+            .expect("default JSON client");
+        assert_eq!(response.greeting, "hello json");
+
+        let proto_client = super::generated_proto::services::GreeterClient::new(
+            client.with_options(ClientOptions {
+                content_type: CONTENT_TYPE_PROTO.to_owned(),
+                ..ClientOptions::default()
+            }),
+            "greeter",
+        );
+        let response = proto_client
+            .hello(&ctx, &hello_request("proto"))
+            .await
+            .expect("protobuf client");
+        assert_eq!(response.greeting, "hello proto");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn generated_streams_use_the_request_content_type() {
+        let (server, client) = generated_server().await;
+        let ctx = Context::new("stream");
+
+        let mut stream = client
+            .stream_raw(
+                &ctx,
+                "greeter",
+                "Greeter.Watch",
+                Bytes::from_static(br#"{"name":"json"}"#),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("JSON stream");
+        let body = stream.recv_raw().await.expect("recv").expect("event");
+        let response: serde_json::Value = serde_json::from_slice(&body).expect("JSON event");
+        assert_eq!(response["greeting"], "watch json");
+
+        let json_client =
+            super::generated_proto::services::GreeterClient::new(client.clone(), "greeter");
+        let mut stream = json_client
+            .watch_stream(&ctx, &hello_request("client"))
+            .await
+            .expect("client JSON stream");
+        let response = stream
+            .recv_proto::<super::generated_proto::rust_micro::fixture::HelloResponse>()
+            .await
+            .expect("recv")
+            .expect("event");
+        assert_eq!(response.greeting, "watch client");
+        server.stop().await.expect("stop");
     }
 }

@@ -146,6 +146,9 @@ manages services that share a registry and broker, `web::Service` hosts an axum
 router (including WebSocket routes), and `api::Gateway` provides `rpc`, `api`,
 `event`, and `proxy` modes. The `api` mode returns a JSON envelope with
 `service`, `endpoint`, and `body`/`error`, while `rpc` keeps the raw payload.
+Generated `.proto` handlers and clients support both protobuf and JSON, with
+`Content-Type` selecting the codec (canonical proto3 JSON via the embedded
+descriptor, matching go-micro).
 
 Raw H2C follows go-micro's DATA-chunk convention. Use
 `MICRO_HTTP_VERSION=h2c-framed` between Rust peers (or the interop adapter) for
