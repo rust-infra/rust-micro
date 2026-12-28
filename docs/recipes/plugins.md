@@ -56,6 +56,42 @@ Select `MICRO_REGISTRY=nats` for go-micro's broadcast registry. Live registry
 instances answer `micro.registry.nats.query` requests and publish registration
 changes on `micro.registry.nats.watch`; there is no central service catalog.
 
+## Runnable Registry Examples
+
+The repository includes feature-gated etcd and Consul backends that register a
+`greeter` service with the same endpoint shape as the default example:
+
+```bash
+docker compose up -d etcd consul
+
+# run in separate terminals
+cargo run --features etcd --example etcd_registry
+cargo run --features consul --example consul_registry
+```
+
+Building the `etcd` feature requires `protoc`; the repository README shows how
+to point `PROTOC` at the vendored binary when it is not installed.
+
+Each example defaults to its registry (`etcd` at `127.0.0.1:2379`, `consul` at
+`127.0.0.1:8500`) and still accepts `--registry_address` or
+`MICRO_REGISTRY_ADDRESS`. To call the service through another example, use the
+same registry and feature:
+
+```bash
+MICRO_REGISTRY=etcd \
+MICRO_REGISTRY_ADDRESS=127.0.0.1:2379 \
+cargo run --features etcd --example call -- \
+  greeter Greeter.Hello '{"name":"rust"}'
+```
+
+The HTTP gateway example follows the same rule:
+
+```bash
+MICRO_REGISTRY=consul \
+MICRO_REGISTRY_ADDRESS=127.0.0.1:8500 \
+cargo run --features consul --example http_gateway
+```
+
 The same values are accepted as flags:
 
 ```bash

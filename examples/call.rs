@@ -20,6 +20,7 @@ use rust_micro::{
 #[tokio::main]
 async fn main() -> Result<()> {
     rust_micro::logger::init_from_env()?;
+    rust_micro::register_plugins();
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let (Some(service), Some(endpoint)) = (arguments.first(), arguments.get(1)) else {

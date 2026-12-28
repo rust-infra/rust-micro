@@ -162,9 +162,13 @@ registry semantics, service groups, and the full Go/Rust matrix.
   axum's `ws` feature), registers the node, renews its TTL, and deregisters on
   shutdown.
 * `api::Gateway` supports `rpc`, `api`, `event`, and `proxy` path families,
-  resolving service names through the registry. `/api` is a JSON gateway
-  envelope (`service`, `endpoint`, `body`/`error`) with JSON input validation,
-  not a renamed `/rpc` call.
+  resolving service names through the registry. `/api` routes `POST /api` from
+  the `Micro-Service` and `Micro-Endpoint` headers (with `Micro-Method` and
+  `X-Micro-*` compatibility). JSON requests are validated and returned as a
+  gateway envelope (`service`, `endpoint`, `body`/`error`), while non-JSON
+  requests (including protobuf) are forwarded raw with `Content-Type`
+  preserved; `/api` is not a renamed `/rpc` call, and
+  `/api/{service}/{endpoint}` remains as a path-based compatibility form.
 * `micro` CLI: `services`, `describe`, `generate`, `call`, `stream`, `health`,
   `plugins`, `new`, `skill install`, `help`.
   `micro-cli` is both a library and a binary; `generate`, `scaffold`, `skill`,

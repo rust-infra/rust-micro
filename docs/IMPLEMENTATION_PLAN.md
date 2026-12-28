@@ -26,7 +26,7 @@
 | **D5** | **插件后端范围** | v0.1 包含当前实现的内置与 feature-gated 驱动；缺失驱动和可靠性增强见 §5 Roadmap |
 | **D6** | **Workspace 拓扑** | 分层多 Crate + 顶层门面：`rust-micro` + `micro-core` + `micro-macros` + `micro-build` + `micro-plugins` + `micro-cli` |
 | **D7** | **上下文、Router 与中间件** | 显式 `Context`（携带 `Metadata` / `Deadline` / `Account` 及进程内类型化 `Extensions`，宏支持省略 `Context` 的简写）+ 可选 unary/pub-sub `server::Router` 扩展 + 原生四类 Wrapper + `tower::Layer` 双向桥接 |
-| **D8** | **Web 与 API 网关** | `web::Service` 原生支持挂载 `axum::Router` / `tower` HTTP 服务；`api` 模块完整实现 `rpc` / `proxy` / `event` / `api` 四种网关处理器模式 |
+| **D8** | **Web 与 API 网关** | `web::Service` 原生支持挂载 `axum::Router` / `tower` HTTP 服务；`api` 模块完整实现 `rpc` / `proxy` / `event` / `api` 四种网关处理器模式，`POST /api` 通过 `Micro-Service` / `Micro-Endpoint` header 路由并支持 JSON / protobuf |
 | **D9** | **一致性验收体系** | `tests/go-interop`、`tests/proto-interop` 和 `tests/plugin-interop` 按 README 中列出的对端、叶子用例和 adapter 边界验收 |
 | **D10** | **编译器与依赖策略** | 使用稳定版 Rust Edition 2024；网络与存储优先采用纯 Rust 异步生态 |
 | **D11** | **代码风格与可观测性** | 严格遵循地道 Rust API 规范、`rustfmt.toml` + `[workspace.lints]`（`clippy -D warnings`、`forbid(unsafe_code)`），全框架统一引入 **`tokio` `tracing`** 作为结构化日志与 Span 追踪底座 |
@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
 | **异步消息与事件** | memory/HTTP broker；NATS、Redis、RabbitMQ、Kafka broker；NATS queue group 与 RabbitMQ durable queue 订阅选项；Kafka consumer group 与 offset commit；events memory/file | - |
 | **配置与状态** | config file/env/args/memory 与 file watch；memory/file store 和 cache；SQL store | `config(etcd/consul)`、`store(redis)`、Redis/store-backed cache |
 | **安全与可观测** | `NoopAuth`、HS256/RS256 JWT、规则 wrapper、tracing subscriber、Health/Stats/Trace/Log/MessageBus 端点、inbound span 与 opt-in outbound span ring；`otel` feature 提供 W3C `traceparent` 传播与 OTLP/gRPC 导出 | - |
-| **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
+| **HTTP 与网关** | Axum/WebSocket service；`rpc`、JSON/protobuf `api`、`event`、`proxy` | 网关 TLS、限流与生产级请求策略 |
 | **Handler 生命周期** | `#[handler]` / `#[service]` 按 `Default` 创建无状态实例 | 支持注入有状态 handler 实例与生命周期管理 |
 
 `Debug.Trace` 按 Go 默认 tracer 的语义维护进程级 256 条 span；client 的 `with_tracing()` 记录 outbound span。`Debug.Stats` 保留 Go `StatsResponse` 的字段形状；memory/threads/gc 是 Go runtime 专有指标，Rust 返回 0；requests/errors 也为 0，因为默认服务不安装 Go 的 `HandlerStats` wrapper。
@@ -316,7 +316,7 @@ async fn main() -> Result<()> {
    - 完成 `auth`（`noop` + `jwt` 签发/验签与基于 `Rule` 的 Handler 鉴权 Wrapper）及 `events` 事件流。
 4. **Milestone 4 — `web`、`api` 网关与 `micro-cli` 工具**
    - `web::Service` 托管 `axum::Router` / WebSocket 并注册服务；TTL 续约循环的可靠性增强列入 v0.2。
-   - 完成 `api` 网关核心（路径到服务名的动态解析 + `rpc` / `proxy` / `event` / `api` 四种转发模式）。
+   - 完成 `api` 网关核心（header 或路径到服务名的动态解析 + `rpc` / `proxy` / `event` / `api` 四种转发模式）。
    - 完成 `crates/micro-cli`（`micro services`、`micro describe`、`micro generate`、`micro call`、`micro stream`、`micro health`、`micro new` 脚手架、`micro skill install`），并暴露可复用 library API 供业务自定义 CLI/脚手架使用。
 5. **Milestone 5 — 外部基础设施插件全家桶与 Docker 联调套件**
    - 在 `crates/micro-plugins` 中实现 `grpc`、`etcd`、`consul`、`nats`、`redis`、`rabbitmq`、`kafka`、`sqlx` (Postgres/MySQL/SQLite) 驱动并接入 `cmd` 插件工厂。

@@ -98,6 +98,37 @@ same `MemoryRegistry` and `MemoryTransport` instances.
 
 The gateway needs the same registry, client transport, and broker as the
 services it fronts. Wrap its router in `web::Service` to serve and register it.
+The standalone runnable example is
+[`examples/http_gateway.rs`](../../examples/http_gateway.rs).
+
+```bash
+# terminal 1
+cargo run --example greeter
+
+# terminal 2
+cargo run --example http_gateway
+
+# terminal 3
+curl -sS -X POST http://127.0.0.1:8080/api \
+  -H 'Micro-Service: greeter' \
+  -H 'Micro-Endpoint: Greeter.Hello' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"rust"}'
+```
+
+For a protobuf-capable backend, run `cargo run --example proto_greeter` instead
+of `greeter`. It uses the generated `proto/greeter.proto` bindings and supports
+both JSON and protobuf requests:
+
+```bash
+printf '\x0a\x04rust' > /tmp/hello.pb
+curl -sS -X POST http://127.0.0.1:8080/api \
+  -H 'Micro-Service: greeter' \
+  -H 'Micro-Endpoint: Greeter.Hello' \
+  -H 'Content-Type: application/protobuf' \
+  --data-binary @/tmp/hello.pb \
+  --output /tmp/hello-response.pb
+```
 
 ```rust
 use std::sync::Arc;
@@ -157,7 +188,8 @@ external registry and broker, not independent memory instances.
 | Path family | Method | Behavior |
 | --- | --- | --- |
 | `/rpc/{service}/{endpoint}` | `POST` | Forward the raw body and `Content-Type`; return the raw RPC response. |
-| `/api/{service}/{endpoint}` | `POST` | Validate JSON input; return `{service, endpoint, body}` or `{service, endpoint, error}`. |
+| `/api` | `POST` | Route by the `Micro-Service` and `Micro-Endpoint` (or `Micro-Method`) headers. JSON input returns `{service, endpoint, body}` or `{service, endpoint, error}`; non-JSON input (including protobuf) is forwarded raw with `Content-Type` preserved. |
+| `/api/{service}/{endpoint}` | `POST` | Path-based compatibility form of `/api`; same JSON/protobuf handling. |
 | `/event/{topic}` | `POST` | Publish the body through the gateway broker; return `202 Accepted`. |
 | `/proxy/{service}/{*path}` | any | Proxy to the selected HTTP node's real address. |
 
@@ -166,7 +198,9 @@ curl -sS -X POST http://127.0.0.1:8080/rpc/greeter/Greeter.Hello \
   -H 'Content-Type: application/json' \
   -d '{"name":"rust"}'
 
-curl -sS -X POST http://127.0.0.1:8080/api/greeter/Greeter.Hello \
+curl -sS -X POST http://127.0.0.1:8080/api \
+  -H 'Micro-Service: greeter' \
+  -H 'Micro-Endpoint: Greeter.Hello' \
   -H 'Content-Type: application/json' \
   -d '{"name":"rust"}'
 
@@ -175,8 +209,10 @@ curl -sS -X POST http://127.0.0.1:8080/event/user.created \
   -d '{"id":"42"}'
 ```
 
-`/rpc` and `/api` are not aliases. `/rpc` is a transparent RPC forwarder;
-`/api` returns the gateway envelope and rejects non-JSON input.
+`/rpc` and `/api` are not aliases. `/rpc` is a transparent RPC forwarder for
+all content types. `/api` validates and envelopes JSON requests, and forwards
+non-JSON requests (including protobuf) as raw bytes to services that support
+that codec.
 
 ## Proxy Target
 
@@ -217,7 +253,9 @@ let response = gateway
     .oneshot(
         Request::builder()
             .method("POST")
-            .uri("/api/greeter/Greeter.Hello")
+            .uri("/api")
+            .header("micro-service", "greeter")
+            .header("micro-endpoint", "Greeter.Hello")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"rust"}"#))?,
     )
@@ -236,6 +274,10 @@ The full runnable checks are in
   discovery and `/proxy` cannot find them.
 - Use `web::Service` for HTTP/WebSocket routes and `Service`/`#[service]` for
   RPC endpoints.
+- Use `Micro-Service` and `Micro-Endpoint` headers with `POST /api`; the path
+  form remains available for compatibility.
+- Send `Content-Type: application/json` for the gateway envelope or a non-JSON
+  content type such as `application/protobuf` for raw forwarding.
 - Do not expect `/rpc` to wrap responses; use `/api` when you need the envelope.
 - `/event` needs a working broker, not just a client transport.
 - `/proxy` targets must advertise a dialable HTTP address; a memory transport

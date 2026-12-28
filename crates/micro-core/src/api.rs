@@ -5,7 +5,8 @@
 //! | path | mode |
 //! | :--- | :--- |
 //! | `POST /rpc/{service}/{endpoint}` | call an RPC endpoint |
-//! | `POST /api/{service}/{endpoint}` | JSON API envelope around an RPC call |
+//! | `POST /api` | JSON envelope for JSON requests or raw bytes for non-JSON requests (including protobuf); routing comes from `Micro-Service` and `Micro-Endpoint` headers |
+//! | `POST /api/{service}/{endpoint}` | path-based compatibility form of the API mode |
 //! | `POST /event/{topic}` | publish a broker event |
 //! | `ANY /proxy/{service}/{*path}` | HTTP proxy to a discovered node |
 //!
@@ -80,6 +81,7 @@ impl Gateway {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/rpc/{service}/{endpoint}", post(rpc))
+            .route("/api", post(api_from_headers))
             .route("/api/{service}/{endpoint}", post(api))
             .route("/event/{topic}", post(event))
             .route("/proxy/{service}/{*path}", any(proxy))
@@ -102,24 +104,63 @@ async fn api(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !body.is_empty() && serde_json::from_slice::<Value>(&body).is_err() {
+    api_call(&gateway, &service, &endpoint, &headers, body).await
+}
+
+async fn api_from_headers(
+    State(gateway): State<Gateway>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(service) = route_header(&headers, "Micro-Service", "X-Micro-Service") else {
         return api_error(
-            &service,
-            &endpoint,
+            "",
+            "",
+            &Error::bad_request("go.micro.api", "Micro-Service header is required"),
+        );
+    };
+    let Some(endpoint) = route_header(&headers, "Micro-Endpoint", "X-Micro-Endpoint")
+        .or_else(|| route_header(&headers, "Micro-Method", "X-Micro-Method"))
+    else {
+        return api_error(
+            service,
+            "",
+            &Error::bad_request(
+                "go.micro.api",
+                "Micro-Endpoint or Micro-Method header is required",
+            ),
+        );
+    };
+    api_call(&gateway, service, endpoint, &headers, body).await
+}
+
+async fn api_call(
+    gateway: &Gateway,
+    service: &str,
+    endpoint: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type_header = headers
+        .get(CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static(CONTENT_TYPE_JSON));
+    let content_type = content_type_header.to_str().unwrap_or(CONTENT_TYPE_JSON);
+    let json = crate::codec::is_json_content_type(content_type);
+    if json && !body.is_empty() && serde_json::from_slice::<Value>(&body).is_err() {
+        return api_error(
+            service,
+            endpoint,
             &Error::bad_request("go.micro.api", "request body must be JSON"),
         );
     }
-    let ctx = crate::context::from_headers(&headers);
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or(CONTENT_TYPE_JSON);
+    let ctx = crate::context::from_headers(headers);
     match gateway
         .client
-        .call_raw(&ctx, &service, &endpoint, body, content_type)
+        .call_raw(&ctx, service, endpoint, body, content_type)
         .await
     {
-        Ok(body) => {
+        Ok(body) if json => {
             let payload = serde_json::from_slice::<Value>(&body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
             json_response(
@@ -131,8 +172,23 @@ async fn api(
                 }),
             )
         }
-        Err(err) => api_error(&service, &endpoint, &err),
+        Ok(body) => {
+            let mut response = response(StatusCode::OK, body);
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, content_type_header);
+            response
+        }
+        Err(err) => api_error(service, endpoint, &err),
     }
+}
+
+fn route_header<'a>(headers: &'a HeaderMap, name: &str, legacy: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .or_else(|| headers.get(legacy))
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
 }
 
 async fn forward_rpc(
@@ -304,6 +360,12 @@ mod tests {
         transport::memory::MemoryTransport,
     };
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct EchoMessage {
+        #[prost(string, tag = "1")]
+        name: String,
+    }
+
     #[derive(Clone, Copy)]
     struct LastNodeSelector;
 
@@ -452,6 +514,70 @@ mod tests {
         assert_eq!(body["service"], "echo");
         assert_eq!(body["endpoint"], "Echo.Call");
         assert_eq!(body["body"]["hello"], "world");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn api_mode_reads_service_and_endpoint_from_headers() {
+        let (server, gateway) = echo_gateway().await;
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api")
+                    .header("micro-service", "echo")
+                    .header("micro-endpoint", "Echo.Call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"hello":"world"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["service"], "echo");
+        assert_eq!(body["endpoint"], "Echo.Call");
+        assert_eq!(body["body"]["hello"], "world");
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn api_mode_forwards_protobuf_without_json_validation() {
+        let (server, gateway) = echo_gateway().await;
+        let body = crate::codec::proto::encode(&EchoMessage {
+            name: "rust".to_owned(),
+        })
+        .expect("encode protobuf");
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api")
+                    .header("micro-service", "echo")
+                    .header("micro-endpoint", "Echo.Call")
+                    .header("content-type", "application/protobuf")
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type"),
+            Some(&HeaderValue::from_static("application/protobuf"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let decoded = crate::codec::proto::decode::<EchoMessage>(&body).expect("decode protobuf");
+        assert_eq!(decoded.name, "rust");
         server.stop().await.expect("stop");
     }
 

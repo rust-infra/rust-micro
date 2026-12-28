@@ -191,7 +191,9 @@ async fn gateway_supports_all_four_modes() -> Result<()> {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/greeter/Greeter.Hello")
+                .uri("/api")
+                .header("micro-service", "greeter")
+                .header("micro-endpoint", "Greeter.Hello")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"name":"rust"}"#))
                 .expect("request"),

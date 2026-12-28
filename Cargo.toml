@@ -130,6 +130,21 @@ axum.workspace = true
 reqwest.workspace = true
 tower.workspace = true
 
+[[example]]
+name = "etcd_registry"
+path = "examples/etcd_registry.rs"
+required-features = ["etcd"]
+
+[[example]]
+name = "consul_registry"
+path = "examples/consul_registry.rs"
+required-features = ["consul"]
+
+[[example]]
+name = "otel_greeter"
+path = "examples/otel_greeter.rs"
+required-features = ["otel"]
+
 [features]
 default = ["macros"]
 macros = ["dep:micro-macros"]

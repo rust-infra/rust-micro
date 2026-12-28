@@ -25,6 +25,25 @@ services:
       timeout: 2s
       retries: 30
 
+  otel-collector:
+    image: ${MICRO_OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector:0.111.0}
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./examples/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "${MICRO_OTEL_GRPC_PORT:-4317}:4317"
+      - "${MICRO_OTEL_HTTP_PORT:-4318}:4318"
+
+  prometheus:
+    image: ${MICRO_PROMETHEUS_IMAGE:-prom/prometheus:v2.55.1}
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ./examples/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${MICRO_PROMETHEUS_PORT:-9090}:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
   nats:
     image: ${MICRO_NATS_IMAGE:-nats:2.10}
     command: ["-js", "-m", "8222"]

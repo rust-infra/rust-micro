@@ -54,6 +54,7 @@ impl Greeter {
 #[tokio::main]
 async fn main() -> Result<()> {
     rust_micro::logger::init_from_env()?;
+    rust_micro::register_plugins();
 
     let config = rust_micro::cmd::Config::from_env_and_args()?;
     let service = Service::builder()

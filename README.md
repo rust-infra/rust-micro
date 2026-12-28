@@ -45,7 +45,12 @@ async fn main() -> Result<()> {
 ## Quick start
 
 ```bash
+# terminal 1
 cargo run --example greeter                       # mDNS + HTTP on an ephemeral port
+```
+
+```bash
+# terminal 2 (with greeter running)
 cargo run -p micro-cli -- call greeter Greeter.Hello '{"name":"rust"}'
 cargo run -p micro-cli -- services                 # registry listing
 cargo run -p micro-cli -- describe greeter --latest --json
@@ -54,6 +59,43 @@ cargo run -p micro-cli -- generate proto/greeter.proto --out-dir generated --ser
 cargo run -p micro-cli -- plugins                  # driver availability
 cargo run -p micro-cli --features plugins -- plugins # compile external drivers into the CLI
 ```
+
+Every runnable example, including the HTTP gateway, protobuf backend,
+OpenTelemetry collection, metrics/Prometheus, etcd, and Consul startup
+commands, is documented in
+[`examples/README.md`](examples/README.md).
+
+For an HTTP gateway, run `cargo run --example http_gateway` alongside the
+greeter. It listens on `127.0.0.1:8080` and forwards
+`POST /api` calls through the registry, using the `Micro-Service` and
+`Micro-Endpoint` headers to select the target:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api \
+  -H 'Micro-Service: greeter' \
+  -H 'Micro-Endpoint: Greeter.Hello' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"rust"}'
+```
+
+JSON requests return the gateway envelope; non-JSON requests (including
+`application/protobuf`) are forwarded raw with their content type preserved.
+Run `cargo run --example proto_greeter` instead of `greeter` when exercising the
+protobuf path; it uses the generated `.proto` bindings and supports both codecs.
+
+External registry examples are also available. Start etcd or Consul first, then
+run the matching feature-gated example:
+
+```bash
+docker compose up -d etcd consul
+
+# run in separate terminals
+cargo run --features etcd --example etcd_registry
+cargo run --features consul --example consul_registry
+```
+
+The gateway and caller must use the same registry and address, for example
+`MICRO_REGISTRY=etcd MICRO_REGISTRY_ADDRESS=127.0.0.1:2379 cargo run --features etcd --example http_gateway`.
 
 `micro stream` targets services that register a stream handler; the greeter
 example exposes unary endpoints only. See
@@ -116,8 +158,9 @@ driver call `rust_micro::register_plugins()` before building the runtime config.
 The CLI registers enabled plugins on startup; `micro-cli` has matching driver
 features and an aggregate `plugins` feature.
 
-The aggregate plugin features build etcd's protobuf bindings and therefore need
-`protoc`. If it is not installed, use the vendored binary:
+The `etcd` feature (and aggregate plugin features) builds etcd's protobuf
+bindings and therefore needs `protoc`. If it is not installed, use the vendored
+binary:
 
 ```bash
 export PROTOC="$(cargo run --quiet --manifest-path tests/proto-interop/dumper/Cargo.toml -- --print-protoc)"
@@ -146,8 +189,11 @@ HS256 and Go-compatible RS256 JWT auth. The client and server expose
 bidirectional streams, `service::Group`
 manages services that share a registry and broker, `web::Service` hosts an axum
 router (including WebSocket routes), and `api::Gateway` provides `rpc`, `api`,
-`event`, and `proxy` modes. The `api` mode returns a JSON envelope with
-`service`, `endpoint`, and `body`/`error`, while `rpc` keeps the raw payload.
+`event`, and `proxy` modes. The `api` mode routes `POST /api` from the
+`Micro-Service` and `Micro-Endpoint` headers, returns a JSON envelope with
+`service`, `endpoint`, and `body`/`error` for JSON requests, and forwards
+non-JSON requests (including protobuf) as raw bytes, while `rpc` keeps the raw
+payload for every content type.
 Generated `.proto` handlers and clients support both protobuf and JSON, with
 `Content-Type` selecting the codec (canonical proto3 JSON via the embedded
 descriptor, matching go-micro).
