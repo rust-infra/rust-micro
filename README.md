@@ -1,5 +1,7 @@
 # `rust-micro`
 
+**Website:** <https://rust-micro.0x81.uk/>
+
 An idiomatic Rust port of [`go-micro`](https://github.com/micro/go-micro) v5,
 excluding the `agent` (LLM/MCP) module.
 
