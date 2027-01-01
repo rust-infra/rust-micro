@@ -22,10 +22,20 @@ use super::stream::Stream;
 use super::version::HttpVersion;
 use super::{H2_PREFACE, MAX_BODY};
 
+/// Bound on waiting for the 24-byte HTTP/2 client preface.
+const PROTOCOL_DETECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) async fn detect_protocol(stream: &TcpStream) -> Result<HttpVersion> {
     let mut probe = [0_u8; 24];
     let mut buffered = 0_usize;
+    let deadline = tokio::time::Instant::now() + PROTOCOL_DETECT_TIMEOUT;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::timeout(
+                "go.micro.transport.http",
+                "timed out waiting for HTTP preface",
+            ));
+        }
         let read = stream.peek(&mut probe).await?;
         if read == 0 {
             return Err(Error::service_unavailable(

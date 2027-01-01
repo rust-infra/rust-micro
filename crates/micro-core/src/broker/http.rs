@@ -246,6 +246,14 @@ impl Broker for HttpBroker {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(tracing::Instrument::instrument(
             async move {
+                struct InflightGuard(Arc<Inner>);
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+                        self.0.idle.notify_one();
+                    }
+                }
+                let _guard = InflightGuard(Arc::clone(&inner));
                 for service in services {
                     let nodes: Vec<Node> = service
                         .nodes
@@ -272,8 +280,6 @@ impl Broker for HttpBroker {
                         }
                     }
                 }
-                inner.inflight.fetch_sub(1, Ordering::SeqCst);
-                inner.idle.notify_one();
             },
             tracing::Span::current(),
         ));

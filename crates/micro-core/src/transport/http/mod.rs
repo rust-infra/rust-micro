@@ -5,7 +5,7 @@
 //! use one request/response whose bodies carry length-prefixed frames (shared
 //! with `h2c-framed`). H2C defaults to go-micro's raw DATA chunk convention;
 //! `HttpVersion::H2cFramed` adds length-prefixed frames for Rust peers and the
-//! test adapter, including empty messages and structured EOS.
+//! test adapter, including empty messages, large payloads, and structured EOS.
 
 use std::{net::SocketAddr, sync::Arc};
 

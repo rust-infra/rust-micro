@@ -290,7 +290,7 @@ async fn proxy(
     };
     let mut request = gateway.http.request(method, url).body(body);
     for (name, value) in &headers {
-        if name == "host" || name == "content-length" {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -299,16 +299,17 @@ async fn proxy(
     }
     match request.send().await {
         Ok(response) => {
-            gateway.client.mark_node(&node, true).await;
             let status = response.status();
             let headers = response.headers().clone();
             match response.bytes().await {
                 Ok(body) => {
+                    gateway.client.mark_node(&node, true).await;
                     let mut reply = response_with_status(status, body);
-                    *reply.headers_mut() = headers;
+                    copy_proxy_response_headers(reply.headers_mut(), &headers);
                     reply
                 }
                 Err(err) => {
+                    gateway.client.mark_node(&node, false).await;
                     error_response(&Error::service_unavailable("go.micro.api", err.to_string()))
                 }
             }
@@ -317,6 +318,31 @@ async fn proxy(
             gateway.client.mark_node(&node, false).await;
             error_response(&Error::service_unavailable("go.micro.api", err.to_string()))
         }
+    }
+}
+
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+    )
+}
+
+fn copy_proxy_response_headers(dst: &mut HeaderMap, src: &HeaderMap) {
+    for (name, value) in src {
+        if is_hop_by_hop_header(name.as_str()) {
+            continue;
+        }
+        dst.insert(name.clone(), value.clone());
     }
 }
 
@@ -724,5 +750,26 @@ mod tests {
             ..ServiceRecord::default()
         };
         assert_eq!(record.address(), Some("127.0.0.1:1"));
+    }
+
+    #[test]
+    fn proxy_filters_hop_by_hop_headers() {
+        for name in [
+            "Connection",
+            "Keep-Alive",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "TE",
+            "Trailers",
+            "Transfer-Encoding",
+            "Upgrade",
+            "Host",
+            "Content-Length",
+        ] {
+            assert!(is_hop_by_hop_header(name), "{name} should be filtered");
+        }
+        for name in ["Content-Type", "X-Request-Id", "Authorization"] {
+            assert!(!is_hop_by_hop_header(name), "{name} should pass through");
+        }
     }
 }
