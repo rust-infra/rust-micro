@@ -201,6 +201,8 @@ descriptor, matching go-micro).
 Raw H2C follows go-micro's DATA-chunk convention. Use
 `MICRO_HTTP_VERSION=h2c-framed` between Rust peers (or the interop adapter) for
 length-prefixed messages, empty bodies, structured stream errors, and EOS.
+Raw H2C unary calls half-close after one message and reassemble split DATA
+frames until EOS.
 
 ## Building offline
 

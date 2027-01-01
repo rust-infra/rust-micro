@@ -12,7 +12,9 @@ pub struct Options {
     /// Per-attempt connection timeout, matching Go's `ConnectionTimeout`.
     ///
     /// It is sent to the peer as the `Timeout` header in nanoseconds. A zero
-    /// value uses Go's five-second default.
+    /// value uses Go's five-second default. The overall call deadline is still
+    /// governed by [`Options::timeout`] and the dial timeout by
+    /// [`Options::dial_timeout`].
     pub connection_timeout: Duration,
     /// Per-stream timeout, sent as the `Timeout` header. Zero omits it.
     pub stream_timeout: Duration,

@@ -281,7 +281,7 @@ impl Client {
     ///
     /// # Errors
     /// Returns a structured [`crate::Error`] when discovery, transport, the remote
-    /// handler, or the correlation id check fails.
+    /// handler, or decoding fails.
     pub async fn call_raw(
         &self,
         ctx: &Context,
@@ -642,6 +642,36 @@ mod tests {
 
         fn string(&self) -> String {
             "flaky".to_owned()
+        }
+    }
+
+    struct UnavailableOnceTransport {
+        inner: Arc<MemoryTransport>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Transport for UnavailableOnceTransport {
+        async fn init(&self) -> Result<()> {
+            self.inner.init().await
+        }
+
+        async fn dial(&self, address: &str) -> Result<Box<dyn crate::transport::Socket>> {
+            if self.dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::service_unavailable(
+                    "go.micro.transport.test",
+                    "connection refused",
+                ));
+            }
+            self.inner.dial(address).await
+        }
+
+        async fn listen(&self, address: &str) -> Result<Box<dyn crate::transport::Listener>> {
+            self.inner.listen(address).await
+        }
+
+        fn string(&self) -> String {
+            "unavailable-once".to_owned()
         }
     }
 
@@ -1371,6 +1401,96 @@ mod tests {
             .expect("retry succeeds");
         assert_eq!(response["ok"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn retries_recoverable_transport_errors() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let server_transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&server_transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("retry-transport")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Ok",
+                |_ctx, body| async move { Ok(body) },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            Arc::new(UnavailableOnceTransport {
+                inner: server_transport,
+                dials: Arc::clone(&dials),
+            }) as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            retries: 1,
+            connection_timeout: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+            ..Options::default()
+        });
+        let response = client
+            .call_raw(
+                &Context::new("retry-503"),
+                "retry-transport",
+                "Test.Ok",
+                Bytes::from_static(b"ok"),
+                CONTENT_TYPE_JSON,
+            )
+            .await
+            .expect("transport 503 retry");
+        assert_eq!(response, Bytes::from_static(b"ok"));
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn connection_timeout_does_not_cut_off_slow_handler() {
+        let registry = Arc::new(MemoryRegistry::new());
+        let transport = Arc::new(MemoryTransport::new());
+        let server = Arc::new(Server::new(ServerOptions {
+            address: "127.0.0.1:0".to_owned(),
+            transport: Arc::clone(&transport) as Arc<dyn Transport>,
+            registry: Arc::clone(&registry) as Arc<dyn Registry>,
+            ..ServerOptions::new("slow-handler")
+        }));
+        server
+            .handle(Arc::new(HandlerFunc::new(
+                "Test.Slow",
+                |_ctx, _body| async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(Bytes::from_static(br#"{"ok":true}"#))
+                },
+            )))
+            .expect("handler");
+        server.start().await.expect("start");
+        server.register().await.expect("register");
+
+        let client = Client::new(
+            registry as Arc<dyn Registry>,
+            Arc::new(RandomSelector),
+            transport as Arc<dyn Transport>,
+        )
+        .with_options(Options {
+            connection_timeout: Duration::from_millis(20),
+            timeout: Duration::from_secs(1),
+            retries: 0,
+            ..Options::default()
+        });
+        let response: serde_json::Value = client
+            .call("slow-handler", "Test.Slow", &serde_json::json!({}))
+            .await
+            .expect("slow handler is bounded by the call timeout");
+        assert_eq!(response["ok"], true);
         server.stop().await.expect("stop");
     }
 

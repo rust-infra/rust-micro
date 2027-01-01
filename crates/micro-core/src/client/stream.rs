@@ -61,7 +61,10 @@ impl Client {
                     None,
                     stream_timeout,
                 );
-                socket.send(initial).await?;
+                if let Err(err) = socket.send(initial).await {
+                    let _ = socket.close().await;
+                    return Err(err);
+                }
                 Ok(Stream {
                     socket,
                     context: ctx.clone(),
