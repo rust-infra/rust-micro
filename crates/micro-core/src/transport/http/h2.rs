@@ -25,14 +25,6 @@ use super::{H2_PREFACE, MAX_BODY};
 /// Bound on waiting for the 24-byte HTTP/2 client preface.
 const PROTOCOL_DETECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether this message opens a bidirectional stream (as opposed to unary).
-fn is_stream_message(message: &Message) -> bool {
-    message
-        .header
-        .keys()
-        .any(|key| key.eq_ignore_ascii_case("Micro-Stream"))
-}
-
 pub(super) async fn detect_protocol(stream: &TcpStream) -> Result<HttpVersion> {
     let mut probe = [0_u8; 24];
     let mut buffered = 0_usize;
@@ -160,7 +152,6 @@ pub(super) struct Http2ClientSocket {
     recv_buffer: Vec<u8>,
     response_headers: BTreeMap<String, String>,
     framed: bool,
-    stream_mode: bool,
     authority: String,
     local: String,
     remote: String,
@@ -199,7 +190,6 @@ impl Http2ClientSocket {
             recv_buffer: Vec::new(),
             response_headers: BTreeMap::new(),
             framed,
-            stream_mode: false,
             authority: address,
             local,
             remote,
@@ -245,7 +235,6 @@ impl Socket for Http2ClientSocket {
             ));
         }
         if self.send_stream.is_none() && self.sender.is_some() {
-            self.stream_mode = is_stream_message(&message);
             self.start_request(&message).await?;
         } else if self.send_stream.is_none() {
             return Err(Error::service_unavailable(
@@ -253,10 +242,6 @@ impl Socket for Http2ClientSocket {
                 "h2 request was already completed",
             ));
         }
-        // Raw unary ends the request body after one write so the peer can
-        // reassemble split DATA frames until EOS. Framed and stream modes keep
-        // the send side open for subsequent frames.
-        let end_stream = !self.framed && !self.stream_mode;
         self.send_stream
             .as_mut()
             .ok_or_else(|| {
@@ -268,7 +253,7 @@ impl Socket for Http2ClientSocket {
                 } else {
                     message.body.clone()
                 },
-                end_stream,
+                false,
             )
             .map_err(|err| {
                 Error::service_unavailable(
@@ -313,8 +298,6 @@ impl Socket for Http2ClientSocket {
         })?;
         if self.framed {
             decode_framed_h2(stream, &mut self.recv_buffer, self.response_headers.clone()).await
-        } else if self.stream_mode {
-            recv_raw_h2_chunk(stream, self.response_headers.clone()).await
         } else {
             recv_raw_h2_frame(stream, self.response_headers.clone()).await
         }
@@ -347,7 +330,6 @@ struct Http2ServerSocket {
     recv_stream: RecvStream,
     recv_buffer: Vec<u8>,
     framed: bool,
-    stream_mode: bool,
     responder: Option<SendResponse<Bytes>>,
     send_stream: Option<SendStream<Bytes>>,
     local: String,
@@ -364,16 +346,11 @@ impl Http2ServerSocket {
         remote: String,
     ) -> Self {
         let framed = request.header_get("Micro-H2-Framing").is_some();
-        let stream_mode = request
-            .header
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case("Micro-Stream"));
         Self {
             request_headers: request.header,
             recv_stream,
             recv_buffer: Vec::new(),
             framed,
-            stream_mode,
             responder: Some(responder),
             send_stream: None,
             local,
@@ -404,7 +381,6 @@ impl Http2ServerSocket {
 impl Socket for Http2ServerSocket {
     async fn send(&mut self, message: Message) -> Result<()> {
         self.ensure_response(&message)?;
-        let end_stream = !self.framed && !self.stream_mode;
         self.send_stream
             .as_mut()
             .ok_or_else(|| {
@@ -416,7 +392,7 @@ impl Socket for Http2ServerSocket {
                 } else {
                     message.body.clone()
                 },
-                end_stream,
+                false,
             )
             .map_err(|err| {
                 Error::service_unavailable(
@@ -440,14 +416,8 @@ impl Socket for Http2ServerSocket {
                 self.request_headers.clone(),
             )
             .await
-        } else if self.stream_mode {
-            recv_raw_h2_chunk(&mut self.recv_stream, self.request_headers.clone()).await
         } else {
-            // Raw mode consumes the whole request body until EOS.
-            let message =
-                recv_raw_h2_frame(&mut self.recv_stream, self.request_headers.clone()).await;
-            self.ended = true;
-            message
+            recv_raw_h2_frame(&mut self.recv_stream, self.request_headers.clone()).await
         };
         if message.is_err() {
             self.ended = true;
@@ -508,38 +478,6 @@ async fn read_h2_until(
 }
 
 async fn recv_raw_h2_frame(
-    stream: &mut RecvStream,
-    headers: BTreeMap<String, String>,
-) -> Result<Message> {
-    // Raw H2C follows go-micro's DATA-chunk body stream: reassemble every DATA
-    // frame until the peer half-closes. Unary callers end the send side after
-    // one write; bidirectional streams should use `h2c-framed` instead.
-    let mut body = Vec::new();
-    loop {
-        let Some(chunk) = read_h2_chunk(stream).await? else {
-            break;
-        };
-        if chunk.is_empty() {
-            continue;
-        }
-        let total = body.len().checked_add(chunk.len()).ok_or_else(|| {
-            Error::bad_request("go.micro.transport.http", "h2 body buffer overflow")
-        })?;
-        if total > MAX_BODY {
-            return Err(Error::bad_request(
-                "go.micro.transport.http",
-                format!("h2 body exceeds {MAX_BODY} bytes"),
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Message {
-        header: headers,
-        body: Bytes::from(body),
-    })
-}
-
-async fn recv_raw_h2_chunk(
     stream: &mut RecvStream,
     headers: BTreeMap<String, String>,
 ) -> Result<Message> {

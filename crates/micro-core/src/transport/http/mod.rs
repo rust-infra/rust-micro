@@ -4,10 +4,8 @@
 //! one standard request/response with a `Content-Length` body. HTTP/1.1 streams
 //! use one request/response whose bodies carry length-prefixed frames (shared
 //! with `h2c-framed`). H2C defaults to go-micro's raw DATA chunk convention;
-//! unary raw H2C reassembles split DATA frames until the peer half-closes the
-//! stream, while raw streams surface DATA chunks. `HttpVersion::H2cFramed` adds
-//! length-prefixed frames for Rust peers and the test adapter, including empty
-//! messages and structured EOS.
+//! `HttpVersion::H2cFramed` adds length-prefixed frames for Rust peers and the
+//! test adapter, including empty messages, large payloads, and structured EOS.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -493,12 +491,6 @@ mod tests {
     async fn h2c_large_and_empty_frames_roundtrip() {
         large_frame_roundtrip(HttpVersion::H2cFramed, Bytes::from(vec![7_u8; 100_000])).await;
         large_frame_roundtrip(HttpVersion::H2cFramed, Bytes::new()).await;
-    }
-
-    #[tokio::test]
-    async fn h2c_raw_large_and_empty_roundtrip() {
-        large_frame_roundtrip(HttpVersion::H2c, Bytes::from(vec![9_u8; 100_000])).await;
-        large_frame_roundtrip(HttpVersion::H2c, Bytes::new()).await;
     }
 
     fn self_signed_pem() -> (String, String) {

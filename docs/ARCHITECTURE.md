@@ -30,10 +30,9 @@
   HTTP/1.1 streams are Rust-to-Rust only: one request/response whose bodies carry
   length-prefixed frames (`u32` length + kind + payload; DATA/ERROR/EOS), shared
   with `h2c-framed`. Official Go HTTP/1.1 stream interop is out of scope.
-- Raw H2C unary calls half-close the stream after one message and reassemble
-  split DATA frames until EOS; raw streams surface DATA chunks. `h2c-framed`
-  carries explicit length-prefixed frames for Rust peers, empty messages, and
-  structured stream errors.
+- Raw H2C follows go-micro's DATA-chunk convention (one flushed chunk per
+  message); `h2c-framed` carries explicit length-prefixed frames for Rust
+  peers, large payloads, empty messages, and structured stream errors.
 
 ### 2.2 Content-Type Codec Mapping
 - `application/protobuf` -> `proto`
